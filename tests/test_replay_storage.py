@@ -18,7 +18,7 @@ def test_v1_database_migrates_preserving_existing_data(tmp_path):
     database.close()
     upgraded = connect(path)
     assert upgraded.execute("SELECT id FROM sessions").fetchone()[0] == "preserved"
-    assert upgraded.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] == "5"
+    assert upgraded.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] == "6"
     assert "stdout" in {r[1] for r in upgraded.execute("PRAGMA table_info(replay_runs)")}
     upgraded.close()
 

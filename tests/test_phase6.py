@@ -17,6 +17,16 @@ from retryloom.replay.runner import CodexRunner
 from retryloom.storage.database import connect
 
 
+class OfflineFixtureCodexRunner(CodexRunner):
+    """Test-only fake executable harness; never authenticated provider evidence."""
+    def validate_configuration(self):
+        assert Path(self.executable).is_absolute()
+        assert Path(self.executable).name in {"agent", "nested-agent", "codex-fixture"}
+
+    def _execution_environment(self, cwd, env):
+        return dict(env)
+
+
 def git(root, *args):
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
 
@@ -203,11 +213,11 @@ def test_runner_timeout_and_crash_preserve_output(tmp_path):
     script = tmp_path / "agent"
     script.write_text(f"#!{sys.executable}\nimport sys,time\nprint('partial output',flush=True)\nprint('partial error',file=sys.stderr,flush=True)\ntime.sleep(30)\n")
     script.chmod(0o700)
-    timeout = CodexRunner(str(script)).run("task", tmp_path, [], 1, {})
+    timeout = OfflineFixtureCodexRunner(str(script)).run("task", tmp_path, [], 1, {})
     assert timeout.timed_out and not timeout.success
     assert "partial output" in timeout.stdout and "partial error" in timeout.stderr
     script.write_text(f"#!{sys.executable}\nimport sys\nprint('crash output')\nprint('crash error',file=sys.stderr)\nsys.exit(7)\n")
-    crash = CodexRunner(str(script)).run("task", tmp_path, [], 5, {})
+    crash = OfflineFixtureCodexRunner(str(script)).run("task", tmp_path, [], 5, {})
     assert not crash.success and crash.exit_code == 7
     assert "crash output" in crash.stdout and "crash error" in crash.stderr
 
@@ -308,7 +318,7 @@ def test_nested_process_group_timeout_preserves_logs(tmp_path):
         "print('parent',flush=True)\nprint('nested error',file=sys.stderr,flush=True)\ntime.sleep(30)\n"
     )
     script.chmod(0o700)
-    result = CodexRunner(str(script)).run("task", tmp_path, [], 1, {})
+    result = OfflineFixtureCodexRunner(str(script)).run("task", tmp_path, [], 1, {})
     assert result.timed_out and not result.success
     assert "parent" in result.stdout and "descendant" in result.stdout
     assert "nested error" in result.stderr
@@ -449,7 +459,7 @@ def test_end_to_end_codex_cli_fixture(replay_fixture):
     )
     script.chmod(0o700)
     before = repository_state(source)
-    report = engine(replay_fixture, CodexRunner(str(script))).execute(case, lesson)
+    report = engine(replay_fixture, OfflineFixtureCodexRunner(str(script))).execute(case, lesson)
     assert report.status == "COMPLETED"
     assert sum(r.result.success for r in report.runs if r.condition == "CONTROL") == 0
     assert sum(r.result.success for r in report.runs if r.condition == "REFLEX") == 3

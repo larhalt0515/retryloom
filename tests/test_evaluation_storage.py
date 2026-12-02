@@ -169,7 +169,7 @@ def test_migration_preserves_legacy_evaluation_and_null_evidence(tmp_path, versi
     row = upgraded.execute("SELECT * FROM evaluations").fetchone()
     assert tuple(row)[:6] == (1, "legacy-case", "rejected", 1, 1, "legacy reason")
     assert row["report_id"] is None and row["evidence_json"] is None and row["report_hash"] is None
-    assert upgraded.execute("SELECT value FROM metadata").fetchone()[0] == "5"
+    assert upgraded.execute("SELECT value FROM metadata").fetchone()[0] == "6"
     initialize_schema(upgraded)
     assert upgraded.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0] == 1
     upgraded.close()

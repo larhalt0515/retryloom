@@ -123,6 +123,13 @@ def test_missing_proof_rejected(eligible):
     with pytest.raises(ValueError,match='evidence'): preview_apply(db,root,lesson.id)
 
 
+def test_corrupt_same_lesson_proof_rejected(eligible):
+    db,root,lesson=eligible
+    db.execute("UPDATE evaluations SET evaluation_json='not-json'")
+    db.commit()
+    with pytest.raises(ValueError,match='malformed'):
+        load_lesson_state(db,lesson.id)
+
 def test_database_failure_restores_file(eligible):
     db,root,lesson=eligible
     (root/'AGENTS.md').write_text('original')

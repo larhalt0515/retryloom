@@ -41,7 +41,7 @@ def test_schema_is_idempotent(tmp_path):
     first = connect(path)
     second = connect(path)
 
-    assert second.execute("SELECT value FROM metadata WHERE key = 'schema_version'").fetchone()[0] == "5"
+    assert second.execute("SELECT value FROM metadata WHERE key = 'schema_version'").fetchone()[0] == "6"
     assert first.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'evaluations'").fetchone()
 
 

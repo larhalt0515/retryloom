@@ -188,7 +188,7 @@ def test_v4_migration_preserves_all_existing_rows_and_is_idempotent(tmp_path, ve
             continue
         got = [tuple(row)[:len(rows[0])] for row in migrated.execute(f"SELECT * FROM {table}")] if rows else []
         assert got == rows
-    assert migrated.execute("SELECT value FROM metadata").fetchone()[0] == "5"
+    assert migrated.execute("SELECT value FROM metadata").fetchone()[0] == "6"
     assert verify_managed_lesson(migrated, "lesson") is None
     with pytest.raises(ValueError, match="legacy"):
         load_lesson(migrated, "lesson")

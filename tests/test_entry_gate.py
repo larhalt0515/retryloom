@@ -4,7 +4,7 @@ import sys
 import pytest
 
 from retryloom.replay.injection import FrozenLesson, instructions_for
-from retryloom.replay.runner import CodexRunner
+from test_phase6 import OfflineFixtureCodexRunner
 
 
 def fixture_cli(tmp_path, body):
@@ -16,7 +16,7 @@ def fixture_cli(tmp_path, body):
 
 def test_runner_executes_cli_fixture_with_explicit_env(tmp_path):
     executable = fixture_cli(tmp_path, 'import os,sys\nassert sys.argv[1:] == ["exec","--json","--ephemeral","--sandbox","workspace-write","-"]\nassert os.environ["GATE_VALUE"] == "explicit"\nassert "HOME" not in os.environ\nprint(sys.stdin.read())\nprint("stderr fixture",file=sys.stderr)\n')
-    result = CodexRunner(executable).run("harmless task", tmp_path, ["fixture instruction"], 5, {"GATE_VALUE":"explicit"})
+    result = OfflineFixtureCodexRunner(executable).run("harmless task", tmp_path, ["fixture instruction"], 5, {"GATE_VALUE":"explicit"})
     assert result.success
     assert result.stdout == "harmless task\n\nfixture instruction\n"
     assert result.stderr == "stderr fixture\n"
@@ -27,7 +27,7 @@ def test_runner_executes_cli_fixture_with_explicit_env(tmp_path):
 
 def test_runner_timeout_captures_output(tmp_path):
     executable = fixture_cli(tmp_path, 'import time,sys\nprint("started",flush=True)\nprint("error stream",file=sys.stderr,flush=True)\ntime.sleep(30)\n')
-    result = CodexRunner(executable).run("fixture", tmp_path, [], 1, {})
+    result = OfflineFixtureCodexRunner(executable).run("fixture", tmp_path, [], 1, {})
     assert result.timed_out and not result.success
     assert "started" in result.stdout and "error stream" in result.stderr
 

@@ -150,8 +150,34 @@ def test_replay_preview_is_nonmutating_and_does_not_start_provider(tmp_path,monk
     assert result.exit_code==0,result.output
     assert snapshot(root)==before
 
+def test_v5_case_identity_preview_does_not_require_new_guest_column(tmp_path):
+    root=repo(tmp_path); identity,digest=lesson(root); path=plan(root,tmp_path,identity,digest)
+    from retryloom.cli_workflows import _verify_case_identity
+    from retryloom.replay.models import ReplayCase
+    case=ReplayCase.model_validate_json(path.read_text())
+    database=sqlite3.connect(':memory:'); database.row_factory=sqlite3.Row
+    database.executescript(
+        'CREATE TABLE replay_cases (id TEXT PRIMARY KEY, repository TEXT, base_commit TEXT, task TEXT, '
+        'runs INTEGER, lesson_id TEXT, lesson_hash TEXT, timeout_seconds INTEGER, agent TEXT, '
+        'agent_version TEXT, model TEXT, model_settings_json TEXT);'
+        'CREATE TABLE replay_checks (id INTEGER PRIMARY KEY, replay_case_id TEXT, name TEXT, '
+        'command TEXT, required INTEGER, timeout_seconds INTEGER);'
+    )
+    database.execute(
+        'INSERT INTO replay_cases VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+        (case.id,str(root),case.base_commit,case.task,case.runs,case.lesson_id,case.lesson_hash,
+         case.timeout_seconds,case.agent,case.agent_version,case.model,'{}'),
+    )
+    check=case.checks[0]
+    database.execute(
+        'INSERT INTO replay_checks VALUES (?,?,?,?,?,?)',
+        (1,case.id,check.name,json.dumps(check.command),int(check.required),check.timeout_seconds),
+    )
+    _verify_case_identity(database,root,case)
+    database.close()
 
-@pytest.mark.parametrize('change',[{'runs':1},{'base_commit':'HEAD'},{'lesson_id':'missing'},{'lesson_hash':'0'*64},{'control_timeout_seconds':9},{'agent':'claude'}])
+
+@pytest.mark.parametrize('change',[{'runs':1},{'base_commit':'HEAD'},{'lesson_id':'missing'},{'lesson_hash':'0'*64},{'control_timeout_seconds':9},{'timeout_seconds':1801},{'checks':[{'command':['check'],'timeout_seconds':1801}]},{'agent':'claude'}])
 def test_replay_rejects_invalid_inputs_before_execution(tmp_path,change):
     root=repo(tmp_path); identity,digest=lesson(root); p=plan(root,tmp_path,identity,digest,**change)
     before=snapshot(root); result=replay(root,p,'--execute')

@@ -80,7 +80,7 @@ def test_v4_migration_adds_application_audit_without_changing_evidence(tmp_path)
     db.close()
     db = connect(path)
     assert [tuple(row) for row in db.execute("SELECT * FROM sessions")] == before
-    assert db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] == "5"
+    assert db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] == "6"
     assert db.execute("SELECT COUNT(*) FROM applications").fetchone()[0] == 0
     db.close()
 
