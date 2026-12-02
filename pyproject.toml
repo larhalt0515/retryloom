@@ -8,6 +8,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=42,<47",
     "pydantic>=2.7,<3.0",
     "typer>=0.16,<1.0",
     "rich>=13.9,<15.0",
