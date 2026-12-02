@@ -5,14 +5,14 @@ from .schema import COLUMN_MIGRATIONS, SCHEMA_SQL, SCHEMA_VERSION
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
-    """Reject unknown versions before changing anything; migrate v1/v2/v3 atomically."""
+    """Reject unknown versions before changing anything; migrate existing schemas atomically."""
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     row = (connection.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
            if "metadata" in tables else None)
     if row is None and tables - {"metadata", "sqlite_sequence"}:
         raise ValueError("database has no recognized schema version")
     version = row[0] if row else None
-    if version not in (None, "1", "2", "3", "4", str(SCHEMA_VERSION)):
+    if version not in (None, "1", "2", "3", "4", "5", str(SCHEMA_VERSION)):
         raise ValueError(f"unsupported schema version: {version}")
     connection.execute("PRAGMA foreign_keys = ON")
     with connection:

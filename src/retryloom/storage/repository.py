@@ -64,14 +64,17 @@ def save_replay(connection: sqlite3.Connection, case: ReplayCase, report: Replay
     with connection:
         connection.execute(
             "INSERT INTO replay_cases (id,repository,base_commit,task,runs,lesson_id,lesson_hash,"
-            "timeout_seconds,agent,agent_version,model,model_settings_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "timeout_seconds,agent,agent_version,model,guest_runtime_fingerprint,model_settings_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET repository=excluded.repository,base_commit=excluded.base_commit,"
             "task=excluded.task,runs=excluded.runs,lesson_id=excluded.lesson_id,lesson_hash=excluded.lesson_hash,"
             "timeout_seconds=excluded.timeout_seconds,agent=excluded.agent,agent_version=excluded.agent_version,"
-            "model=excluded.model,model_settings_json=excluded.model_settings_json",
+            "model=excluded.model,guest_runtime_fingerprint=excluded.guest_runtime_fingerprint,"
+            "model_settings_json=excluded.model_settings_json",
             (case.id, str(case.repository), report.metadata.get("resolved_base_commit", case.base_commit),
              case.task, case.runs, case.lesson_id, case.lesson_hash, case.timeout_seconds, case.agent,
-             case.agent_version, case.model, json.dumps(case.model_settings, sort_keys=True)),
+             case.agent_version, case.model, case.guest_runtime_fingerprint,
+             json.dumps(case.model_settings, sort_keys=True)),
         )
         connection.execute("DELETE FROM replay_checks WHERE replay_case_id=?", (case.id,))
         for check in case.checks:

@@ -1,10 +1,14 @@
 """Owned temporary state; no host configuration or credentials are copied.
 
-CODEX_HOME redirects supported Codex state. Live CLI authentication may therefore
-be unavailable unless the caller explicitly supplies a supported auth environment.
+CODEX_HOME redirects supported Codex state. Live CLI authentication is
+unavailable unless the caller explicitly opts in to the 2026-12-01 host
+authentication path (docs/DECISIONS.md): only allowlisted auth variable NAMES
+may cross from the host environment. Values pass through opaquely at spawn and
+are never read, copied, or logged by Retryloom itself.
 This isolates state paths; it is not an OS sandbox against hostile commands.
 """
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import shutil
@@ -12,12 +16,29 @@ import stat
 import tempfile
 from types import MappingProxyType
 
+from .auth import AUTH_ENVIRONMENT_MARKER, HOST_AUTH_ENV_KEYS
 from .subprocess import execute_process
 
 
+
+
 def baseline_environment(env: dict[str, str]) -> MappingProxyType:
+    # Allowlisted auth names pass only when the caller explicitly selected them
+    # via the marker; other host variables (including GIT_*) never pass.
+    selected = set()
+    marker = env.get(AUTH_ENVIRONMENT_MARKER)
+    if type(marker) is str:
+        try:
+            parsed = json.loads(marker)
+        except ValueError:
+            parsed = None
+        if type(parsed) is list:
+            selected = {name for name in parsed
+                        if type(name) is str and name in HOST_AUTH_ENV_KEYS and name in env}
     return MappingProxyType({key: value for key, value in env.items()
-                             if not key.startswith("GIT_")})
+                             if not key.startswith("GIT_") and
+                             (key in selected or key == AUTH_ENVIRONMENT_MARKER or
+                              key not in HOST_AUTH_ENV_KEYS)})
 
 
 def git_environment(env: dict[str, str]) -> dict[str, str]:
@@ -85,6 +106,19 @@ def run_environment(root: Path, baseline: dict[str, str], seed: int) -> dict[str
         result[name] = str(path)
     result.update(TMP=result["TMPDIR"], TEMP=result["TMPDIR"],
                   PYTHONHASHSEED=str(seed), RETRYLOOM_RUN_SEED=str(seed))
+    if AUTH_ENVIRONMENT_MARKER in result:
+        # Caller-selected allowlisted auth variables only; values pass opaquely.
+        try:
+            selected = json.loads(result[AUTH_ENVIRONMENT_MARKER])
+        except ValueError:
+            selected = None
+        if type(selected) is not list:
+            del result[AUTH_ENVIRONMENT_MARKER]
+        else:
+            for name in selected:
+                if name not in HOST_AUTH_ENV_KEYS or name not in result:
+                    del result[AUTH_ENVIRONMENT_MARKER]
+                    break
     return git_environment(result)
 
 

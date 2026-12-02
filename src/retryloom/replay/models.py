@@ -3,13 +3,15 @@ from pathlib import Path
 from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
+from .guest_job import MAX_TIMEOUT_SECONDS
+
 
 class ReplayCheck(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = "check"
     command: list[str]
     required: bool = True
-    timeout_seconds: int = Field(default=60, gt=0)
+    timeout_seconds: int = Field(default=60, gt=0, le=MAX_TIMEOUT_SECONDS)
 
 
 class ReplayCase(BaseModel):
@@ -22,13 +24,14 @@ class ReplayCase(BaseModel):
     runs: int = Field(default=3, ge=2)
     lesson_id: str
     lesson_hash: str
-    timeout_seconds: int = Field(default=1800, gt=0)
+    timeout_seconds: int = Field(default=1800, gt=0, le=MAX_TIMEOUT_SECONDS)
     agent: str = "codex"
     agent_version: str | None = None
     model: str | None = None
+    guest_runtime_fingerprint: str | None = None
     model_settings: dict[str, Any] = Field(default_factory=dict)
-    control_timeout_seconds: int | None = Field(default=None, gt=0)
-    reflex_timeout_seconds: int | None = Field(default=None, gt=0)
+    control_timeout_seconds: int | None = Field(default=None, gt=0, le=MAX_TIMEOUT_SECONDS)
+    reflex_timeout_seconds: int | None = Field(default=None, gt=0, le=MAX_TIMEOUT_SECONDS)
 
 
 class RunResult(BaseModel):

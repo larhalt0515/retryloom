@@ -11,8 +11,12 @@ from contextlib import closing
 from retryloom.git.repository import _git
 from retryloom.adapters.claude import ClaudeAdapter
 from retryloom.adapters.codex import CodexAdapter
+from retryloom.adapters.omp import OmpAdapter
+from retryloom.adapters.hermes import HermesAdapter, HermesParseError
+from retryloom.adapters.opencode import OpencodeAdapter, OpencodeParseError
 from retryloom.storage.database import connect, initialize_schema
 from retryloom.storage.repository import save_session
+from retryloom.models import Session
 
 app = typer.Typer(help="Learn reusable coding-agent lessons through fair replay.")
 
@@ -60,13 +64,22 @@ def init(repository: Path = typer.Option(Path("."))) -> None:
 @app.command()
 def scan(agent: str = typer.Option("codex"), source_root: Path | None = typer.Option(None), repository: Path = typer.Option(Path("."))) -> None:
     """Import only sessions associated with the selected Git repository."""
-    if agent not in {"codex", "claude"}:
-        raise typer.BadParameter("agent must be codex or claude")
+    if agent not in {"codex", "claude", "omp", "hermes", "opencode"}:
+        raise typer.BadParameter("agent must be codex, claude, omp, hermes, or opencode")
     try:
         root = Path(_git(repository.resolve(), "rev-parse", "--show-toplevel").strip()).resolve()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise typer.BadParameter("repository must be a Git repository")
-    adapter = ClaudeAdapter(source_root) if agent == "claude" else CodexAdapter(source_root)
+    if agent == "opencode":
+        adapter = OpencodeAdapter(source_root)
+    elif agent == "hermes":
+        adapter = HermesAdapter(source_root)
+    elif agent == "omp":
+        adapter = OmpAdapter(source_root)
+    elif agent == "claude":
+        adapter = ClaudeAdapter(source_root)
+    else:
+        adapter = CodexAdapter(source_root)
     imported = skipped = rejected = 0
     from retryloom.cli_workflows import guard_storage
     try:
@@ -76,26 +89,54 @@ def scan(agent: str = typer.Option("codex"), source_root: Path | None = typer.Op
         raise typer.Exit(1)
     try:
         with closing(connect(database_path)) as connection:
-            for path in adapter.discover():
+            def import_session(session: Session) -> None:
+                nonlocal imported, skipped, rejected
                 try:
-                    session = adapter.parse(path)
                     cwd = Path(session.repository)
                     if not session.repository or not cwd.is_absolute():
                         skipped += 1
-                        continue
+                        return
                     associated = Path(_git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
                     if associated != root:
                         skipped += 1
-                        continue
+                        return
                     existing = connection.execute("SELECT agent FROM sessions WHERE id=?", (session.id,)).fetchone()
                     # Imported IDs are immutable; changed transcripts need explicit future refresh support.
                     if existing is not None:
                         skipped += 1
-                        continue
+                        return
                     save_session(connection, session)
                     imported += 1
                 except (ValueError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
                     rejected += 1
+
+            for path in adapter.discover():
+                if agent == "opencode":
+                    try:
+                        for session in adapter.iter_sessions(path):
+                            import_session(session)
+                    except OpencodeParseError as error:
+                        rejected += error.rejected_count
+                    except (ValueError, OSError):
+                        rejected += 1
+                    continue
+                if agent == "hermes":
+                    try:
+                        sessions = adapter.parse_many(path)
+                    except HermesParseError as error:
+                        rejected += error.rejected_count
+                        sessions = error.sessions
+                    except (ValueError, OSError):
+                        rejected += 1
+                        continue
+                else:
+                    try:
+                        sessions = [adapter.parse(path)]
+                    except (ValueError, OSError):
+                        rejected += 1
+                        continue
+                for session in sessions:
+                    import_session(session)
     except (ValueError, OSError, sqlite3.Error, RuntimeError) as error:
         typer.echo(f"Scan failed: {_error_summary(error)}", err=True)
         raise typer.Exit(1)
@@ -119,25 +160,85 @@ def replay(
     case: Path = typer.Option(..., "--case", help="Exact canonical ReplayCase JSON file."),
     repository: Path = typer.Option(Path(".")),
     execute: bool = typer.Option(False, help="Explicitly authorize agent execution and local result writes."),
+    guest_runtime: Path | None = typer.Option(
+        None,
+        "--guest-runtime",
+        help="Owner-only managed Linux guest metadata for authenticated live preflight.",
+    ),
+    guest_runtime_trust_key: Path | None = typer.Option(
+        None,
+        "--guest-runtime-trust-key",
+        help="Owner-only Ed25519 trust key for the managed guest descriptor.",
+    ),
+    guest_runtime_trust_key_sha256: str | None = typer.Option(
+        None,
+        "--guest-runtime-trust-key-sha256",
+        help="Pinned SHA-256 of the complete owner-only Ed25519 trust-key file.",
+    ),
+    host_auth: bool = typer.Option(
+        False,
+        "--host-auth",
+        help="Pass allowlisted host authentication variable names to the child Codex process. "
+        "Values are read only by the child at spawn; Retryloom never reads, copies, or logs them.",
+    ),
 ) -> None:
     """Replay a task under CONTROL and REFLEX conditions."""
-    from retryloom.cli_workflows import replay_preflight, execute_replay
+    from retryloom.cli_workflows import (
+        execute_replay,
+        host_auth_environment_marker,
+        load_guest_transport_for_repository,
+        replay_preflight,
+    )
     try:
-        root, plan, frozen = replay_preflight(repository, case)
+        guest_transport = None
+        if guest_runtime_trust_key is not None and guest_runtime is None:
+            raise ValueError("--guest-runtime-trust-key requires --guest-runtime")
+        if guest_runtime_trust_key_sha256 is not None and guest_runtime is None:
+            raise ValueError("--guest-runtime-trust-key-sha256 requires --guest-runtime")
+        if guest_runtime is not None:
+            if host_auth:
+                raise ValueError("--host-auth is unavailable with --guest-runtime; "
+                                 "the managed guest uses its own authentication boundary")
+            guest_transport = load_guest_transport_for_repository(
+                repository, guest_runtime,
+                trust_key_path=guest_runtime_trust_key,
+                trust_key_sha256=guest_runtime_trust_key_sha256,
+            )
+        root, plan, frozen = replay_preflight(
+            repository, case, guest_transport=guest_transport
+        )
         typer.echo(f"Replay plan {plan.id}: repository={root}; commit={plan.base_commit}; lesson={plan.lesson_id}; runs={plan.runs} per arm")
         if not execute:
             typer.echo("Preflight passed. Use --execute to run Codex and persist evidence.")
             return
-        report, evaluation, evaluation_id = execute_replay(root, plan, frozen)
+        report, evaluation, evaluation_id = execute_replay(
+            root, plan, frozen, guest_transport=guest_transport,
+            host_auth_environment=host_auth,
+        )
         typer.echo(f"Replay {report.id}: {report.status}; {report.reason}")
         typer.echo(f"Evaluation {evaluation_id}: {evaluation.status}; {evaluation.reason}")
-        counts = {status: sum(status in {run.status, *run.statuses} or
-                              (status == "TIMEOUT" and run.result.timed_out) or
-                              (status == "AGENT_ERROR" and bool(run.result.agent_error))
-                              for run in report.runs)
-                  for status in ("TIMEOUT", "AGENT_ERROR")}
-        typer.echo("Run statuses: " + "; ".join(f"{status}={count}" for status, count in counts.items()))
-        if report.status != "COMPLETED" or any(counts.values()):
+        counts = {
+            status: sum(
+                status in {run.status, *run.statuses}
+                or (status == "TIMEOUT" and run.result.timed_out)
+                or (status == "AGENT_ERROR" and bool(run.result.agent_error))
+                for run in report.runs
+            )
+            for status in (
+                "TIMEOUT",
+                "AGENT_ERROR",
+                "REQUIRED_CHECK_FAILED",
+                "CLEANUP_WARNING",
+            )
+        }
+        typer.echo(
+            "Run statuses: "
+            + "; ".join(f"{status}={count}" for status, count in counts.items())
+        )
+        fatal_statuses = ("TIMEOUT", "AGENT_ERROR", "CLEANUP_WARNING")
+        if report.status != "COMPLETED" or any(
+            counts[status] for status in fatal_statuses
+        ):
             raise typer.Exit(1)
     except (ValueError, OSError, sqlite3.Error, RuntimeError, subprocess.SubprocessError) as error:
         typer.echo(f"Replay failed: {_error_summary(error)}", err=True)

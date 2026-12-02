@@ -15,10 +15,12 @@ from uuid import uuid4
 from retryloom.git.repository import ensure_repository, repository_state
 from retryloom.storage.database import initialize_schema
 from retryloom.storage.repository import save_replay
+from .redaction import redact_value
+from .auth import BoundaryUnavailableError
 from .checks import run_check
 from .injection import FrozenLesson, instructions_for
 from .isolation import OwnedDirectory, baseline_environment, create_clone, git_command, run_environment
-from .models import ReplayCase, ReplayReport, ReplayRun, RunResult
+from .models import ReplayCase, ReplayReport, ReplayRun, RunResult, CheckResult
 from .runner import AgentRunner
 
 
@@ -44,18 +46,27 @@ class ReplayEngine:
         except Exception as error:
             report.reason = f"invalid replay case: {error}"
             # Malformed models cannot safely be inserted into the typed case schema.
+            if callable(getattr(self.runner, "boundary_metadata", None)):
+                report = ReplayReport.model_validate(redact_value(report.model_dump()))
+            return report
+        if (callable(getattr(self.runner, "boundary_metadata", None)) and
+                redact_value(plan.model_dump()) != plan.model_dump()):
+            report.reason = "secret-bearing replay input rejected before persistence"
             return report
         baseline = dict(self.env)
         manifest: dict[str, Any] = {
             "task": plan.task, "checks": [check.model_dump() for check in plan.checks],
             "timeout_seconds": plan.timeout_seconds, "agent": plan.agent,
             "agent_version": plan.agent_version, "model": plan.model,
+            "guest_runtime_fingerprint": plan.guest_runtime_fingerprint,
             "model_settings": plan.model_settings, "lesson_id": plan.lesson_id,
             "lesson_hash": plan.lesson_hash, "requested_base_commit": plan.base_commit,
             "runs": plan.runs,
         }
         report.metadata.update(manifest=manifest, lint_scope="mechanical_lines_and_fences_only",
-                               auth="isolated state; no host credentials copied",
+                               auth=("host authentication environment selected by caller"
+                                     if getattr(runner, "host_auth_environment", False) else
+                                     "isolated state; no host credentials copied"),
                                isolation="state paths and Git history; not a hostile-code sandbox")
         observed: dict[str, str] = {}
         config: dict = {}
@@ -64,6 +75,9 @@ class ReplayEngine:
         administrative_paths: tuple[Path, ...] = ()
         database_identities: dict[Path, tuple[int, int]] = {}
         try:
+            boundary_metadata = getattr(runner, "boundary_metadata", None)
+            if boundary_metadata is not None:
+                report.metadata["execution_boundary"] = boundary_metadata()
             source = ensure_repository(plan.repository, env=baseline)
             gitdir = Path(git_command(source, baseline, "rev-parse", "--absolute-git-dir")).resolve()
             common = Path(git_command(source, baseline, "rev-parse", "--git-common-dir"))
@@ -180,6 +194,8 @@ class ReplayEngine:
             report.warnings.append("report could not be persisted: lesson foreign-key target is missing")
             report.metadata["persistence_error"] = "missing stored lesson"
         else:
+            if callable(getattr(self.runner, "boundary_metadata", None)):
+                report = ReplayReport.model_validate(redact_value(report.model_dump()))
             save_replay(self.connection, plan, report)
             database_safe = False
             try:
@@ -196,6 +212,8 @@ class ReplayEngine:
                 report.metadata["efficiency_usable"] = False
                 report.metadata["agent_version_parity_verified"] = False
                 report.metadata["model_parity_verified"] = False
+                if callable(getattr(self.runner, "boundary_metadata", None)):
+                    report = ReplayReport.model_validate(redact_value(report.model_dump()))
                 if database_safe:
                     with self.connection:
                         self.connection.execute("UPDATE replay_reports SET status=?,reason=?,metadata_json=? WHERE id=?",
@@ -203,6 +221,8 @@ class ReplayEngine:
                 else:
                     report.warnings.append("database ownership changed after saving; unsafe database was not updated again")
                     report.metadata["persistence_error"] = "database ownership changed after saving"
+        if callable(getattr(self.runner, "boundary_metadata", None)):
+            report = ReplayReport.model_validate(redact_value(report.model_dump()))
         return report
 
     @staticmethod
@@ -331,7 +351,7 @@ class ReplayEngine:
         if validate is not None:
             validate()
         result = {"type": f"{type(runner).__module__}.{type(runner).__qualname__}"}
-        for name in ("agent", "executable", "agent_version", "agent_version_source", "model", "model_settings"):
+        for name in ("agent", "executable", "agent_version", "agent_version_source", "model", "model_settings", "execution_configuration"):
             value = getattr(runner, name, None)
             if value is not None:
                 result[name] = value
@@ -397,19 +417,81 @@ class ReplayEngine:
             elif result.agent_error or not result.success or (result.exit_code is not None and result.exit_code != 0):
                 statuses.append("AGENT_ERROR")
             # Checks also run after agent failure, preserving all observable diagnostics.
-            checks = [run_check(check, cwd, dict(env)) for check in plan.checks]
-            required_failures = [check for check in checks if check.required and not check.success]
+            if getattr(runner, "requires_guest_checks", False) is True:
+                checks = []
+                for check in plan.checks:
+                    check_started = time.monotonic()
+                    try:
+                        checked = CheckResult.model_validate(
+                            runner.run_check(check, cwd, dict(env))
+                        )
+                        if (
+                            checked.name,
+                            checked.command,
+                            checked.required,
+                        ) != (check.name, check.command, check.required):
+                            raise InvalidComparison("guest check identity mismatch")
+                        checks.append(checked)
+                    except InvalidComparison:
+                        raise
+                    except (BoundaryUnavailableError, OSError, TimeoutError):
+                        # Expected boundary loss fails the check without ever
+                        # falling back to the host.
+                        checks.append(
+                            CheckResult(
+                                name=check.name,
+                                command=check.command,
+                                required=check.required,
+                                success=False,
+                                error="isolated guest check unavailable",
+                                elapsed_seconds=time.monotonic() - check_started,
+                            )
+                        )
+                    except Exception:
+                        raise InvalidComparison(
+                            "isolated guest check response invalid"
+                        ) from None
+            else:
+                checks = [run_check(check, cwd, dict(env)) for check in plan.checks]
+            required_failures = [
+                check for check in checks
+                if check.required and (
+                    not check.success or check.timed_out or check.error or
+                    check.cleanup_error or check.output_truncated
+                )
+            ]
             if required_failures:
                 statuses.append("REQUIRED_CHECK_FAILED")
             if any(check.required and check.timed_out for check in checks) and "TIMEOUT" not in statuses:
                 statuses.insert(0, "TIMEOUT")
-            result.success = result.success and not result.timed_out and not result.agent_error and not required_failures
+            result.success = (
+                result.success and not result.timed_out and not result.agent_error
+                and not result.output_truncated and not result.cleanup_error
+                and not required_failures
+            )
             if result.exit_code is not None and result.exit_code != 0:
                 result.success = False
-            result.efficiency_usable = result.efficiency_usable and "TIMEOUT" not in statuses and "AGENT_ERROR" not in statuses
+            result.efficiency_usable = (
+                result.efficiency_usable and not result.output_truncated
+                and not result.cleanup_error and "TIMEOUT" not in statuses
+                and "AGENT_ERROR" not in statuses
+                and not any(
+                    check.required and (
+                        check.timed_out or check.error or check.cleanup_error or
+                        check.output_truncated
+                    )
+                    for check in checks
+                )
+            )
             for check in checks:
                 if check.cleanup_error:
                     result.cleanup_error = "; ".join(filter(None, [result.cleanup_error, check.cleanup_error]))
+        except InvalidComparison as error:
+            result.success = False
+            result.efficiency_usable = False
+            result.agent_error = f"{type(error).__name__}: {error}"
+            result.stderr = "\n".join(filter(None, [result.stderr, result.agent_error]))
+            statuses.append("INVALID_COMPARISON")
         except Exception as error:
             result.success = False
             result.efficiency_usable = False
@@ -425,6 +507,8 @@ class ReplayEngine:
                 if cleanup_error:
                     result.cleanup_error = "; ".join(filter(None, [result.cleanup_error, cleanup_error]))
             if result.cleanup_error:
+                result.success = False
+                result.efficiency_usable = False
                 statuses.append("CLEANUP_WARNING")
             if not statuses:
                 statuses.append("COMPLETED")

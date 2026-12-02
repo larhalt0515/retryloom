@@ -31,13 +31,22 @@ def load_lesson_state(connection, lesson_id):
     proofs = []
     for record in connection.execute('SELECT * FROM evaluations WHERE status=? ORDER BY id', ('replay_confirmed',)):
         proof = dict(record)
+        same_lesson = False
+        for query, value in (
+            ('SELECT lesson_id FROM replay_cases WHERE id=?', proof.get('replay_case_id')),
+            ('SELECT c.lesson_id FROM replay_reports r JOIN replay_cases c ON c.id=r.replay_case_id WHERE r.id=?',
+             proof.get('report_id')),
+        ):
+            candidate = connection.execute(query, (value,)).fetchone()
+            same_lesson = same_lesson or bool(candidate and candidate[0] == lesson_id)
         try:
             report = load_replay_report(connection, proof['report_id'])
             digest = hashlib.sha256(json.dumps(report.model_dump(mode='json'), sort_keys=True, allow_nan=False).encode()).hexdigest()
             manifest = report.metadata['manifest']
             case = connection.execute('SELECT repository,lesson_id,lesson_hash FROM replay_cases WHERE id=?', (report.case_id,)).fetchone()
             outcome = evaluate(report)
-            if (digest != proof['report_hash'] or outcome.status != 'replay_confirmed' or
+            invalid = (
+                digest != proof['report_hash'] or outcome.status != 'replay_confirmed' or
                 json.loads(proof['evaluation_json']) != outcome.model_dump(mode='json') or
                 proof['control_success'] != outcome.control_success_count or
                 proof['reflex_success'] != outcome.reflex_success_count or
@@ -50,11 +59,17 @@ def load_lesson_state(connection, lesson_id):
                 proof['replay_case_id'] != report.case_id or proof['manifest_hash'] != report.metadata['manifest_hash'] or
                 manifest.get('lesson_id') != lesson.id or manifest.get('lesson_hash') != lesson.lesson_hash or
                 not case or case[1] != lesson.id or case[2] != lesson.lesson_hash or
-                Path(case[0]).resolve() != Path(lesson.trigger.repository).resolve()):
+                Path(case[0]).resolve() != Path(lesson.trigger.repository).resolve()
+            )
+            if invalid:
+                if same_lesson:
+                    raise ValueError('confirmed evaluation evidence is malformed')
                 continue
             proofs.append(proof)
         except (ValueError, KeyError, TypeError):
-            continue
+            if same_lesson:
+                raise ValueError('confirmed evaluation evidence is malformed') from None
+
     if not proofs:
         raise ValueError('confirmed state lacks valid persisted evaluation evidence')
     has_applications = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='applications'").fetchone()

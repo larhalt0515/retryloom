@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import re
@@ -38,8 +39,55 @@ def allowed_environment() -> dict[str, str]:
             if key in os.environ}
 
 
+def host_auth_environment_marker() -> str | None:
+    """Select allowlisted host auth variable NAMES present in this process.
+
+    2026-12-01 owner decision (docs/DECISIONS.md): only the allowlisted names
+    are recorded here. This function never reads or returns credential values;
+    the child process receives each value from the caller's environment dict.
+    """
+    from retryloom.replay.auth import HOST_AUTH_ENV_KEYS
+    selected = [key for key in HOST_AUTH_ENV_KEYS
+                if type(os.environ.get(key)) is str and os.environ[key]]
+    return json.dumps(selected) if selected else None
+
+
 def project_root(repository: Path) -> Path:
     return ensure_repository(repository, env=allowed_environment())
+
+
+def load_guest_transport_for_repository(
+    repository: Path, config_path: Path, *, trust_key_path: Path | None = None,
+    trust_key_sha256: str | None = None,
+):
+    from retryloom.replay.runtime import load_guest_transport, load_signed_guest_transport
+
+    host_target = project_root(repository)
+    if trust_key_path is None:
+        if trust_key_sha256 is not None:
+            raise ValueError("trust key hash requires --guest-runtime-trust-key")
+        return load_guest_transport(config_path, host_target=host_target)
+    if trust_key_sha256 is None:
+        raise ValueError("signed guest runtime requires a pinned trust key hash")
+    return load_signed_guest_transport(
+        config_path, trust_key_path=trust_key_path,
+        trust_key_sha256=trust_key_sha256, host_target=host_target,
+    )
+
+
+def verify_guest_case_identity(case: ReplayCase, guest_transport) -> None:
+    boundary = guest_transport.boundary
+    if (case.agent_version != boundary.codex_version or
+            case.model != boundary.model or
+            case.guest_runtime_fingerprint != guest_transport.descriptor_fingerprint()):
+        raise ValueError(
+            "guest replay cases must pin agent_version, model, and guest_runtime_fingerprint"
+        )
+
+
+def _preflight_guest_case(case: ReplayCase, guest_transport) -> None:
+    guest_transport.require_ready()
+    verify_guest_case_identity(case, guest_transport)
 
 
 def guard_storage(root: Path) -> Path:
@@ -119,7 +167,7 @@ def initialize_project(repository: Path) -> Path:
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             row = connection.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone() if "metadata" in tables else None
             version = row[0] if row else None
-            if version not in (None, "1", "2", "3", "4", str(SCHEMA_VERSION)):
+            if version not in (None, "1", "2", "3", "4", "5", str(SCHEMA_VERSION)):
                 raise ValueError(f"unsupported schema version: {version}")
             if version is None and tables - {"metadata", "sqlite_sequence"}:
                 raise ValueError("database has no recognized schema version")
@@ -201,12 +249,21 @@ def _verify_case_identity(connection, root: Path, case: ReplayCase) -> None:
     if existing is not None:
         from json import loads
         recorded = dict(existing)
-        same = all(recorded[name] == value for name, value in {
+        identity = {
             "repository": str(root), "base_commit": case.base_commit, "task": case.task,
             "runs": case.runs, "lesson_id": case.lesson_id, "lesson_hash": case.lesson_hash,
             "timeout_seconds": case.timeout_seconds, "agent": case.agent,
             "agent_version": case.agent_version, "model": case.model,
-        }.items()) and loads(recorded["model_settings_json"]) == case.model_settings
+            "guest_runtime_fingerprint": case.guest_runtime_fingerprint,
+        }
+        same = all(name not in recorded or recorded[name] == value
+                   for name, value in identity.items())
+        if "guest_runtime_fingerprint" not in recorded and case.guest_runtime_fingerprint is not None:
+            same = False
+        same = same and (
+            loads(recorded["model_settings_json"]) == case.model_settings
+            if "model_settings_json" in recorded else not case.model_settings
+        )
         checks = connection.execute("SELECT name,command,required,timeout_seconds FROM replay_checks WHERE replay_case_id=? ORDER BY id", (case.id,)).fetchall()
         same = same and [{"name": row[0], "command": loads(row[1]), "required": bool(row[2]),
                           "timeout_seconds": row[3]} for row in checks] == [check.model_dump() for check in case.checks]
@@ -214,7 +271,7 @@ def _verify_case_identity(connection, root: Path, case: ReplayCase) -> None:
             raise ValueError("case ID already records different inputs; use a fresh case ID")
 
 
-def replay_preflight(repository: Path, case_path: Path):
+def replay_preflight(repository: Path, case_path: Path, *, guest_transport=None):
     root = project_root(repository)
     local_config = git_command(root, allowed_environment(), "config", "--local", "--list")
     if any(line.casefold().startswith("extensions.partialclone=") or
@@ -249,11 +306,16 @@ def replay_preflight(repository: Path, case_path: Path):
             raise ValueError("lesson scope differs from the exact repository root")
         frozen = prepare_lesson_for_replay(connection, lesson.id, selected_evidence(connection, lesson))
         ReplayEngine._verify_lesson(case, frozen)
+    if guest_transport is not None:
+        _preflight_guest_case(case, guest_transport)
     return root, case, frozen
 
 
-def execute_replay(root: Path, case: ReplayCase, frozen):
+def execute_replay(root: Path, case: ReplayCase, frozen, *, guest_transport=None,
+                   host_auth_environment: bool = False):
     from retryloom.replay.runner import CodexRunner
+    if guest_transport is not None:
+        _preflight_guest_case(case, guest_transport)
     with closing(write_database(root)) as connection:
         database_path = root / ".retryloom" / "retryloom.db"
         identities = {path: (path.stat().st_dev, path.stat().st_ino)
@@ -263,8 +325,23 @@ def execute_replay(root: Path, case: ReplayCase, frozen):
         current = prepare_lesson_for_replay(connection, lesson.id, selected_evidence(connection, lesson))
         if lesson.status != "candidate" or current != frozen:
             raise ValueError("candidate changed after preflight")
-        runner = CodexRunner(model=case.model, agent_version=case.agent_version)
-        report = ReplayEngine(runner, connection, allowed_environment()).execute(case, frozen)
+        engine_env = allowed_environment()
+        if host_auth_environment:
+            marker = host_auth_environment_marker()
+            if marker is None:
+                raise ValueError("no supported host authentication variable is set in this environment")
+            # The marker names allowlisted auth variables; their values already
+            # sit in this process environment and reach the engine as-is.
+            engine_env["RETRYLOOM_AUTH_ENVIRONMENT_JSON"] = marker
+            engine_env.update({name: os.environ[name] for name in json.loads(marker)})
+        runner = CodexRunner(
+            model=case.model,
+            agent_version=case.agent_version,
+            boundary=guest_transport.boundary if guest_transport is not None else None,
+            guest_transport=guest_transport,
+            host_auth_environment=host_auth_environment,
+        )
+        report = ReplayEngine(runner, connection, engine_env).execute(case, frozen)
         if report.metadata.get("persistence_error"):
             raise RuntimeError(f"{report.status}: {report.reason}; {report.metadata['persistence_error']}")
         guard_storage(root)

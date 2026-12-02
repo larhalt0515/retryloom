@@ -134,7 +134,8 @@ def evaluate(report: ReplayReport) -> Evaluation:
         for check, definition in zip(run.checks, definitions):
             if (check.name, check.command, check.required) != (definition.name, definition.command, definition.required):
                 return finish("INVALID_COMPARISON", "recorded check differs from frozen definition")
-            if check.success and (check.timed_out or check.error or
+            if check.success and (check.timed_out or check.error or check.cleanup_error or
+                                  check.output_truncated or
                                   check.exit_code not in (None, 0)):
                 return finish("INVALID_COMPARISON", "check success contradicts recorded failure")
         if run.result.success and not _success(run):
@@ -183,11 +184,14 @@ def _twice_median(totals: list[int]) -> int:
 
 def _success(run: ReplayRun) -> bool:
     result = run.result
-    failures = {"TIMEOUT", "AGENT_ERROR", "REQUIRED_CHECK_FAILED"}
+    failures = {"TIMEOUT", "AGENT_ERROR", "REQUIRED_CHECK_FAILED", "CLEANUP_WARNING"}
     return bool(result.success and not result.timed_out and not result.agent_error
+                and not result.cleanup_error and not result.output_truncated
                 and result.exit_code in (None, 0)
                 and not failures.intersection([run.status, *run.statuses])
-                and all(check.success for check in run.checks if check.required))
+                and all(check.success and not check.output_truncated and not check.cleanup_error
+                        and not check.error and not check.timed_out
+                        for check in run.checks if check.required))
 
 
 def _efficiency_unavailable(report: ReplayReport) -> str | None:
@@ -195,11 +199,14 @@ def _efficiency_unavailable(report: ReplayReport) -> str | None:
         return "report efficiency audit is unavailable"
     for run in report.runs:
         result = run.result
-        if any(check.required and (check.timed_out or check.error or check.cleanup_error)
+        if any(check.required and (
+                    check.timed_out or check.error or check.cleanup_error or
+                    check.output_truncated)
                for check in run.checks):
             return "a required check has incomplete or unusable efficiency evidence"
         if (not result.efficiency_usable or result.timed_out or result.agent_error
-                or result.cleanup_error or result.exit_code not in (None, 0)
+                or result.cleanup_error or result.output_truncated
+                or result.exit_code not in (None, 0)
                 or {"TIMEOUT", "AGENT_ERROR", "CLEANUP_WARNING"}.intersection([run.status, *run.statuses])):
             return "a planned run did not complete with usable efficiency evidence"
         total = result.token_total

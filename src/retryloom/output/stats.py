@@ -21,11 +21,14 @@ def _eligible(run):
     result = run.result
     return (result.efficiency_usable and not result.timed_out
             and not result.agent_error and not result.cleanup_error
+            and not result.output_truncated
             and result.exit_code in (None, 0)
             and not {"TIMEOUT", "AGENT_ERROR", "CLEANUP_WARNING"}.intersection(
                 [run.status, *run.statuses])
-            and not any(check.required and (check.timed_out or check.error or check.cleanup_error)
-                        for check in run.checks))
+            and not any(check.required and (
+                check.timed_out or check.error or check.cleanup_error or
+                check.output_truncated
+            ) for check in run.checks))
 
 
 def _metric(run, name):

@@ -1,5 +1,5 @@
-"""SQLite storage, including local replay records and the v1 migration."""
-SCHEMA_VERSION = 5
+"""SQLite storage for local replay records and schema migrations."""
+SCHEMA_VERSION = 6
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, agent_version TEXT, model TEXT, repository TEXT NOT NULL, base_commit TEXT, started_at TEXT NOT NULL, ended_at TEXT, task TEXT, result TEXT, token_input INTEGER, token_output INTEGER, tool_call_count INTEGER);
@@ -33,6 +33,7 @@ COLUMN_MIGRATIONS = {
     "replay_cases": {
         "timeout_seconds": "INTEGER NOT NULL DEFAULT 1800",
         "agent": "TEXT NOT NULL DEFAULT 'codex'", "agent_version": "TEXT", "model": "TEXT",
+        "guest_runtime_fingerprint": "TEXT",
         "model_settings_json": "TEXT NOT NULL DEFAULT '{}'",
     },
     "replay_checks": {"timeout_seconds": "INTEGER NOT NULL DEFAULT 60"},
