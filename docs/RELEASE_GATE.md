@@ -50,10 +50,11 @@ are both **INFRASTRUCTURE BLOCKED** in the current environment. This is a
 validation gap, not evidence of an implementation failure, and it does not turn
 any of Gates 1–4 or 9 into PASS. These are unvalidated requirements, not demonstrated implementation failures.
 
-[CI passed all four jobs](https://github.com/larhalt0515/reflex/actions/runs/37793077910) on original candidate commit `69d939757646bf12645e05d349539acd2eedca3c`.
-The local rename still requires remote CI after an approved push. Authenticated
-live integration remains separate follow-up work. A future release review must reassess every item against its real release
-case evidence; this document does not approve a release or waive a failed gate.
+[GitHub Actions passed all four jobs](https://github.com/larhalt0515/retryloom/actions/runs/37880750919)
+on the pushed rename commit `adc2f16e97013630261964537e8ad83b409cc2a2`.
+This CI result does not validate authenticated live integration or real-agent
+improvement. A future release review must reassess every item against its real
+release case evidence; this document does not approve a release or waive a failed gate.
 
 ## Local implementation closure
 
@@ -61,8 +62,8 @@ The existing components are now connected through Init/Learn/Replay CLI, with
 explicit agent execution, unchanged Lesson lifecycle and deterministic fixture
 coverage. [CLI regression tests](../tests/test_release_cli.py) exercise canonical
 synthetic import through Stats, candidate provenance, isolation, baseline and
-error handling. [CI](../.github/workflows/tests.yml) passed remotely for the original
-candidate; renamed-code CI and real provider validation remain separate. All real-case Gates must
+error handling. [CI](../.github/workflows/tests.yml) passed remotely for the
+pushed rename commit; real provider validation remains separate. All real-case Gates must
 be reassessed after the [external procedure](FOLLOW_UP.md); local tests do not
 prove measured real-agent improvement.
 

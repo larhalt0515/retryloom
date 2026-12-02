@@ -12,11 +12,12 @@ currently means saved-session parsing, not authenticated live Replay.
 The [CI configuration](../.github/workflows/tests.yml) installs the package,
 runs the deterministic suite, and checks help without provider authentication.
 Local syntax/command validation is distinct from a passing GitHub Actions run.
-The original candidate is public at [larhalt0515/reflex](https://github.com/larhalt0515/reflex).
-[Remote CI passed all four jobs](https://github.com/larhalt0515/reflex/actions/runs/37793077910) on `69d939757646bf12645e05d349539acd2eedca3c`.
-The Retryloom rename is local only; its CI has not run remotely. No tag, GitHub
-Release or PyPI publication exists. Wheel/sdist installation is tested locally; private state and retained
-benchmark databases/bundles are excluded from package archives.
+The public repository is [larhalt0515/retryloom](https://github.com/larhalt0515/retryloom).
+The Retryloom rename was committed as `adc2f16e97013630261964537e8ad83b409cc2a2`
+and pushed. [GitHub Actions passed all four jobs](https://github.com/larhalt0515/retryloom/actions/runs/37880750919)
+on that commit. No tag, GitHub Release or PyPI publication exists. Wheel/sdist
+installation is tested locally; private state and retained benchmark databases/bundles
+are excluded from package archives.
 
 The [Release Gate](RELEASE_GATE.md) has 9 controlled/local PASS entries and 5
 **EXTERNAL VALIDATION REQUIRED** entries. None of those five is release PASS.
@@ -44,20 +45,18 @@ This does not change the nine controlled/local and five external Release Gates.
 
 | ID | Work remaining | Approval / evidence |
 |---|---|---|
-| CI-1 | Verify CI again after the approved rename commit/push. Original candidate CI already passed all four jobs. | Rename commit, GitHub rename, origin reconciliation and push have separate approval gates; no provider secrets or live tests. |
 | LIVE-1 | Exercise authenticated Codex in a suitable confined host; separately establish a Claude live runner/execution path before claiming that capability. | Approve the exact command, provider/network exposure and host isolation first. Do not retry nested sandbox-exec or weaken safety here. |
 | EVIDENCE-1 | Establish a real failure/correction/Lesson chain, then measure fair CONTROL/REFLEX outcomes. | Use the preregistration procedure below. Neutral/negative/invalid results remain evidence; never replace them to rescue a claim. |
-| COMMIT-1 | Create a reviewed local rename commit. | Gate B approval required. The original candidate is already committed; no rename commit or tag has been created. |
 | RELEASE-1 | Reassess all 14 Gates against the selected real release case; review package/privacy/source state. | Every Gate must PASS before release. Tag/push/package publication/artifact upload each needs explicit approval. |
 
 ## Reproducible external procedure — not execution authorization
 
-1. **Approve an environment and exact Retryloom commit.** Use a dedicated host/container
-   with an enforced filesystem boundary for the provider CLI and descendants.
-   Retryloom source must be read-only and never the child cwd. The original candidate
-   commit is `69d939757646bf12645e05d349539acd2eedca3c`; it does not include this rename.
-   After rename commit approval, record that exact new SHA for real-provider
-   validation. No provider execution is authorized by this document.
+1. **Use the pushed Retryloom commit for any approved external validation.** The
+   rename commit is `adc2f16e97013630261964537e8ad83b409cc2a2`; the original
+   candidate commit `69d939757646bf12645e05d349539acd2eedca3c` predates the rename.
+   Use a dedicated host/container with an enforced filesystem boundary for the
+   provider CLI and descendants. Retryloom source must be read-only and never the
+   child cwd. No provider execution is authorized by this document.
 2. **Restore one predeclared small CSV repository.** The retained
    [base bundle](../benchmarks/results/csv-fixture-neutral-20261008/base.bundle)
    contains exact base `08f8f4c949d280984cf1b17551ae36f2df2f8020`.
@@ -128,20 +127,13 @@ No action above is approved merely by being documented. No current live request,
 authentication change, commit, tag, push, publication or artifact transmission is
 part of the local closure.
 
-## Proposed commit scope (approval required)
+## Rename completion
 
-The original 88-file candidate is already committed and public. This local rename
-changes package/source paths, CLI/runtime identity, tests, CI and documentation.
-The retained synthetic database, bundle and other trial artifacts remain unchanged.
-No rename commit, public repository rename, origin change or push has occurred.
-
-Excluded: `.git/`, `.venv/`, `__pycache__/`, `.pytest_cache/`, `.retryloom/`,
-legacy `.reflex/`, `dist/`, `build/`, `*.egg-info/`, temporary build/cache/smoke
-paths, authentication files, personal sessions and unrelated workspace files.
-No runtime state is automatically migrated or deleted.
-
-Suggested rename commit: `Rename Reflex to Retryloom before v0.1 release`.
-An eventual `v0.1.0` tag requires all Gates to pass and separate approval.
+The Retryloom rename was committed as `adc2f16e97013630261964537e8ad83b409cc2a2`,
+pushed to `larhalt0515/retryloom`, and passed all four GitHub Actions jobs. This
+does not authorize provider execution, release, tag, package publication or
+artifact transmission. The `v0.1.0` tag still requires all Gates to pass and
+separate approval.
 
 Current source layout (historical evidence paths intentionally retain their names):
 

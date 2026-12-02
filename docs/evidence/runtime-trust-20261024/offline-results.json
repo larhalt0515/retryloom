@@ -1,0 +1,52 @@
+{
+  "authenticated_ready": "NOT_VERIFIED",
+  "authentication_started": false,
+  "external_network": false,
+  "independent_review": "APPROVE_OFFLINE_VERIFIER_SCOPE",
+  "limitations": [
+    "No actual controller deployment or registered trust input verified",
+    "No authenticated readiness issuer or real auth operation",
+    "Request-boundary revocation cannot undo an in-flight operation",
+    "No global revocation registry",
+    "Synthetic keys are fixture-only; no private bytes retained"
+  ],
+  "production_anchor_registered": false,
+  "provider_executions": 0,
+  "real_agent_e2e": "NOT_VERIFIED",
+  "real_private_keys_used": false,
+  "regressions": [
+    {
+      "deselected": 2,
+      "elapsed_seconds": 7.62,
+      "passed": 150,
+      "reason": "unchanged descendant cleanup tests not rerun",
+      "scope": "trust + isolation status + descriptor regressions"
+    },
+    {
+      "elapsed_seconds": 15.07,
+      "execution": "one-time approved outside sandbox after EPERM",
+      "passed": 48,
+      "scope": "AF_UNIX + CLI synthetic integration"
+    },
+    {
+      "elapsed_seconds": 5.57,
+      "execution": "one-time approved outside sandbox after EPERM",
+      "passed": 1,
+      "scope": "CLI fingerprint integration after final digest binding change"
+    }
+  ],
+  "release_ready": false,
+  "scope": "OFFLINE_TRUST_VERIFIER_ONLY",
+  "source_sha256": {
+    "docs/LINUX_GUEST_RUNTIME.md": "902670c1383be3886ca28470de631f1ef78b80b6fc42b86833335075ff015845",
+    "docs/RUNTIME_TRUST.md": "6605cf89980119247943a248a57f00f1fffbe10179febf696feb39664a5949e0",
+    "src/retryloom/replay/guest_transport.py": "3a16fbe12fe93a1b22417d5fa36f338661dfbe62e5ad2be22406e83f52d0f26d",
+    "src/retryloom/replay/runtime.py": "a3a404a54fe69d04c19f872c4b51a8f8ceea4ad51e9a51afd48353351f88b3a7",
+    "src/retryloom/replay/runtime_attestation.py": "9842739f75a7638f6f47a77653b693f740dda0e5ee4960f57d639e41e7e5bf45",
+    "tests/test_codex_boundary_integration.py": "faf668e26d2566a29bb49eeae881c50381b16bc9300af44878bb871c0858a329",
+    "tests/test_guest_transport.py": "5f1f2c8c97ad4e461f9bbe8794e4764e15b0545ef3c9d4d65efe8b6e5e1de6fd",
+    "tests/test_isolation_readiness_boundary.py": "6c8558ee6ebce225417b5e8ed0c077fc96c34f052288908fc9d6b91b81404265",
+    "tests/test_trust_anchor_boundary.py": "b2f3d5aba1ea5cc18027daadc36f63748b40d69c5e1738522b93c723371386d9"
+  },
+  "vm_runs": 0
+}

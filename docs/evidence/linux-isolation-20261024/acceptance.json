@@ -1,0 +1,92 @@
+{
+  "acceptance": "PASS",
+  "authenticated_ready": "NOT_VERIFIED",
+  "guest_ack_status": "INFERRED_FROM_ACK_GATED_CONTROL_FLOW_AND_SUBSEQUENT_OBSERVATIONS",
+  "historical_offline_results": {
+    "power_identity_passed": 11,
+    "prior25_reused": true,
+    "related_exit_protocol_passed": 37,
+    "rerun_during_closure": false
+  },
+  "independent_review": {
+    "browser_review_performed": false,
+    "kind": "READ_ONLY_INTERNAL_ADVISOR",
+    "verdict": "APPROVE_PROBE_SCOPE"
+  },
+  "legacy_power_serial_marker": "UNKNOWN",
+  "new_authentication_attempts": 0,
+  "new_provider_executions": 0,
+  "new_vm_runs_during_closure": 0,
+  "normal_vm_stop_observed": true,
+  "offline_regression": {
+    "execution_scope": "MOCK_ONLY_NO_IPC_VM_AUTH_NETWORK",
+    "exit_code": 0,
+    "new_readiness_cases_passed": 16,
+    "related_suite": {
+      "exit_code": 0,
+      "files": [
+        "tests/test_isolation_readiness_boundary.py",
+        "tests/test_runtime_attestation.py"
+      ],
+      "passed": 22,
+      "seconds": 0.11
+    },
+    "seconds": 0.12
+  },
+  "outer_shell_identity": "OUTER_PROBE_SHELL_NOT_PID1",
+  "power_exec_evidence": "OWN_CHILD_PTRACE_EVENT_EXEC",
+  "power_return_code": null,
+  "real_agent_e2e": "NOT_VERIFIED",
+  "reboot_syscall_observed": false,
+  "recorded_at": "2026-10-23T21:52:22.577661+00:00",
+  "release_ready": false,
+  "reviewed_acceptance_predicate": "def probe_success(result: dict) -> bool:\n    return (\n        result[\"vm_policy_seen\"] and result[\"vm_started\"] and\n        result[\"host_vsock_connection_accepted\"] and\n        result[\"host_vsock_message_valid\"] and\n        result[\"host_vsock_response_sent\"] and\n        result[\"host_vsock_response_valid\"] and\n        result[\"host_vsock_connection_closed\"] and\n        result[\"host_vsock_listener_registered\"] and result[\"host_vsock_callback\"] and\n        result[\"guest_controller_probe\"] and\n        result[\"guest_vsock_setup_entered\"] and result[\"guest_vsock_module_loaded\"] and\n        result[\"guest_vsock_api_available\"] == \"YES\" and result[\"guest_vsock_socket_created\"] and\n        result[\"guest_vsock_connect\"] and result[\"guest_vsock_message_sent\"] and\n        result[\"guest_vsock_response_received\"] and result[\"guest_vsock_response_valid\"] and\n        result[\"guest_vsock_failure_stage\"] == \"NONE\" and\n        result[\"guest_vsock_failure_category\"] == \"NONE\" and result[\"guest_vsock_complete\"] and\n        result[\"guest_python_present\"] and result[\"guest_bwrap_present\"] and\n        result[\"guest_probe_directory\"] and\n        result[\"guest_sys_mount\"] == \"PASS\" and\n        result[\"guest_net_enumeration\"] == \"PASS\" and\n        result[\"guest_net_loopback_only\"] == \"PASS\" and\n        result[\"guest_net_namespace_id\"] == \"OBSERVED\" and\n        result[\"guest_network_namespace\"] and result[\"guest_source_exclusion\"] and\n        result[\"guest_namespace_isolation\"] and result[\"guest_tool_socket_denial\"] and\n        result[\"guest_namespace_enforcement\"] == \"PASS\" and\n        result[\"guest_namespace_diagnostic_complete\"] and\n        result[\"guest_namespace_failure_stage\"] == \"NONE\" and\n        result[\"guest_pid_namespace_baseline\"] == \"OBSERVED\" and\n        result[\"guest_pid_namespace_child\"] == \"OBSERVED\" and\n        result[\"guest_pid_namespace_different\"] == \"YES\" and\n        result[\"guest_pid_namespace_proc_root\"] == \"PASS\" and\n        result[\"guest_pid_namespace_process_scope\"] == \"PASS\" and\n        result[\"guest_pid_namespace_structural\"] == \"PASS\" and\n        result[\"guest_first_failure_stage\"] == \"NONE\" and\n        result[\"guest_descendant_containment\"] and result[\"guest_bounded_timeout\"] and\n        result[\"guest_probe_complete\"] and result[\"guest_completion_marker_reached\"] and\n        result[\"guest_shutdown_requested\"] and result[\"guest_shutdown_marker_reached\"] and\n        result[\"offline_setup_exit\"] == 0 and result[\"vm_guest_stopped\"] and\n        not result[\"vm_forced_stopped\"] and result[\"process_exit_code\"] == 0 and\n        result[\"process_reaped\"] and result[\"temp_cleanup\"] and\n        result[\"canonical_hashes_unchanged\"] and not result[\"timed_out\"] and\n        not result[\"cleanup_error\"] and\n        result[\"exit_protocol_valid\"] and not result[\"exit_protocol_error\"] and\n        result[\"outer_shell_exit_code\"] == 0 and result[\"power_exec_observed\"] and\n        result[\"power_return_code\"] is None and result[\"exit_receipts_persisted\"]\n    )",
+  "run_source": "/private/tmp/retryloom-exit-protocol.7GQiwp/power-path-fix-leqtxew8",
+  "schema": "retryloom.isolation-acceptance-closure.v1",
+  "scope": "EXACT_DISPOSABLE_ISOLATION_PROBE_ONLY",
+  "source_files": {
+    "exit-receipts.json": {
+      "sha256": "a00b9ed034debd8d92d9e5b13edb7a228073709d79652e1fa48b793634137fdc",
+      "size": 240,
+      "source": "/private/tmp/retryloom-exit-protocol.7GQiwp/power-path-fix-leqtxew8/exit-receipts.json"
+    },
+    "manifest.json": {
+      "sha256": "c310311be818176e22b9a45cbe33db66bc33118983319069fc0affb61bfe1a65",
+      "size": 3065,
+      "source": "/private/tmp/retryloom-exit-protocol.7GQiwp/power-path-fix-leqtxew8/manifest.json"
+    },
+    "result.json": {
+      "sha256": "9af60e0685d30e4b0495fcc35d0f5a813910954a269bfe6a22523bf61786b7ee",
+      "size": 5546,
+      "source": "/private/tmp/retryloom-exit-protocol.7GQiwp/power-path-fix-leqtxew8/result.json"
+    }
+  },
+  "verification": {
+    "artifact_hashes_checked": {
+      "APPROVAL_REVIEW.md": "a079f565167e00f8c4c44586925c191e3cabd560c171b9d46f73c1178f6603c9",
+      "exit-receipts.json": "a00b9ed034debd8d92d9e5b13edb7a228073709d79652e1fa48b793634137fdc",
+      "exitwire.py": "93daac8a6f55996175ffdc215880acf9b62db9c368733d56803edcac4cf7d22d",
+      "isolation-probe-vm": "b0b16189f6cb22d4f5b5fd9e09d8a7d3506585e80ee41a60d469ef6f300dc360",
+      "isolation_probe_vm.swift": "2f66995902f63ca8540f85d835acafab7afe7f2c0d84ee594bf226940cfcae74",
+      "manifest.json": "c310311be818176e22b9a45cbe33db66bc33118983319069fc0affb61bfe1a65",
+      "namespace_probe.py": "397fbe20bb005c34f3fd07a6436701bd08c04bf8eaefd2ae56fef86d31a21cf1",
+      "outer.sh": "d724f7cf7b6b61e9feb72b75cdb57fd0df2ccae33d27610bd6b4c483f22283a1",
+      "ptrace_exec.py": "4559354d20c628d333ca06a74c10ddd1f032327a8839d00bb3855a7ec72a846f",
+      "result.json": "9af60e0685d30e4b0495fcc35d0f5a813910954a269bfe6a22523bf61786b7ee",
+      "run_isolation_probe.py": "be33d302031cad507a2d29dd8794fa08a128fe9a45ee749655619b8c294436b0",
+      "seed-final.iso": "700626705904090ae7319878a254648d203f99965057dffeef5eb1a6c1efe3e4",
+      "setup.sh": "dcfb340f9a4806a894a3dcc318d672988238ce464b93cdb5394d66b4c547ed17",
+      "supervisor.py": "0c6a6167fed6bb21728985633c27e8e5d69a762906be8b7c80ef697f456e5a95",
+      "test_exit_protocol.py": "409a235030fc88a3f652be8d3a4066cb70b4c573fdab2fc02793fd16f681f52a",
+      "test_power_identity.py": "916237744a14e39555e165d36d90c2fba4320324bf8ea2d6588d3babfb1c7f0e"
+    },
+    "authenticated_ready": "NOT_VERIFIED",
+    "canonical_hashes_before_after": "MATCH",
+    "negative_predicate_cases": 20,
+    "new_vm_runs": 0,
+    "original_predicate": "PASS",
+    "probe_acceptance": "PASS",
+    "receipts_match": true,
+    "strict_json": "PASS"
+  }
+}

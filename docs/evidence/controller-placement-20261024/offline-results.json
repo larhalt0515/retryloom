@@ -1,0 +1,50 @@
+{
+  "scope": "OFFLINE_CONTROLLER_PLACEMENT_AND_HARDENING",
+  "controller": "MacBook Air M4 host",
+  "custodian": "user",
+  "separate_signer_keys": true,
+  "runtime_implementation": "PARTIAL",
+  "authenticated_ready": "NOT_VERIFIED",
+  "production_public_key": "UNCONFIRMED",
+  "production_pin": "UNCONFIRMED",
+  "real_keys_generated": false,
+  "real_private_keys_used": false,
+  "trust_registered": false,
+  "vm_runs": 0,
+  "external_network": false,
+  "authentication_started": false,
+  "provider_executions": 0,
+  "git_head_index_changed": false,
+  "canonical_vm_artifacts_touched": false,
+  "independent_review": "APPROVE_LIMITED_OFFLINE_DIFF_BASED_ON_SUPPLIED_CODE",
+  "regressions": [
+    {
+      "passed": 166,
+      "deselected": 2,
+      "elapsed_seconds": 7.8,
+      "scope": "trust/status/guest/lifecycle; unchanged real descendant tests excluded"
+    },
+    {
+      "passed": 18,
+      "elapsed_seconds": 0.07,
+      "scope": "Linux runtime/CoW"
+    }
+  ],
+  "static_checks": {
+    "ast_parse": "PASS",
+    "git_diff_check": "PASS"
+  },
+  "fixed": [
+    "same root/runtime signer accepted",
+    "parent/unrelated group signal target allowed",
+    "unreaped process hidden after wait timeout"
+  ],
+  "source_sha256": {
+    "src/retryloom/replay/runtime.py": "e78a20b8c8a5a7c47e2b74407ac52cddac2cb783a5d20792086b8d65f3c60f3f",
+    "src/retryloom/replay/managed_runtime.py": "c2a3caf9986c4acce0dff325135a45299a96ea452b5e63a0faf581c667a1c8b8",
+    "tests/test_trust_anchor_boundary.py": "0fca0fd7ad58790c04ba60b1621029bbef4677e8727b7fd368e4f9c1f6095bce",
+    "tests/test_managed_runtime.py": "157bf7c78ee2da050b9ab0213ef9cd3ec3a6a6ab8ec607f49643f6373ed6cd3a",
+    "docs/RUNTIME_TRUST.md": "d87202feb4dc6f93dde83036fe4a82832de599f6bcccc103ede2b3f8939301aa",
+    "tasks/hold-authenticated-runtime.md": "ccc56f66bf9354e765d3b0e64e4be76c2415bb7dee5301f3c55e29cc44adcadd"
+  }
+}

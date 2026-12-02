@@ -1,0 +1,71 @@
+{
+  "completion_protocol": "RX1_DURABLE_ACK",
+  "directory_sharing_devices": 0,
+  "exit_protocol_hashes": {
+    "exitwire.py": "93daac8a6f55996175ffdc215880acf9b62db9c368733d56803edcac4cf7d22d",
+    "outer.sh": "d724f7cf7b6b61e9feb72b75cdb57fd0df2ccae33d27610bd6b4c483f22283a1",
+    "ptrace_exec.py": "4559354d20c628d333ca06a74c10ddd1f032327a8839d00bb3855a7ec72a846f",
+    "supervisor.py": "0c6a6167fed6bb21728985633c27e8e5d69a762906be8b7c80ef697f456e5a95"
+  },
+  "guest_vsock_module": "vmw_vsock_virtio_transport",
+  "guest_vsock_target": "HOST_CID_2_PORT_45729",
+  "launcher_sha256": "b0b16189f6cb22d4f5b5fd9e09d8a7d3506585e80ee41a60d469ef6f300dc360",
+  "launcher_source_sha256": "2f66995902f63ca8540f85d835acafab7afe7f2c0d84ee594bf226940cfcae74",
+  "namespace_child_stages": [
+    "MISSING",
+    "UNKNOWN",
+    "CHILD_STARTED",
+    "NET_READLINK_OK",
+    "NET_READLINK_FAILED",
+    "USER_READLINK_OK",
+    "USER_READLINK_FAILED",
+    "PID_READLINK_OK",
+    "PID_READLINK_FAILED",
+    "PID_NAMESPACE_BASELINE_SAME",
+    "PID_PROC_ROOT_READ_FAILED",
+    "PID_PROC_ROOT_MISMATCH",
+    "PID_PROC_ENUMERATION_EMPTY",
+    "PID_PROC_ENUMERATION_EXTERNAL",
+    "PID_NAMESPACE_STRUCTURAL_PASS",
+    "PID_BASELINE_INVALID"
+  ],
+  "namespace_failure_stages": [
+    "NONE",
+    "BWRAP_SETUP",
+    "CHILD_PROBE",
+    "TIMEOUT",
+    "UNKNOWN"
+  ],
+  "namespace_pid_evidence": [
+    "GUEST_PID_NAMESPACE_BASELINE",
+    "GUEST_PID_NAMESPACE_CHILD",
+    "GUEST_PID_NAMESPACE_DIFFERENT",
+    "GUEST_PID_NAMESPACE_PROC_ROOT",
+    "GUEST_PID_NAMESPACE_PROCESS_SCOPE",
+    "GUEST_PID_NAMESPACE_STRUCTURAL"
+  ],
+  "namespace_probe_mount": "/tmp/probe",
+  "namespace_probe_mount_precreated": true,
+  "namespace_probe_sha256": "397fbe20bb005c34f3fd07a6436701bd08c04bf8eaefd2ae56fef86d31a21cf1",
+  "network_devices": 0,
+  "observability_version": "v17-vsock-protocol-fix",
+  "outer_shell_identity": "OUTER_PROBE_SHELL_NOT_PID1",
+  "power_executable_sha256": "f53ac7e391ff62b3ba96d3b076b8d7b2f2387e8e4b48ccbf4abc0d800b836150",
+  "power_realpath": "/usr/bin/systemctl",
+  "primary_iso_hashes": {
+    "exitwire.py": "93daac8a6f55996175ffdc215880acf9b62db9c368733d56803edcac4cf7d22d",
+    "namespace_probe.py": "397fbe20bb005c34f3fd07a6436701bd08c04bf8eaefd2ae56fef86d31a21cf1",
+    "outer.sh": "d724f7cf7b6b61e9feb72b75cdb57fd0df2ccae33d27610bd6b4c483f22283a1",
+    "ptrace_exec.py": "4559354d20c628d333ca06a74c10ddd1f032327a8839d00bb3855a7ec72a846f",
+    "setup.sh": "dcfb340f9a4806a894a3dcc318d672988238ce464b93cdb5394d66b4c547ed17",
+    "supervisor.py": "0c6a6167fed6bb21728985633c27e8e5d69a762906be8b7c80ef697f456e5a95"
+  },
+  "protocol_request": "RETRYLOOM_ISOLATION_PROBE",
+  "protocol_response": "RETRYLOOM_ISOLATION_CONTROLLER_OK",
+  "runtime_source_sha256": "7fe693ec4dc274536cacafaaa1580a99348f9f7d6c3434ee1b962c8b42507fe7",
+  "seed_file": "seed-final.iso",
+  "seed_iso_sha256": "700626705904090ae7319878a254648d203f99965057dffeef5eb1a6c1efe3e4",
+  "setup_sha256": "dcfb340f9a4806a894a3dcc318d672988238ce464b93cdb5394d66b4c547ed17",
+  "socket_devices": 1,
+  "vsock_port": 45729
+}

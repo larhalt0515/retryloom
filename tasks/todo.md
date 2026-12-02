@@ -1,0 +1,4 @@
+- [x] Add failing tests for the host launch plan and Linux executor. Evidence: `tests/test_linux_runtime.py`; offline contract coverage passes.
+- [x] Implement the smallest fail-closed host/guest runtime slice. Evidence: `src/retryloom/replay/linux_runtime.py` and `src/retryloom/replay/managed_runtime.py`.
+- [x] Add attestation/readiness regression coverage. Evidence: `tests/test_runtime_attestation.py`, `tests/test_guest_runtime.py`, and `tests/test_guest_transport.py`.
+- [x] Run targeted tests and review protected-state preservation. Evidence: 255 targeted tests passed in the normal local environment; canonical artifacts and Git state preserved.
