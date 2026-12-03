@@ -9,8 +9,10 @@ import sys
 import pytest
 
 from retryloom.replay.auth import (AUTH_ENVIRONMENT_MARKER, HOST_AUTH_ENV_KEYS,
-                                   BoundaryConfigurationError,
-                                   approved_execution_environment)
+                                   BoundaryConfigurationError)
+from retryloom.replay.host_policy import (
+    ExecutionLayout, HostPolicyError, approved_execution_environment,
+)
 from retryloom.replay.isolation import baseline_environment, run_environment
 from retryloom.replay.runner import CodexRunner
 from retryloom.replay.subprocess import execute_process
@@ -22,15 +24,20 @@ DUMMY = "SYNTHETIC_DUMMY_CREDENTIAL_NOT_A_REAL_SECRET"
 @pytest.fixture
 def isolated(tmp_path):
     root = tmp_path / "retryloom-replay-offline"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     target = root / "repository"
-    target.mkdir()
-    (target / ".git").mkdir()
+    target.mkdir(mode=0o700)
+    (target / ".git").mkdir(mode=0o700)
     return target, root
 
 
 def marker(names):
     return json.dumps(names)
+
+
+def _approve(target, env):
+    return approved_execution_environment(
+        target, env, layout=ExecutionLayout.measured_run(target))
 
 
 def test_allowlisted_names_are_fixed():
@@ -85,8 +92,8 @@ def test_marker_names_outside_allowlist_are_rejected(isolated, names):
     assert AUTH_ENVIRONMENT_MARKER not in env
     # Rebuild the expected isolated env without re-creating its directories.
     full = {**env, AUTH_ENVIRONMENT_MARKER: marker(names)}
-    with pytest.raises(BoundaryConfigurationError, match="authentication"):
-        approved_execution_environment(target, full)
+    with pytest.raises(HostPolicyError, match="authentication"):
+        _approve(target, full)
 
 
 def test_opt_in_without_marker_fails_closed(isolated):
@@ -110,8 +117,8 @@ def test_marker_with_missing_value_fails_closed(isolated):
     target, root = isolated
     env = run_environment(root, {"PATH": "fixture", AUTH_ENVIRONMENT_MARKER: marker(["OPENAI_API_KEY"])}, 0)
     assert AUTH_ENVIRONMENT_MARKER not in env
-    with pytest.raises(BoundaryConfigurationError, match="missing"):
-        approved_execution_environment(target, {
+    with pytest.raises(HostPolicyError, match="missing"):
+        _approve(target, {
             **env, AUTH_ENVIRONMENT_MARKER: marker(["OPENAI_API_KEY"]),
         })
 
@@ -143,9 +150,10 @@ def test_dummy_value_reaches_child_process_only_through_opt_in(isolated):
     assert result.success
     assert "OPENAI_API_KEY" not in json.loads(result.stdout)
 
-    approved = CodexRunner(host_auth_environment=True)._execution_environment(target, dict(env))
-    # The launcher PATH crosses only on opt-in so the pinned executable resolves.
-    assert approved["PATH"] == "fixture"
+    layout = ExecutionLayout.measured_run(target, fixed_path="/usr/bin")
+    approved = CodexRunner(host_auth_environment=True, execution_layout=layout)._execution_environment(
+        target, dict(env))
+    assert approved["PATH"] == "/usr/bin"
     result = execute_process([sys.executable, "-B", "-c", child], target, approved, 10)
     assert result.success
     observed = json.loads(result.stdout)

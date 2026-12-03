@@ -9,8 +9,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import pytest
 
-from retryloom.replay.auth import (CodexAuthBoundary, BoundaryConfigurationError,
-                                  BoundaryUnavailableError, approved_execution_environment)
+from retryloom.replay.auth import (
+    CodexAuthBoundary, BoundaryConfigurationError, BoundaryUnavailableError,
+)
+from retryloom.replay.host_policy import (
+    ExecutionLayout, HostPolicyError, approved_execution_environment,
+)
 from retryloom.replay.runner import CodexRunner
 from retryloom.replay.isolation import run_environment
 from retryloom.replay.subprocess import execute_process
@@ -28,12 +32,17 @@ def no_provider(monkeypatch):
 @pytest.fixture
 def context(tmp_path):
     root = tmp_path / "retryloom-replay-offline"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     target = root / "repository"
-    target.mkdir()
-    (target / ".git").mkdir()
+    target.mkdir(mode=0o700)
+    (target / ".git").mkdir(mode=0o700)
     env = run_environment(root, {}, 0)
     return target, env
+
+
+def _approve(target, env):
+    return approved_execution_environment(
+        target, env, layout=ExecutionLayout.measured_run(target))
 
 
 def test_cli_guest_manifest_runs_readonly_auth_preflight_and_gated_execute(tmp_path,no_provider):
@@ -141,9 +150,14 @@ def test_disposable_context_and_runner_environment_allowlist(context):
     env.update(OPENAI_API_KEY="SYNTHETIC_SECRET_CANARY", PATH="host-path", PYTHONPATH="host-path",
                HTTPS_PROXY="host-proxy", OTHER="unapproved")
     approved = CodexRunner()._execution_environment(target, env)
-    assert set(approved) == {"HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+    assert set(approved) == {
+        "HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
         "XDG_STATE_HOME", "XDG_DATA_HOME", "TMPDIR", "PYTHONPYCACHEPREFIX",
-        "PYTHONHASHSEED", "RETRYLOOM_RUN_SEED", "TMP", "TEMP", "PYTHONDONTWRITEBYTECODE"}
+        "PYTHONHASHSEED", "RETRYLOOM_RUN_SEED", "TMP", "TEMP",
+        "PYTHONDONTWRITEBYTECODE", "LANG", "LC_ALL", "TZ",
+        "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_OPTIONAL_LOCKS",
+        "GIT_NO_REPLACE_OBJECTS",
+    }
     assert "CANARY" not in json.dumps(approved)
     assert env["PATH"] == "host-path"
 
@@ -153,19 +167,19 @@ def test_disposable_context_and_runner_environment_allowlist(context):
 def test_no_host_state_fallback(context, key):
     target, env = context
     env[key] = "SYNTHETIC_PRIVATE_PATH"
-    with pytest.raises(BoundaryConfigurationError) as error:
-        approved_execution_environment(target, env)
+    with pytest.raises(HostPolicyError) as error:
+        _approve(target, env)
     assert "PRIVATE_PATH" not in str(error.value)
     del env[key]
-    with pytest.raises(BoundaryConfigurationError):
-        approved_execution_environment(target, env)
+    with pytest.raises(HostPolicyError):
+        _approve(target, env)
 
 
 def test_source_checkout_and_unrelated_target_rejected(context, tmp_path):
     source = Path(__file__).resolve().parents[1]
     for target in (source, tmp_path, Path("repository")):
-        with pytest.raises(BoundaryConfigurationError):
-            approved_execution_environment(target, context[1])
+        with pytest.raises(HostPolicyError):
+            _approve(target, context[1])
 
 
 @pytest.mark.parametrize("kind", ["target", "state", "git"])
@@ -178,14 +192,14 @@ def test_symlink_substitution_rejected(context, tmp_path, kind):
         (target / ".git").rmdir()
     path.rmdir()
     path.symlink_to(external, target_is_directory=True)
-    with pytest.raises(BoundaryConfigurationError):
-        approved_execution_environment(target, env)
+    with pytest.raises(HostPolicyError):
+        _approve(target, env)
 
 
 def test_offline_descendant_inherits_filtered_environment(context):
     target, env = context
     env["OPENAI_API_KEY"] = "SYNTHETIC_SECRET_CANARY"
-    approved = approved_execution_environment(target, env)
+    approved = _approve(target, env)
     # Local Python only. This proves environment inheritance, not OS confinement.
     child = "import os,json; print(json.dumps(dict(os.environ)))"
     parent = "import subprocess,sys; subprocess.run([sys.executable,'-B','-c'," + repr(child) + "],check=True)"

@@ -6,8 +6,8 @@ provisions a runtime. Valid configuration is not evidence of a working boundary.
 
 The 2026-12-01 owner decision (docs/DECISIONS.md) adds an explicit host
 authentication path: with caller opt-in, only allowlisted auth variable NAMES
-from the host environment and the owner Codex state path reach the child.
-Credential values are never read, copied, or logged by Retryloom.
+are selected. Their values may be transferred opaquely to the child, but are
+not interpreted, logged, or persisted by Retryloom.
 """
 from dataclasses import dataclass, fields
 import hashlib
@@ -15,11 +15,8 @@ import ipaddress
 import json
 import re
 from urllib.parse import urlsplit
-from pathlib import Path
 
-# Allowlisted auth variable names only; values pass through opaquely at spawn.
-HOST_AUTH_ENV_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
-AUTH_ENVIRONMENT_MARKER = "RETRYLOOM_AUTH_ENVIRONMENT_JSON"
+from .host_policy import AUTH_ENVIRONMENT_MARKER, HOST_AUTH_ENV_KEYS
 
 
 class BoundaryConfigurationError(ValueError):
@@ -136,62 +133,3 @@ class CodexAuthBoundary:
         return f"CodexAuthBoundary(fingerprint='{self.fingerprint}', execution_ready=False)"
 
 
-def approved_execution_environment(cwd: Path, env: dict[str, str]) -> dict[str, str]:
-    """Validate owned Replay layout and filter environment; NOT an OS sandbox.
-
-    Used only after runtime readiness. Path checks alone never authorize
-    execution. Descendant confinement must be supplied by the external runtime,
-    which is currently unavailable.
-
-    Since the 2026-12-01 owner decision, the caller-supplied allowlisted auth
-    variable names (auth_environment) are copied into the child. Values are
-    passed opaquely: this function never reads or logs them.
-    """
-    paths = {"HOME": "home", "CODEX_HOME": "codex", "XDG_CONFIG_HOME": "config",
-             "XDG_CACHE_HOME": "cache", "XDG_STATE_HOME": "state", "XDG_DATA_HOME": "data",
-             "TMPDIR": "tmp", "PYTHONPYCACHEPREFIX": "pycache"}
-    auth_environment = env.get("RETRYLOOM_AUTH_ENVIRONMENT_JSON")
-    try:
-        target = Path(cwd)
-        root = target.parent
-        source = Path(__file__).resolve().parents[3]
-        if (not target.is_absolute() or target.name != "repository" or
-                not root.name.startswith("retryloom-replay-") or
-                target.resolve() != target or root.resolve() != root or
-                target.is_relative_to(source) or not target.is_dir() or
-                not (target / ".git").is_dir() or (target / ".git").is_symlink()):
-            raise BoundaryConfigurationError("invalid disposable execution target")
-        result = {}
-        for key, name in paths.items():
-            expected = root / name
-            if (env.get(key) != str(expected) or not expected.is_dir() or
-                    expected.resolve() != expected):
-                raise BoundaryConfigurationError("invalid isolated execution environment")
-            result[key] = str(expected)
-        for key in ("PYTHONHASHSEED", "RETRYLOOM_RUN_SEED"):
-            value = env.get(key)
-            if type(value) is not str or re.fullmatch(r"[0-9]{1,10}", value) is None:
-                raise BoundaryConfigurationError("invalid isolated execution seed")
-            result[key] = value
-        if auth_environment is not None:
-            names = json.loads(auth_environment)
-            if (type(names) is not list or any(type(name) is not str or name not in HOST_AUTH_ENV_KEYS
-                    for name in names) or len(names) != len(set(names))):
-                raise BoundaryConfigurationError("invalid host authentication environment")
-            for name in names:
-                value = env.get(name)
-                if type(value) is not str or not value:
-                    raise BoundaryConfigurationError("host authentication variable is missing")
-                result[name] = value
-        # Executable/runtime resolution must be pinned by the external launcher;
-        # host PATH, proxy, loader and Python injection variables are omitted.
-        # Only allowlisted auth names, when explicitly selected by the caller,
-        # cross from the host environment into the child. The marker itself never
-        # reaches the child: it is dropped from the returned environment.
-        result.pop(AUTH_ENVIRONMENT_MARKER, None)
-        result.update(TMP=result["TMPDIR"], TEMP=result["TMPDIR"], PYTHONDONTWRITEBYTECODE="1")
-        return result
-    except (OSError, TypeError, ValueError) as error:
-        if isinstance(error, BoundaryConfigurationError):
-            raise
-        raise BoundaryConfigurationError("invalid execution filesystem policy") from None

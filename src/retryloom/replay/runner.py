@@ -3,12 +3,8 @@ import hashlib
 from pathlib import Path
 from typing import Protocol
 
-from .auth import (
-    AUTH_ENVIRONMENT_MARKER,
-    BoundaryConfigurationError,
-    CodexAuthBoundary,
-    approved_execution_environment,
-)
+from .auth import AUTH_ENVIRONMENT_MARKER, BoundaryConfigurationError, CodexAuthBoundary
+from .host_policy import ExecutionLayout, HostPolicyError, approved_execution_environment
 from .guest_transport import ManagedGuestTransport
 from .isolation import git_command
 from .models import CheckResult, ReplayCheck, RunResult
@@ -34,12 +30,11 @@ class CodexRunner:
         boundary: CodexAuthBoundary | LinuxGuestBoundary | None = None,
         guest_transport: ManagedGuestTransport | None = None,
         host_auth_environment: bool = False,
+        execution_layout: ExecutionLayout | None = None,
     ):
         self.boundary = boundary
         self.guest_transport = guest_transport
-        # Host authentication path: 2026-12-01 owner decision (docs/DECISIONS.md).
-        # Only allowlisted auth variable NAMES cross from the host environment;
-        # values pass opaquely at spawn and are never read, copied, or logged.
+        self.execution_layout = execution_layout
         self.host_auth_environment = bool(host_auth_environment)
         guest_version_missing = False
         if type(boundary) is LinuxGuestBoundary:
@@ -74,23 +69,27 @@ class CodexRunner:
             ).hexdigest(),
         }
     def _execution_environment(self, cwd: Path, env: dict[str, str]) -> dict[str, str]:
-        # Auth variables cross only when this runner explicitly opted in
-        # (2026-12-01 owner decision). approved_execution_environment copies the
-        # caller-selected allowlisted auth variables opaquely and drops the
-        # marker itself; without opt-in the marker is removed so no auth passes.
+        if type(self.boundary) is LinuxGuestBoundary:
+            # Only local Git's executable path and paired seed are needed on host.
+            return {key: env[key] for key in ("PATH", "RETRYLOOM_RUN_SEED")
+                    if type(env.get(key)) is str}
+        layout = self.execution_layout or ExecutionLayout.measured_run(cwd)
+        if layout.kind != "measured_run":
+            raise BoundaryConfigurationError("runner requires a measured-run layout")
         if self.host_auth_environment:
             if AUTH_ENVIRONMENT_MARKER not in env:
                 raise BoundaryConfigurationError("host authentication environment was not provided")
-            approved = approved_execution_environment(cwd, env)
-            # The child must resolve the pinned executable: only the launcher
-            # PATH crossing is allowed here, values still come from the caller
-            # env (engine env), never from os.environ directly.
-            if "PATH" in env:
-                approved["PATH"] = env["PATH"]
-            return approved
+            return self._approved_environment(cwd, env, layout)
         spawn_env = dict(env)
         spawn_env.pop(AUTH_ENVIRONMENT_MARKER, None)
-        return approved_execution_environment(cwd, spawn_env)
+        return self._approved_environment(cwd, spawn_env, layout)
+
+    def _approved_environment(self, cwd: Path, env: dict[str, str],
+                              layout: ExecutionLayout) -> dict[str, str]:
+        try:
+            return approved_execution_environment(cwd, env, layout=layout)
+        except HostPolicyError as error:
+            raise BoundaryConfigurationError(str(error)) from None
 
 
     def boundary_metadata(self) -> dict:
@@ -185,7 +184,7 @@ class CodexRunner:
         self.validate_configuration()
         if type(self.boundary) is not LinuxGuestBoundary:
             raise BoundaryConfigurationError("guest checks require a managed Linux guest")
-        approved = approved_execution_environment(cwd, env)
+        approved = self._execution_environment(cwd, env)
         result = self.guest_transport.execute(
             "check",
             cwd=cwd,

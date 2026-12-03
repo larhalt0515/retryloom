@@ -102,7 +102,7 @@ def run_environment(root: Path, baseline: dict[str, str], seed: int) -> dict[str
              "XDG_DATA_HOME": root / "data", "CODEX_HOME": root / "codex",
              "TMPDIR": root / "tmp", "PYTHONPYCACHEPREFIX": root / "pycache"}
     for name, path in paths.items():
-        path.mkdir()
+        path.mkdir(mode=0o700)
         result[name] = str(path)
     result.update(TMP=result["TMPDIR"], TEMP=result["TMPDIR"],
                   PYTHONHASHSEED=str(seed), RETRYLOOM_RUN_SEED=str(seed))
@@ -134,6 +134,7 @@ def create_clone(source: Path, root: Path, commit: str, env: dict[str, str]) -> 
     git_command(root, env, "clone", "--no-local", "--no-hardlinks", "--no-checkout",
                 "--no-tags", "--template=", "--", str(seed), str(destination))
     git_command(destination, env, "checkout", "--detach", commit)
+    destination.chmod(0o700)
     if git_command(destination, env, "rev-parse", "HEAD") != commit:
         raise RuntimeError("clone HEAD differs from the resolved base commit")
     git_command(destination, env, "remote", "remove", "origin")
