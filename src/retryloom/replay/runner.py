@@ -69,10 +69,6 @@ class CodexRunner:
             ).hexdigest(),
         }
     def _execution_environment(self, cwd: Path, env: dict[str, str]) -> dict[str, str]:
-        if type(self.boundary) is LinuxGuestBoundary:
-            # Only local Git's executable path and paired seed are needed on host.
-            return {key: env[key] for key in ("PATH", "RETRYLOOM_RUN_SEED")
-                    if type(env.get(key)) is str}
         layout = self.execution_layout or ExecutionLayout.measured_run(cwd)
         if layout.kind != "measured_run":
             raise BoundaryConfigurationError("runner requires a measured-run layout")
@@ -184,7 +180,11 @@ class CodexRunner:
         self.validate_configuration()
         if type(self.boundary) is not LinuxGuestBoundary:
             raise BoundaryConfigurationError("guest checks require a managed Linux guest")
-        approved = self._execution_environment(cwd, env)
+        layout = self.execution_layout or ExecutionLayout.measured_run(cwd)
+        spawn_env = dict(env)
+        spawn_env.pop(AUTH_ENVIRONMENT_MARKER, None)
+        approved = self._approved_environment(
+            cwd, spawn_env, layout.for_required_check())
         result = self.guest_transport.execute(
             "check",
             cwd=cwd,

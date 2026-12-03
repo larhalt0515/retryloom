@@ -45,7 +45,7 @@ def prepare_test_b(parent: Path) -> TestBFixture:
     if parent.is_relative_to(source):
         raise ValueError('fixture must remain outside source checkout')
     owned=OwnedDirectory.create(parent)
-    repository=owned.path/'repository'; repository.mkdir()
+    repository=owned.path/'repository'; repository.mkdir(mode=0o700)
     evidence_dir=owned.path/'evidence'; evidence_dir.mkdir()
     env={'PATH':os.defpath,'HOME':str(owned.path),'GIT_CONFIG_NOSYSTEM':'1',
          'GIT_CONFIG_GLOBAL':os.devnull,'GIT_AUTHOR_NAME':'Synthetic Fixture',
