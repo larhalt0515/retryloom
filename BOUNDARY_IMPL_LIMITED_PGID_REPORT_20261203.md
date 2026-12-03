@@ -70,4 +70,5 @@ provider dispatch: 0回。`replay --execute`、seed実走、認証値・認証�
 - `uv run pytest -q tests/test_guest_transport.py tests/test_phase11_controlled.py` → **34 passed in 18.30s**。
 - 最終コード変更後の `uv run pytest -q` → **955 passed in 155.39s**。変更前の942件全緑実測を含む、今回の現行treeでの全suite実測。
 - provider dispatch、`replay --execute`、seed実走、認証値・認証ファイル読取りは実施していない。段0の実証は再実施しておらず、上記修正は段0証拠に触れていない。
-- 試験PIDの不在確認とcommit hashは、最終処理後に追記する。
+- 試験PID確認: `pgrep -fl 'pytest|phase11-parent|controlled_benchmark.py|synthetic-csv-neutral'` → **一致なし**。suiteと試験子プロセスは残存していない。
+- 実装・回帰修正commit: `0ae59ee51ddc535ae850591bcdba470ce8bb2fcd`。pushしていない。報告書の本追補は別commitで記録する。
