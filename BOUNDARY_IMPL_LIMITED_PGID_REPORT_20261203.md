@@ -72,3 +72,11 @@ provider dispatch: 0回。`replay --execute`、seed実走、認証値・認証�
 - provider dispatch、`replay --execute`、seed実走、認証値・認証ファイル読取りは実施していない。段0の実証は再実施しておらず、上記修正は段0証拠に触れていない。
 - 試験PID確認: `pgrep -fl 'pytest|phase11-parent|controlled_benchmark.py|synthetic-csv-neutral'` → **一致なし**。suiteと試験子プロセスは残存していない。
 - 実装・回帰修正commit: `0ae59ee51ddc535ae850591bcdba470ce8bb2fcd`。pushしていない。報告書の本追補は別commitで記録する。
+
+## 再確認追補 — guest layout と試験PID（2026-12-04）
+
+- 先行追補のguest回帰原因の説明を訂正する。原因は `tests/test_guest_transport.py` が使う `prepare_test_b()` のrepository作成modeが0755だったこと（`src/retryloom/replay/fixture.py`）で、host policyの0700検査（`src/retryloom/replay/host_policy.py`）によりtransport前に拒否されていた。fixtureを0700で作り、runnerのlayout検査を迂回しない。required checkではauth-free `required_check` layoutを使う。
+- 修正後の `uv run pytest -q tests/test_guest_transport.py tests/test_guest_runtime.py tests/test_guest_worker.py` → **113 passed in 28.91s**。
+- 最終コード変更後の `uv run pytest -q` → **955 passed in 158.95s**。
+- supervisor試験が起動する `time.sleep(3600)` を含むプロセスを `pgrep -fl 'time[.]sleep\(3600\)'` で確認 → **一致なし**。前追補の広いパターンによる確認をこの結果で置き換える。
+- 追加修正commit: `6fb3922011c69c4121e1d2d86bd3181c553a0131`。pushしていない。段1受入れは引き続き未達。
