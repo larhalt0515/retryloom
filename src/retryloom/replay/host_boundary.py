@@ -68,7 +68,7 @@ class HostSupervisorTransport:
     def _spawn(self):
         process = subprocess.Popen(
             self._supervisor_argv,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         return process, process.stdin, process.stdout
 
@@ -77,7 +77,7 @@ class HostSupervisorTransport:
         self._stdin.flush()
 
     def _receive(self) -> host_protocol.ProtocolFrame:
-        line = self._stdout.readline()
+        line = host_protocol.read_frame_line(self._stdout, direction=host_protocol.SUPERVISOR)
         if not line:
             raise ProtocolError("supervisor closed its control stream", "controller_eof")
         return self._session.receive(line)

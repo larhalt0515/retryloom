@@ -10,7 +10,7 @@
 
 ## 要約
 
-- Phase 0〜1 の前提確認、Phase 2（型・IPC 完成）、Phase 3（supervisor IPC ループ + transport/boundary）、Phase 4（独立 deployment pin）、Phase 5（SBPL 雛形 + offline probe 実測）を実施した。
+- Phase 0〜1 の前提確認、Phase 2（型・IPC 完成）、Phase 3（supervisor IPC ループ + transport/boundary）、Phase 4（独立 deployment pin）、Phase 5（SBPL 雛形 + 合成 Python closure 採取）を実施した。
 - 最終全 suite: **1109 passed**（`./.venv/bin/python -m pytest -q`、152.99s）。残存試験プロセスなし。
 - 段1受入は**未達**のまま。release は **BLOCKED** のまま。受入可否は末尾の条件表で充足／未達を読み取れる形にしてある。
 
@@ -72,27 +72,27 @@ v2 の棚卸し: host_protocol.py（1399行）と test_host_protocol.py（838行
 |---|---|
 | OS | macOS 15.7.3 (build 24G419), arm64 |
 | sandbox-exec | `/usr/bin/sandbox-exec`, sha256 `e7e596515c7357d2e50a182f7db5fef2b71762d85efaac9594599ccb6e0a73d5`, root:wheel 0755 |
-| codex | `/opt/homebrew/bin/codex`（symlink → `../lib/node_modules/@openai/codex/bin/codex.js`）, sha256 `e14fc83739c13c1074b12bd1acce4010c893c7f6fbfc1593b4a31d74cabb57af` |
-| python3（system） | `/opt/homebrew/opt/python@3.14/bin/python3.14` 3.14.6 |
-| .venv python | `…/reflex/.venv/bin/python` 3.14.6, sha256 `4d4c42c0ebf9bf42e9aa2c0e56843632347a1f1c22d4a9f680b4f87fb241d0e6` |
-| git | `/opt/homebrew/bin/git`, sha256 `18cccc666b60d80cf763f008e5999a434e9ac4e6c665b89f74bd3542a11d04bf` |
+| native Codex | `/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex`, sha256 `39acf979729dd290f9a24ee38b2914e036c91b65952872e28ae2a6b88a7db7c1`, 版 0.166.0（package.json より、実行していない） |
+| codex launcher (JS) | `/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js`（`/opt/homebrew/bin/codex` はこれへの symlink）, sha256 `e14fc83739c13c1074b12bd1acce4010c893c7f6fbfc1593b4a31d74cabb57af` |
+| node | `/opt/homebrew/Cellar/node/26.7.0/bin/node`, sha256 `aa7c3390685f1388f3b898b7d7f84edf95fcee4aa062725aa56dee348afbe6be` |
+| python3（system） | `/opt/homebrew/Cellar/python@3.14/3.14.6/Frameworks/Python.framework/Versions/3.14/bin/python3.14` 3.14.6 |
+| .venv python | `…/reflex/.venv/bin/python` → `/opt/homebrew/Cellar/python@3.14/3.14.6/Frameworks/Python.framework/Versions/3.14/bin/python3.14`, sha256 `4d4c42c0ebf9bf42e9aa2c0e56843632347a1f1c22d4a9f680b4f87fb241d0e6` |
+| git | `/opt/homebrew/Cellar/git/2.53.0_1/bin/git`, sha256 `18cccc666b60d80cf763f008e5999a434e9ac4e6c665b89f74bd3542a11d04bf` |
 | sh | `/bin/sh`, sha256 `fcde7861d5e4f86f3a90d4fc3132f8712cf139f9fda52a59361d35007b605d61` |
 
 - **BLOCKED（配備値採用）**: `deployment.json`、`host_supervisor_manifest.json`、`~/.config/retryloom/host-approvals/` は本環境に存在しない。独立承認記録は所有者の別操作で作成・採用されるもので、本ランが代わりに作成・採用しない。完成した source inventory / runtime inventory の hash も所有者採用前なので作成していない。
 
 テスト（新規）: `tests/test_host_deployment_pin.py`（6件）。tamper・manifest digest 不一致・non-owner mode・self-report schema・unsupported contract の fail-closed を検証。
 
-## Phase 5 — SBPL と offline probe
+## Phase 5 — SBPL と closure 採取
 
-**状態: SBPL 雛形と実測完了。完成 profile（closure 完成・probe 全項目成立）は未達（BLOCKED）。**
+**状態: SBPL 雛形と合成 Python closure の採取を実施。完成 profile（native Codex closure・最小 system IPC・同一 profile の正負 probe 全項目成立）は未達（BLOCKED）。**
 
 - `src/retryloom/replay/host_sandbox.sb`（新規）: `(version 1)` + `(deny default)` のレビュー対象雛形。writable root は `REPOSITORY`/`STATE_ROOT` の `-D` parameter、`/dev/null` のみ `file-write-data`。network はコメントで deployment-scoped（seed/run は outbound、check は deny）とし、incoming listener・任意 Unix socket・SSH/Docker socket を許可しない。runtime/tool closure は `RUNTIME_ROOT` parameter に置き、採取で置換する placeholder と明記している。
-- SBPL 実測（`sandbox-exec` で確認）:
-  - deny-default + `(allow file-read*)` + `(allow file-write* (subpath "/private/tmp/sbpl-spike"))` で、sandbox 内の socket connect `127.0.0.1:9` は **DENIED (EPERM)**、`/private/tmp/sbpl-spike` 内 write は成功、外側 write は DENIED。subpath filter は有効（read を絞った際の exit 134 は child 起動時の dyld cache / `/usr/lib`/`/System` 読取り拒否による abort であり、subpath の非対応ではない）。
-- offline probe（OJ-1=B の範囲）:
-  - 合成 probe は決定論的 hash を返す関数で、**subprocess を起動せず・認証を読まず・provider を dispatch しない**。supervisor ループ経由で prepared の `probe_receipt_sha256` に載る値は観測のみで、controller はこれを probe 証拠として扱わない。
-  - 無通信観測: 合成 probe はネットワークを開かない。sandbox-exec の deny-default 実測で network connect が EPERM 拒否されることを確認した。**OS による network 拒否保証は無い**（OJ-1=B により、同一 profile の probe は OS 拒否に依存しない）。無通信は観測で確認した扱いであり、通信不能の保証ではない。
-- **BLOCKED（完成 profile）**: 固定 Python/Codex の dylib closure と最小 system IPC allowlist の採取・削減・レビューは、所有者採用前の deployment が無いため本ランでは完成させていない。推測した allowlist を「完成 profile」として配備しない。
+- **合成 Python closure の採取（本ランで実測）**: 固定 interpreter `/opt/homebrew/Cellar/python@3.14/3.14.6/…/python3.14` を `sandbox-exec` の deny-default で起動し、`log show` の拒否ログを1件ずつ allow に反映する反復で exit 0 に到達した。最終 grant は `(allow sysctl-read)`、`(allow file-read-metadata)`、`(allow file-read-data (path "/"))`、`(allow file-read* (subpath "/usr/lib"))`、`(allow file-read* (subpath "/System"))`、`(allow file-read* (subpath "/opt/homebrew"))`。これを雛形に「合成 Python child の実測 closure（採用ではない）」として反映した。
+- **SBPL 実測（deny-default profile での負試験）**: 上記 grant + `(allow file-write* (subpath "/private/tmp/sbpl-spike"))` の profile で、`/private/tmp/sbpl-spike` 内 write は成功、外側 write は `Operation not permitted`、socket `connect(127.0.0.1:9)` は `Operation not permitted` で拒否。これは **network deny profile の SBPL spike 結果**であり、provider と同一の outbound-IP 許可 profile の結果ではない。
+- **offline probe（OJ-1=B）は未実施**: 本ランで実行したのは合成 probe（決定論的 hash を返す関数、subprocess/socket を持たない）と supervisor ループへの注入のみ。B profile（provider と同一 outbound 許可）で固定 probe を走らせた実測も、audit hook 等による無通信観測機構も無い。**「B probe 実施済み」「無通信を観測した」とは扱わない。** 観測で通信が検出された場合の停止経路も本ランでは未実装。
+- **BLOCKED（完成 profile）**: native Codex/Node/Git の dylib closure と最小 system IPC allowlist の採取・削減・レビュー、および同一 profile の正負 probe（§3.6 の5条件）は未達。推測した allowlist を「完成 profile」として配備しない。
 
 ## Phase 6 — 検証
 
@@ -112,12 +112,12 @@ v2 の棚卸し: host_protocol.py（1399行）と test_host_protocol.py（838行
 | 受入条件（§9.2 完了条件） | 状態 | 根拠 |
 |---|---|---|
 | §7.1 改竄・不在・自己申告偽装・IPC再使用を拒否 | 充足（合成） | host_protocol の strict schema/seq/lease、host_policy の独立 pin、host_boundary の exact-instance lease。合成・単体試験のみ |
-| §7.2 offline 正負操作が同じ profile で成立 | 未達 | 完成 profile が未配備（closure/IPC 採取が所有者採用前のため未完） |
+| §7.2 offline 正負操作が同じ profile で成立 | 未達 | 同一 profile（provider と同一 outbound 許可）の正負 probe は未実施。network deny profile の負試験のみ実測 |
 | 実機確認なしの platform は ready=false | 充足 | `require_execution_ready` は fail-closed、probe なしで lease を発行しない |
 | trust manifest は実装完成時の bytes にのみ更新 | 未達 | manifest は所有者採用前のため作成していない |
-| 配備値の測定 | 実測のみ（採用なし） | OS/sandbox-exec/codex/python/git/sh の sha256 を測定。承認記録・deployment は不存在 |
+| 配備値の測定 | 実測のみ（採用なし） | OS/sandbox-exec/native Codex/codex.js/node/python/git/sh の sha256 を測定。承認記録・deployment は不存在 |
 | 完成実装 | 部分 | supervisor IPC ループ・transport/boundary・pin 検証器は実装。Runner 配線（§9.3 段2）と実機 probe は未実施 |
-| 実機 probe | 未達 | 合成 probe のみ。実 Codex nested-sandbox 経路は未検証 |
+| 実機 probe | 未達 | 合成 probe のみ。実 Codex nested-sandbox 経路は未検証。OJ-1=B の probe は未実施 |
 | 独立 pin 採用 | 未達 | 所有者の別操作による採用が前提で、本ランでは行わない |
 | 別途実走承認（live replay） | 未達 | 本ランで実施しない |
 
@@ -134,3 +134,10 @@ v2 の棚卸し: host_protocol.py（1399行）と test_host_protocol.py（838行
 ## commit
 
 Phase 単位で commit した（push はしていない）。ステージングは本タスクの変更ファイルのみ明示パス指定（`git add -A` / `git add .` 不使用）。
+
+- `c97aff3` feat(replay): add stage-1 strict IPC contract and limited-PGID stop receipt
+- `ff109f1` feat(replay): supervisor IPC loop and controller transport/boundary
+- `7164c76` feat(replay): independent deployment pin validators
+- `8ee05e0` docs(replay): stage-1 SBPL template and implementation report
+
+後続のレビュー反映（deployment pin の TOCTOU/型検査の強化、`host_boundary` の `read_frame_line` 化・stderr DEVNULL、native Codex hash の再測定、合成 Python closure の採取反映、本報告書の事実訂正）は上記4 commit より後の作業ツリー変更として残っている。

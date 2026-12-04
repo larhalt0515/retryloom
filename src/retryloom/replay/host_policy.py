@@ -436,10 +436,13 @@ class HostApprovalRecord:
         value = _decode_json(raw, _MAX_MANIFEST_BYTES)
         if type(value) is not dict or set(value) != _APPROVAL_FIELDS:
             raise HostPolicyError("invalid approval record schema")
-        if (value["schema_version"] != 1 or
-                not _APPROVAL_ID.fullmatch(str(value["approval_id"])) or
+        schema_version = value["schema_version"]
+        approval_id = value["approval_id"]
+        if (type(schema_version) is not int or schema_version != 1 or
+                type(approval_id) is not str or not _APPROVAL_ID.fullmatch(approval_id) or
                 type(value["approved_by"]) is not str or not value["approved_by"] or
                 type(value["approved_at"]) is not str or not value["approved_at"] or
+                type(value["layout_mode"]) is not str or
                 value["layout_mode"] not in {"source", "wheel"}):
             raise HostPolicyError("invalid approval record values")
         for field in ("trust_root", "deployment_path"):
@@ -450,7 +453,7 @@ class HostApprovalRecord:
             if type(value[field]) is not str or not _SHA256.fullmatch(value[field]):
                 raise HostPolicyError("invalid approval record digest")
         return cls(
-            value["approval_id"], value["approved_by"], value["approved_at"],
+            approval_id, value["approved_by"], value["approved_at"],
             value["trust_root"], value["layout_mode"], value["source_inventory_sha256"],
             value["deployment_path"], value["deployment_sha256"],
             value["supervisor_manifest_sha256"], value["review_evidence_sha256"],
@@ -461,24 +464,48 @@ class HostApprovalRecord:
 
 
 def _verify_approval_file(path: Path) -> bytes:
-    """Open the owner's approval record as a single-link, non-group-writable file."""
+    """Read the owner's approval record as a single-link, non-group-writable file.
+
+    Uses O_NOFOLLOW and re-fstats after reading to close the lstat→read
+    TOCTOU window; the file must not be swapped or mutated mid-read.
+    """
     if not isinstance(path, Path) or not path.is_absolute() or path.resolve() != path:
         raise HostPolicyError("invalid approval record path")
+    return _read_verified_absolute_file(path, "approval record", 0o077, _MAX_MANIFEST_BYTES)
+
+
+def _read_verified_absolute_file(path: Path, label: str, forbidden_bits: int,
+                                 max_bytes: int) -> bytes:
+    """Open ``path`` with O_NOFOLLOW, verify identity before/after, read bounded."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        info = path.lstat()
+        fd = os.open(path, flags)
     except OSError:
-        raise HostPolicyError("approval record unavailable") from None
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-            info.st_uid != os.geteuid() or info.st_mode & 0o077):
-        raise HostPolicyError("unsafe approval record identity")
+        raise HostPolicyError(f"{label} unavailable") from None
     try:
-        with path.open("rb") as stream:
-            raw = stream.read(_MAX_MANIFEST_BYTES + 1)
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or
+                before.st_uid != os.geteuid() or before.st_mode & forbidden_bits):
+            raise HostPolicyError(f"unsafe {label} identity")
+        content = bytearray()
+        remaining = before.st_size
+        while remaining:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                raise HostPolicyError(f"{label} changed while reading")
+            content.extend(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(fd)
+        if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) !=
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+            raise HostPolicyError(f"{label} changed while reading")
+        if len(content) > max_bytes:
+            raise HostPolicyError(f"{label} exceeds size limit")
+        return bytes(content)
     except OSError:
-        raise HostPolicyError("approval record could not be read") from None
-    if len(raw) > _MAX_MANIFEST_BYTES:
-        raise HostPolicyError("approval record exceeds size limit")
-    return raw
+        raise HostPolicyError(f"{label} could not be read safely") from None
+    finally:
+        os.close(fd)
 
 
 def read_approval_record(path: Path) -> HostApprovalRecord:
@@ -497,23 +524,17 @@ def verify_deployment(approval: HostApprovalRecord) -> dict:
     if type(approval) is not HostApprovalRecord:
         raise HostPolicyError("invalid approval record")
     deployment_path = Path(approval.deployment_path)
-    try:
-        info = deployment_path.lstat()
-    except OSError:
-        raise HostPolicyError("deployment descriptor unavailable") from None
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-            info.st_uid != os.geteuid() or info.st_mode & 0o022):
-        raise HostPolicyError("unsafe deployment descriptor identity")
-    try:
-        raw = deployment_path.read_bytes()
-    except OSError:
-        raise HostPolicyError("deployment descriptor could not be read") from None
-    if len(raw) > _MAX_DEPLOYMENT_BYTES:
-        raise HostPolicyError("deployment descriptor exceeds size limit")
+    if (not deployment_path.is_absolute() or
+            deployment_path.resolve() != deployment_path):
+        raise HostPolicyError("invalid deployment descriptor path")
+    raw = _read_verified_absolute_file(
+        deployment_path, "deployment descriptor", 0o077, _MAX_DEPLOYMENT_BYTES,
+    )
     if hashlib.sha256(raw).hexdigest() != approval.deployment_sha256:
         raise HostPolicyError("deployment descriptor digest mismatch")
     value = _decode_json(raw, _MAX_DEPLOYMENT_BYTES)
-    if (type(value) is not dict or value.get("schema_version") != 1 or
+    if (type(value) is not dict or type(value.get("schema_version")) is not int or
+            value["schema_version"] != 1 or
             set(value) != {"schema_version", *_DEPLOYMENT_GROUPS}):
         raise HostPolicyError("invalid deployment descriptor schema")
     for group in _DEPLOYMENT_GROUPS:
