@@ -400,3 +400,143 @@ def verify_manifest(root: Path, expected_manifest_sha256: str
         raise HostPolicyError("supervisor trust root could not be read safely") from None
     finally:
         os.close(root_fd)
+
+
+# --------------------------------------------------------------------------
+# Independent deployment pin (stage 1).  The trust anchor is the owner's
+# separately stored approval record; the descriptor's own self-reported
+# digests are never upgraded into expected values.
+
+
+_APPROVAL_FIELDS = {
+    "approval_id", "schema_version", "approved_by", "approved_at",
+    "trust_root", "layout_mode", "source_inventory_sha256", "deployment_path",
+    "deployment_sha256", "supervisor_manifest_sha256", "review_evidence_sha256",
+}
+_APPROVAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_DEPLOYMENT_GROUPS = ("identity", "platform", "policy", "execution", "administration")
+_MAX_DEPLOYMENT_BYTES = 1 << 20
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class HostApprovalRecord:
+    approval_id: str
+    approved_by: str
+    approved_at: str
+    trust_root: str
+    layout_mode: str
+    source_inventory_sha256: str
+    deployment_path: str
+    deployment_sha256: str
+    supervisor_manifest_sha256: str
+    review_evidence_sha256: str
+
+    @classmethod
+    def parse(cls, raw: bytes) -> "HostApprovalRecord":
+        value = _decode_json(raw, _MAX_MANIFEST_BYTES)
+        if type(value) is not dict or set(value) != _APPROVAL_FIELDS:
+            raise HostPolicyError("invalid approval record schema")
+        if (value["schema_version"] != 1 or
+                not _APPROVAL_ID.fullmatch(str(value["approval_id"])) or
+                type(value["approved_by"]) is not str or not value["approved_by"] or
+                type(value["approved_at"]) is not str or not value["approved_at"] or
+                value["layout_mode"] not in {"source", "wheel"}):
+            raise HostPolicyError("invalid approval record values")
+        for field in ("trust_root", "deployment_path"):
+            if type(value[field]) is not str or not value[field].startswith("/"):
+                raise HostPolicyError("invalid approval record path")
+        for field in ("source_inventory_sha256", "deployment_sha256",
+                      "supervisor_manifest_sha256", "review_evidence_sha256"):
+            if type(value[field]) is not str or not _SHA256.fullmatch(value[field]):
+                raise HostPolicyError("invalid approval record digest")
+        return cls(
+            value["approval_id"], value["approved_by"], value["approved_at"],
+            value["trust_root"], value["layout_mode"], value["source_inventory_sha256"],
+            value["deployment_path"], value["deployment_sha256"],
+            value["supervisor_manifest_sha256"], value["review_evidence_sha256"],
+        )
+
+    def __repr__(self) -> str:
+        return f"HostApprovalRecord(approval_id={self.approval_id!r})"
+
+
+def _verify_approval_file(path: Path) -> bytes:
+    """Open the owner's approval record as a single-link, non-group-writable file."""
+    if not isinstance(path, Path) or not path.is_absolute() or path.resolve() != path:
+        raise HostPolicyError("invalid approval record path")
+    try:
+        info = path.lstat()
+    except OSError:
+        raise HostPolicyError("approval record unavailable") from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+            info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise HostPolicyError("unsafe approval record identity")
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_MANIFEST_BYTES + 1)
+    except OSError:
+        raise HostPolicyError("approval record could not be read") from None
+    if len(raw) > _MAX_MANIFEST_BYTES:
+        raise HostPolicyError("approval record exceeds size limit")
+    return raw
+
+
+def read_approval_record(path: Path) -> HostApprovalRecord:
+    """Read and parse the owner's independently stored approval record."""
+    return HostApprovalRecord.parse(_verify_approval_file(path))
+
+
+def verify_deployment(approval: HostApprovalRecord) -> dict:
+    """Verify the deployment descriptor against the owner's approval record.
+
+    The descriptor's raw bytes must match ``approval.deployment_sha256`` and
+    its self-reported manifest digest must equal the approval's manifest
+    digest.  The descriptor is parsed as a closed versioned object and its own
+    digests are never used as expected values for the outer artifacts.
+    """
+    if type(approval) is not HostApprovalRecord:
+        raise HostPolicyError("invalid approval record")
+    deployment_path = Path(approval.deployment_path)
+    try:
+        info = deployment_path.lstat()
+    except OSError:
+        raise HostPolicyError("deployment descriptor unavailable") from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+            info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise HostPolicyError("unsafe deployment descriptor identity")
+    try:
+        raw = deployment_path.read_bytes()
+    except OSError:
+        raise HostPolicyError("deployment descriptor could not be read") from None
+    if len(raw) > _MAX_DEPLOYMENT_BYTES:
+        raise HostPolicyError("deployment descriptor exceeds size limit")
+    if hashlib.sha256(raw).hexdigest() != approval.deployment_sha256:
+        raise HostPolicyError("deployment descriptor digest mismatch")
+    value = _decode_json(raw, _MAX_DEPLOYMENT_BYTES)
+    if (type(value) is not dict or value.get("schema_version") != 1 or
+            set(value) != {"schema_version", *_DEPLOYMENT_GROUPS}):
+        raise HostPolicyError("invalid deployment descriptor schema")
+    for group in _DEPLOYMENT_GROUPS:
+        if type(value[group]) is not dict or not value[group]:
+            raise HostPolicyError("invalid deployment descriptor group")
+    identity = value["identity"]
+    for field in ("implementation_version", "protocol_version", "contract_id"):
+        if type(identity.get(field)) is not str or not identity[field]:
+            raise HostPolicyError("invalid deployment identity")
+    if identity["protocol_version"] != _PROTOCOL_VERSION:
+        raise HostPolicyError("deployment protocol version mismatch")
+    if identity["contract_id"] != _CONTRACT_ID:
+        raise HostPolicyError("deployment contract mismatch")
+    if identity.get("layout_mode") not in {"source", "wheel"}:
+        raise HostPolicyError("invalid deployment layout mode")
+    if identity["layout_mode"] != approval.layout_mode:
+        raise HostPolicyError("deployment layout mode disagrees with approval")
+    if (type(identity.get("supervisor_manifest_sha256")) is not str or
+            not _SHA256.fullmatch(identity["supervisor_manifest_sha256"])):
+        raise HostPolicyError("invalid deployment manifest digest")
+    if identity["supervisor_manifest_sha256"] != approval.supervisor_manifest_sha256:
+        raise HostPolicyError("deployment manifest digest disagrees with approval")
+    if (type(identity.get("source_inventory_sha256")) is not str or
+            identity["source_inventory_sha256"] != approval.source_inventory_sha256):
+        raise HostPolicyError("deployment source inventory disagrees with approval")
+    return value
