@@ -8,7 +8,9 @@ import time
 
 import pytest
 
-from retryloom.replay.host_supervisor import snapshot_process_tree, stop_process_group
+from retryloom.replay.host_supervisor import (
+    StopReceipt, snapshot_process_tree, stop_process_group,
+)
 
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS libproc")
@@ -89,6 +91,22 @@ def _kill_test_pid(pid):
         pass
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("all_descendants_termination_verified", True),
+        ("termination_scope", "full_tree"),
+    ],
+)
+def test_stop_receipt_rejects_overridden_invariants(field, value):
+    with pytest.raises(TypeError):
+        StopReceipt(
+            1, (), (), (), False, False, None, "0" * 64, False, True,
+            **{field: value},
+        )
+
+
+
 def test_process_group_kill_stops_parent_child_grandchild():
     for attempt in range(3):
         process, pids = _start_tree()
@@ -102,6 +120,10 @@ def test_process_group_kill_stops_parent_child_grandchild():
             process.wait(timeout=3)
             assert receipt.pgid_stopped
             assert receipt.surviving_group_pids == ()
+            assert receipt.snapshot_sha256 and len(receipt.snapshot_sha256) == 64
+            assert receipt.sweep_complete and receipt.evidence_complete
+            assert receipt.termination_scope == "process_group"
+            assert not receipt.all_descendants_termination_verified
             assert _wait_absent(known)
         finally:
             try:
@@ -130,6 +152,10 @@ def test_detached_setsid_process_is_reported_not_claimed_stopped():
         assert receipt.pgid_stopped
         assert detached_pid in receipt.escaped_pids
         assert not _pid_absent(detached_pid)
+        assert receipt.snapshot_sha256 and len(receipt.snapshot_sha256) == 64
+        assert receipt.sweep_complete and receipt.evidence_complete
+        assert receipt.termination_scope == "process_group"
+        assert not receipt.all_descendants_termination_verified
     finally:
         try:
             os.killpg(process.pid, signal.SIGKILL)
