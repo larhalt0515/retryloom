@@ -1,0 +1,46 @@
+;; Retryloom host supervisor — deny-default Seatbelt template.
+;;
+;; This is the reviewable template only, NOT a completed profile. The runtime
+;; closure and the minimal system IPC allowlist are deployment values that must
+;; be collected, reduced, reviewed and probed per deployment before this file
+;; is bound into a policy. Do not ship this template alone as a completed SBPL.
+;;
+;; Values are supplied as -D parameters by the policy generator; arbitrary
+;; task strings are never concatenated into this file.
+(version 1)
+(deny default)
+
+;; Process lifecycle: the supervised child must fork/exec its tooling.
+(allow process-exec)
+(allow process-fork)
+
+;; Signals confined to the same sandbox instance.
+(allow signal (target same-sandbox))
+
+;; Non-persistent output sink and the controller's pipes.
+(allow file-write-data
+  (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
+
+;; Writable roots: current repository and the eight state directories only.
+;; Their canonical absolute paths are bound as parameters.
+(allow file-read* (subpath (param "REPOSITORY")))
+(allow file-write* (subpath (param "REPOSITORY")))
+(allow file-read* (subpath (param "STATE_ROOT")))
+(allow file-write* (subpath (param "STATE_ROOT")))
+
+;; Read-only runtime/tool closure. Each subpath below is a placeholder that the
+;; closure collection step must replace with reviewed, pinned entries (fixed
+;; Python, native Codex, Git, shell, registered check tool, and their resolved
+;; dylib/resource roots). Until then this profile is not a completed policy.
+(allow file-read* (subpath (param "RUNTIME_ROOT")))
+
+;; Metadata traversal of the common roots is required to resolve the above;
+;; content read outside the pinned roots stays denied by (deny default).
+(allow file-read-metadata)
+
+;; Network is deployment-scoped and bound per operation by the generator:
+;;   seed/run -> (allow network-outbound) plus the reviewed IPC/DNS/TLS set
+;;   check    -> (deny) (default holds; nothing further is added)
+;;
+;; No incoming listener, arbitrary Unix socket, SSH agent, or Docker socket is
+;; ever allowed here.
