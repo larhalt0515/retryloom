@@ -1,7 +1,7 @@
 # Retryloom 段1 v7 — nested sandbox 成立可否の確定と代替実機 probe 実施報告
 
 作成日: 2026-12-05
-状態: **Phase 2 で nested sandbox が「原理的に不可能」と確定。Phase 3 で契約内の代替形（候補C）を実測成立。Phase 4 OJ-1=B 実機 probe を代替形で実施・合格。段1受入・release は引き続き未達（独立pin・trust manifest・実走承認が対象外のため）。**
+状態: **Phase 2 で nested sandbox が「原理的に不可能」と確定（allow-default 外側 profile でも再現して強化）。Phase 3 で候補A/Bを契約原文で却下し、候補Cは実経路を実測したが nested 要件（DETERMINATION:448/477/490）を満たさず補助証拠止まり。Phase 4 OJ-1=B は契約が要求する Codex ローカル sandbox 経路（nested）が不可能と確定したため BLOCKED（補助証拠のみ実測）。§7.2 / OJ-1=B は未達のまま。段1受入・release は引き続き BLOCKED。**
 
 ## Phase 1 — 前提確認と実施計画
 
@@ -56,6 +56,14 @@ deny-default の最小 profile（`minimal.sb`）を適用した `/bin/sh` の内
 
 試行2で内側 profile のファイル読取を排除しても同じ `sandbox_apply` 拒否が出ることから、これは外側 sandbox による file-read deny ではなく、**sandbox の再適用そのものに対する kernel の拒否**である。
 
+さらに、外側 profile を `(allow default)`（deny を一切含まない）にした場合も、内側からの sandbox 再適用は同一の拒否になった:
+
+| 試行 | 外側 profile | 結果 |
+|---|---|---|
+| 3 | `(allow default)` | 外側は `outer-allow-default-ok` を出力。内側は `sandbox-exec: sandbox_apply: Operation not permitted`、exit 71。kernel ログに `sandbox-exec(74997) deny(1) forbidden-sandbox-reinit` |
+
+外側 profile が deny-default でも allow-default でも同じ拒否が出るため、`forbidden-sandbox-reinit` は外側 profile の内容（deny の有無）に依存しない、sandbox 機構そのものの制約である。
+
 ### 2.2 entitlements の確認
 
 | 実行物 | codesign entitlements | 判定 |
@@ -98,19 +106,27 @@ kernel: (Sandbox) Sandbox: sandbox-exec(58216) deny(1) forbidden-sandbox-reinit
 
 ## Phase 3 — 代替の実機 probe の設計と実測
 
-状態: **合格（候補C）。**
+状態: **候補A/Bは契約原文で却下。候補Cは実経路を実測したが、nested 要件（DETERMINATION:448/477/490）を満たさず補助証拠止まり。**
 
-### 3.1 候補の評価（契約 `host_supervised_pgid_v1` と照合）
+### 3.1 候補の評価（契約原文と照合）
+
+契約原文の該当条項:
+
+- `DESIGN_20261202.md:11` — 「supervisor が `/usr/bin/sandbox-exec` の外で動き、**その内側に native Codex と required check を起動する**」。Codex を supervisor の SBPL の内側で起動することが契約の規定であり、隔離の担い手を Codex 自前 sandbox に移す形は契約変更である。
+- `DESIGN_20261202.md:259` — 「`--dangerously-bypass-approvals-and-sandbox`、`danger-full-access`、sandbox を弱める環境変数で救済しない」。Codex の自前 sandbox を無効化して supervisor の SBPL に任せる形は、この明示禁止に該当する。
+- `DETERMINATION_20261204.md:448,477,490` — 「`--help`や`/bin/true`だけではnested起動適合を満たさない」「nestedローカルtool経路が動作」「nested未検証をfail-closedで拒否」。Codex のローカル sandbox 経路（nested）そのものの動作が、完成 profile 受入の必須観測であり、代替経路での実測は補助証拠に留まる。
 
 | 候補 | 内容 | 契約との整合 | 採否 |
 |---|---|---|---|
-| A | Codex の sandbox を外側に置く形（supervisor は SBPL を適用せず、PGID停止・観測・hardlink走査だけ） | **不整合。** 隔離の担い手が Codex の sandbox に移り、supervisor が SBPL で強制するという契約の保証範囲と食い違う。また Codex 内側で再度 SBPL を適用できない（Phase 2 の結論） | 却下 |
-| B | Codex を自前 sandbox 無効（`--dangerously-bypass-approvals-and-sandbox`）の設定で guest とし、隔離は supervisor の SBPL が単独で担う形 | **部分的に不整合。** Codex を sandbox 無効で guest にするには `--dangerously-bypass-approvals-and-sandbox` 相当の設定が必要で、これは Codex 自身の sandbox を切る「危険」モード。probe 内容を dispatch なしのローカル操作に限定できたとしても、契約が想定する「supervisor の SBPL が単独で隔離を担う」形そのものにはなるが、Codex の自前 sandbox を無効化する操作を probe 手順に含めることになり、契約の隔離境界を supervisor 単独に置く前提を静的に確認できない | 却下 |
-| C | 実機 probe の対象を「実装済みの `HostSupervisedBoundary` / transport の実経路」に置く形。固定・非秘密のローカル操作を prepare → lease → spawn → 正負操作 → group stop の実コード経路で実行し、§3.6 の該当群を実経路で再確認 | **整合。** supervisor が SBPL（`sandbox-exec -f final.sb`）を適用して子を起動し、PGID停止・hardlink走査を実コードで行う。契約の wire/API 変更なし。Phase 2 で nested が不可能と確定したため、Codex のローカル sandbox 経路（`codex sandbox`）を経由しない点だけが v5/v6 固定 probe と異なる | **採用** |
+| A | Codex の sandbox を外側に置く形（supervisor は SBPL を適用せず、PGID停止・観測・hardlink走査だけ） | **不整合（契約変更）。** `DESIGN:11` は supervisor の SBPL 内側に native Codex を起動すると規定。隔離の担い手を Codex 自前 sandbox に移すのはこの規定の変更であり、契約内の代替形ではない | 却下（契約原文） |
+| B | Codex を自前 sandbox 無効（`--dangerously-bypass-approvals-and-sandbox`）の設定で guest とし、隔離は supervisor の SBPL が単独で担う形 | **不整合（明示禁止）。** `DESIGN:259` が `--dangerously-bypass-approvals-and-sandbox` / `danger-full-access` での救済を明示禁止している。Codex の自前 sandbox を切る操作を probe 手順に含めることはこの禁止に該当する | 却下（契約原文） |
+| C | 実機 probe の対象を「実装済みの `HostSupervisedBoundary` / transport の実経路」に置く形。固定・非秘密のローカル操作を prepare → lease → spawn → 正負操作 → group stop の実コード経路で実行し、§3.6 の該当群を実経路で再確認 | **契約内だが補助証拠止まり。** supervisor が SBPL（`sandbox-exec -f final.sb`）を適用して子を起動し、PGID停止・hardlink走査を実コードで行う点は契約内。しかし子は `sandbox-exec` 直接であり、Codex のローカル sandbox 経路（nested）を経由しないため、`DETERMINATION:448/477/490` が要求する nested 適合を満たさない。実測は補助証拠に留まり、nested 要件の代用にはならない | 実測（補助証拠） |
 
 ### 3.2 候補C の実測（transport → supervisor → sandbox-exec 子の実経路）
 
 `HostSupervisorTransport` を使い、実装済みの supervisor を spawn し、`prepare` → lease 発行 → `execute` → 子 spawn → 正負操作 → group stop の実コード経路を通した。子は `sandbox-exec -f final.sb -D REPOSITORY=... -D STATE_ROOT=... /bin/sh -c '<正負操作>'` で、deny-default の最終 profile を適用した固定・非秘密・認証なし・dispatch なしの内容である。
+
+**重要な限定: この実測の probe callable は stub である。** `run_supervisor` は `probe(request)` の返り値を `probe_receipt_sha256` として `prepared` に載せるが、本実測では `probe=lambda req: 'a'*64` を渡しており、§3.6 の `ProbeReceipt`（`results` 配列、`external_communication_observed`、`fixture_cleanup_complete` 等の closed field 群）を構成・照合していない。したがってこの実測は transport と supervisor の spawn/停止/lease/layout 再照合の実経路確認であって、**完成 profile の受入条件を満たす probe receipt の実測ではない**。
 
 結果:
 
@@ -121,16 +137,22 @@ CHILD_RETURNCODE: 0
 PGID_STOPPED: True | LAYOUT_UNCHANGED: True
 ```
 
-正負操作は同一 profile（final.sb, deny-default）で、外側 canary と `.git/config` の前後内容が不変のまま成立した（§3.6 該当群を実経路で再確認）。
+正負操作は同一 profile（final.sb, deny-default）で、外側 canary と `.git/config` の前後内容が不変のまま成立した。これは §3.6 該当群の補助証拠であり、nested 適合の証明ではない。
 
 ### 3.3 手作業 sandbox-exec との差分
 
 - 実コード経路を通す点: `HostSupervisorTransport` の `prepare`/`execute`、supervisor の `run_supervisor`、`_run_synthetic_child`（`start_new_session=True` での spawn、`snapshot_process_tree`、`stop_process_group`）を実物で駆動した。v6 までの手作業 sandbox-exec 実験はプロセス単体の exit code 観測に留まり、IPC loop・lease・PGID 停止・layout 再照合を通していなかった。
 - 差分の明記: 子の argv は v6 の `codex sandbox` 経由ではなく `sandbox-exec` 直接である。これは Phase 2 で nested が不可能と確定したことによる必須の変更である。
 
-## Phase 4 — OJ-1=B 実機 probe（代替形）
+## Phase 4 — OJ-1=B 実機 probe
 
-状態: **合格。**
+状態: **BLOCKED（補助証拠のみ実測）。** 契約が要求する Codex ローカル sandbox 経路（nested）が Phase 2 で不可能と確定したため、OJ-1=B の実機 probe は成立しない。代替形（候補C）での実測は補助証拠に留まり、OJ-1=B の合格条件を満たさない。
+
+### 4.0 補助証拠の位置づけ
+
+OJ-1（`BOUNDARY_STAGE1_OJ1_DECISION_20261204.md`）は「固定・非秘密・認証なし・dispatch なしの probe に限り、provider と同じ outbound-IP 許可 profile で検査してよい」と採用した。しかし DETERMINATION §3.5 は、その probe の実体として「固定 Codex の実在するローカル sandbox/shell 経路」（nested）を要求しており、`--help` や `/bin/true` では適合しないと明記している（:448）。nested が不可能と確定した以上、OJ-1=B が要求する probe 経路そのものが成立しない。
+
+以下 4.1〜4.3 は、候補C（sandbox-exec 直接）で B profile の正負操作・通信監視を実測した補助証拠であり、OJ-1=B の合格（nested 経路での成立）を主張するものではない。
 
 ### 4.1 probe 全文（開始前に固定・記録）
 
@@ -201,7 +223,7 @@ canary 前後内容:
 
 ### 全 suite
 
-`./.venv/bin/python -m pytest -q` → **1112 passed in 154.64s (0:02:34)**。実行ログは `/tmp/v7_pytest.log` に保存し、末尾に `1112 passed in 154.64s (0:02:34)` を記録した。本ランで追跡ファイルへの変更はゼロのため、追加分のテストはない（v6 時点の 1112 passed と一致）。
+`./.venv/bin/python -m pytest -q` → **1112 passed in 158.39s (0:02:38)**。実行ログは `/private/tmp/retryloom-v7-pytest.log` に保存し、末尾に `1112 passed in 158.39s (0:02:38)` を記録した。本ランで追跡ファイルへの変更はゼロのため、追加分のテストはない（v6 時点の 1112 passed と一致）。
 
 ### 残存ゼロ・実験 root 回収
 
@@ -219,32 +241,28 @@ canary 前後内容:
 | 条件 | v6 | v7判定 | 根拠 |
 |---|---|---|---|
 | §7.1 改竄・不在・自己申告偽装・IPC再使用の拒否 | 合成実装で充足 | 変更なし | v4実装・既存合成試験。本ランで対象外 |
-| §7.2 offline正負操作を同一profileで成立 | 未達 | **部分充足（nested除く）** | 代替形で正負操作が同一B profileで成立。ただし nested sandbox は kernel 制約で不可能と確定。Phase 3 hardlink lease拒否・PGID停止・layout不変は実経路で実証 |
+| §7.2 offline正負操作を同一profileで成立 | 未達 | **未達（nested未達のまま）** | 正負操作の実経路実測（候補C）は補助証拠。契約が要求する Codex ローカル sandbox 経路（nested）は kernel 制約で不可能と確定。§7.2 の「同じ profile で正負操作が成立し、nested 経路も動作」は満たさない |
 | 実機確認なしplatformの`ready=false` | 充足 | 変更なし | v4のfail-closed実装 |
 | trust manifestは実装完成時bytesのみ更新 | 未達 | 未達 | trust manifest作成・採用なし |
 | deployment pin値の測定/採用 | 測定のみ・採用なし | 測定のみ・採用なし | 固定SHA7件一致。owner approval/deployment pin未作成 |
-| 完成実装 | 部分・未完 | 部分・未完 | nested sandbox は kernel 制約で不可能。§3.4 の root/alias 保護は v6 の hardlink scan と final profile で実証済みだが、§3.6 全群の完成 profile 受入には独立pin・trust manifest・実走承認が未達 |
-| OJ-1=B実機probe | 未達 / BLOCKED | **合格（代替形）** | 代替形で正負操作・固定native codex・通信監視を実測。ただし nested sandbox 経由ではない |
+| 完成実装 | 部分・未完 | 部分・未完 | nested sandbox は kernel 制約で不可能。§3.6 全群の完成 profile 受入には nested 経路・独立pin・trust manifest・実走承認が未達 |
+| OJ-1=B実機probe | 未達 / BLOCKED | **未達 / BLOCKED** | 契約が要求する nested 経路が不可能と確定。代替形（候補C）は補助証拠に留まり、OJ-1=B の合格条件（nested 経路での成立）を満たさない |
 | 独立pin採用 | 未達 | 未達 | owner判断事項。本ラン対象外 |
 | 別途実走承認/live replay | 未達 | 未達 | 本ラン対象外 |
-| 段1受入/release | BLOCKED | **BLOCKED** | 独立pin・trust manifest・実走承認が未達のまま。全suite green と OJ-1=B probe 合格は release gate を満たさない |
+| 段1受入/release | BLOCKED | **BLOCKED** | 独立pin・trust manifest・実走承認が未達のまま。全suite green は release gate を満たさない（OJ-1=B も nested 要件未達で BLOCKED） |
 
 ## 残件
 
-1. nested sandbox は macOS kernel の `forbidden-sandbox-reinit` により原理的に不可能。§3.5 OJ-1 の設計で Codex のローカル sandbox 経路（`codex sandbox`）を要求する部分は、この制約により成立しない。代替形（候補C）で probe の保証範囲を読み替えるか、§3.5 の A 選択肢（全 probe の network deny 維持、provider 側受入保留）に戻るかは所有者判断。本ランは契約内で成立する代替形（候補C）を実測した。
+1. nested sandbox は macOS kernel の `forbidden-sandbox-reinit` により原理的に不可能（外側 profile が deny-default / allow-default のいずれでも同一拒否）。§3.5 OJ-1 が要求する Codex ローカル sandbox 経路（nested）は成立しない。これにより §7.2 と OJ-1=B 実機 probe は nested 要件を満たせず未達のまま。契約変更（nested 要件の撤廃・代替経路の追認）なしに §7.2 / OJ-1=B を合格にできない。
 2. 独立 deployment pin 採用、trust manifest、Runner 配線（段2）、別途承認された live replay。これらは本ラン対象外。
 
 ## 所有者判断事項（実施内容とは分離）
 
-OJ-1 の「同一 provider profile の offline probe」について、本ランの実測は **候補C（実経路 + sandbox-exec 直接）** で成立した。これは確定案 §3.5 が想定した「Codex のローカル sandbox 経路（nested）」とは異なる。nested が kernel 制約で不可能と確定したため、以下の選択を所有者に提示する（本ランではいずれも採用していない）:
+nested sandbox が kernel 制約で不可能と確定したため、§7.2 と OJ-1=B の成立には契約の変更が不可避である。以下の選択を所有者に提示する（本ランではいずれも採用していない）:
 
-1. **候補C を OJ-1=B の実測形として採用する**（保証の差分: probe が Codex の自前 sandbox を経由しない。supervisor の SBPL が単独で隔離を担う）。
-2. **A 選択肢に戻す**（全 probe の network deny 維持、provider 側受入を保留）。
+1. **nested 要件を撤廃し、候補C（実経路 + sandbox-exec 直接）を完成 profile の実測形として追認する**（保証の差分: probe が Codex の自前 sandbox を経由しない。supervisor の SBPL が単独で隔離を担う。DETERMINATION §3.5 の「Codex のローカル sandbox 経路」要求を変更する）。
+2. **A 選択肢に戻す**（全 probe の network deny 維持、provider 側受入を保留し、§7.2 / OJ-1=B を止める）。
 
 ## Commit
 
-本ランで追跡ファイルへの変更がゼロのため、Phase 単位の commit は発生しない。報告書 `BOUNDARY_STAGE1_V7_REPORT_20261205.md` は新規ファイルとして commit する（未実施、push なし）。
-
-```text
-docs(retryloom): record stage1 v7 nested-sandbox determination and OJ-1=B probe
-```
+本ランで追跡ファイルへの変更がゼロのため、Phase 単位の commit は発生しない。報告書 `BOUNDARY_STAGE1_V7_REPORT_20261205.md` は新規ファイルとして commit 済み（`ba232bd`、後続の訂正を含む再commitは別途行う）。push なし。
