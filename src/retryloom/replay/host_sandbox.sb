@@ -1,11 +1,11 @@
 ;; Retryloom host supervisor — deny-default Seatbelt template.
 ;;
-;; This is a reviewable template, NOT a completed profile. The measured
-;; closure below is for the synthetic Python child only (collected 2026-12-04
-;; by deny-log iteration under sandbox-exec); the native Codex closure and the
-;; minimal system IPC allowlist are deployment values that must be collected,
-;; reduced, reviewed and probed per deployment before this file is bound into
-;; a policy. Do not ship this template alone as a completed SBPL.
+;; This is a reviewable template, NOT a completed profile. The Python closure
+;; below was measured 2026-12-04; native Codex/Node/Git file closure was
+;; measured 2026-12-05 on macOS 15.7.3 arm64 using fixed --version commands,
+;; deny logs and individual grant-removal trials. These local values are not
+;; deployment pins, and nested-sandbox / other runtime closures remain open.
+;; Do not ship this template alone as a completed policy.
 ;;
 ;; Values are supplied as -D parameters by the policy generator; arbitrary
 ;; task strings are never concatenated into this file.
@@ -31,7 +31,6 @@
 (allow file-read-data (path "/"))
 (allow file-read* (subpath "/usr/lib"))
 (allow file-read* (subpath "/System"))
-(allow file-read* (subpath "/opt/homebrew"))
 
 ;; --- Writable roots: current repository and the eight state directories.
 ;; Their canonical absolute paths are bound as parameters.
@@ -40,11 +39,39 @@
 (allow file-read* (subpath (param "STATE_ROOT")))
 (allow file-write* (subpath (param "STATE_ROOT")))
 
-;; --- Read-only runtime/tool closure placeholder (NOT collected yet).
-;; The fixed Python/native Codex/Git/shell and registered check tool closures
-;; are deployment values; replace this placeholder with reviewed, pinned
-;; entries per deployment. Until then this profile is not a completed policy.
-(allow file-read* (subpath (param "RUNTIME_ROOT")))
+;; --- Read-only exact files observed for the fixed native Codex, Node launcher,
+;; and Git --version commands on this machine. These are measured values, not
+;; adopted deployment pins; adding or changing runtime versions requires a new
+;; deny-log and removal-trial measurement.
+(allow file-read-data (path "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js"))
+(allow file-read-data (path "/opt/homebrew/Cellar/node/26.7.0/lib/libnode.147.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/llhttp/9.4.3/lib/libllhttp.9.4.3.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/libuv/1.53.0/lib/libuv.1.0.0.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/ada-url/4.0.0/lib/libada.4.0.0.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/simdjson/4.6.4/lib/libsimdjson.33.0.0.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/brotli/1.2.1/lib/libbrotlidec.1.2.1.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/brotli/1.2.1/lib/libbrotlienc.1.2.1.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/c-ares/1.34.9/lib/libcares.2.19.8.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/hdrhistogram_c/0.12.1/lib/libhdr_histogram.6.5.4.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/merve/1.2.2_2/lib/libmerve.1.2.2.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/nbytes/0.1.4/lib/libnbytes.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/libnghttp2/1.71.0/lib/libnghttp2.14.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/libnghttp3/1.19.0/lib/libnghttp3.9.9.1.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/libngtcp2/1.26.0/lib/libngtcp2.16.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/sqlite/3.54.1/lib/libsqlite3.3.54.1.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/libffi/3.8.0/lib/libffi.8.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/uvwasi/0.0.23/lib/libuvwasi.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/zstd/1.5.7_1/lib/libzstd.1.5.7.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/openssl@3/3.6.4_1/lib/libcrypto.3.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/openssl@3/3.6.4_1/lib/libssl.3.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/icu4c@78/78.3/lib/libicui18n.78.3.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/icu4c@78/78.3/lib/libicuuc.78.3.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/brotli/1.2.1/lib/libbrotlicommon.1.2.1.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/simdutf/9.1.0/lib/libsimdutf.35.0.0.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/icu4c@78/78.3/lib/libicudata.78.3.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/pcre2/10.49/lib/libpcre2-8.0.dylib"))
+(allow file-read-data (path "/opt/homebrew/Cellar/gettext/1.0/lib/libintl.8.dylib"))
+(allow file-read-data (path "/opt/homebrew/etc/openssl@3/openssl.cnf"))
 
 ;; Metadata traversal of the common roots is required to resolve the above;
 ;; content read outside the pinned roots stays denied by (deny default).
