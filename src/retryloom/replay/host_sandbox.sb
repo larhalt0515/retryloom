@@ -22,6 +22,8 @@
 ;; Non-persistent output sink and the controller's pipes.
 (allow file-write-data
   (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))
+;; The approved Git environment opens GIT_CONFIG_GLOBAL=/dev/null for reading.
+(allow file-read-data (path "/dev/null"))
 
 ;; --- Measured closure for the synthetic Python child (collected, not adopted)
 ;; Deny-log iteration under sandbox-exec on macOS 15.7.3 arm64 produced exactly
@@ -38,6 +40,11 @@
 (allow file-write* (subpath (param "REPOSITORY")))
 (allow file-read* (subpath (param "STATE_ROOT")))
 (allow file-write* (subpath (param "STATE_ROOT")))
+;; Deny writes to the repository root and state-bearing metadata paths.
+;; These lexical-path rules do not prevent writes through existing hardlinks.
+(deny file-write* (path (param "REPOSITORY")))
+(deny file-write* (subpath (string-append (param "REPOSITORY") "/.git")))
+(deny file-write* (subpath (string-append (param "REPOSITORY") "/.retryloom")))
 
 ;; --- Read-only exact files observed for the fixed native Codex, Node launcher,
 ;; and Git --version commands on this machine. These are measured values, not
