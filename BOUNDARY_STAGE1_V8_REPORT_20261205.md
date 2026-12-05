@@ -138,6 +138,6 @@ HostSupervisedBoundary の後続 child argv:
 ### Commit・残件
 
 - 追認文書は既存 commit `46c98e4`。
-- 本報告時点で Phase 2 の実装・テストと本報告書は未コミット。`host_sandbox.sb` の v5 由来 +7行 baseline も hash 一致を確認したが未コミット。push はしていない。
+- Phase 2 の実装・テストは commit `6d9c7a4f90`、v5 由来 +7行 baseline は hash 一致を確認して独立 commit `d13f0c5e5f` に記録。最終報告書の初版は `d46b503ce6`。本追記を含む最新版はこの履歴の後続 commit に記録する。push はしていない。
 - 独立 deployment pin、trust manifest、Runner 配線（段2）、別途所有者承認を得た live replay は未実施。
 - 本結果は候補C形の local probe と回帰検証であり、段1受入完了・release可・provider/auth E2E の証拠ではない。
