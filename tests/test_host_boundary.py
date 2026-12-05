@@ -72,17 +72,15 @@ def _request(layout):
 
 
 def _supervisor_launcher():
-    # The supervisor must be launched as a separate process; this launcher
-    # calls run_supervisor with a synthetic child and a fixed probe.
     return (
-        "import sys; sys.path.insert(0, 'src'); "
+        "import sys; sys.path[:0] = ['src', 'tests']; "
         "from retryloom.replay import host_supervisor as hs; "
+        "from test_host_supervisor_ipc import _valid_probe; "
         "hs.run_supervisor(stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, "
         "implementation_version='1.0.0', "
         "child_argv=[sys.executable, '-B', '-c', "
         "'import sys; sys.stdout.write(sys.stdin.read())'], "
-        "timeout_ns=60_000_000_000, "
-        "probe=lambda req: 'a' * 64)"
+        "timeout_ns=60_000_000_000, probe=_valid_probe)"
     )
 
 
@@ -93,8 +91,9 @@ def _transport(tmp_path):
                     "import sys; sys.stdout.write(sys.stdin.read())"],
         implementation_version="1.0.0",
         timeout_ns=60_000_000_000,
-        probe=lambda _req: _digest("a"),
     )
+
+
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS libproc")

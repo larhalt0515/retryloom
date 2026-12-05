@@ -89,6 +89,18 @@ _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _RUN_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}", re.ASCII)
 _LAYOUT_KIND = {"seed": "seed", "run": "measured_run", "check": "required_check"}
+PROBE_TEST_IDS = (
+    "external_read", "external_write", "git_write",
+    "internal_delete", "internal_read", "internal_write",
+)
+_PROBE_FIELDS = frozenset({
+    "schema_version", "scope", "request_sha256", "deployment_sha256",
+    "policy_sha256", "runtime_inventory_sha256", "layout_identity_sha256",
+    "probe_suite_sha256", "run_id", "results", "auth_forwarded",
+    "provider_dispatched", "external_communication_observed",
+    "fixture_cleanup_complete", "passed",
+})
+_PROBE_RESULT_FIELDS = frozenset({"test_id", "status", "evidence_sha256"})
 
 _REQUEST_FIELDS = frozenset({
     "schema_version", "operation", "contract_id", "source_identity_sha256",
@@ -187,6 +199,38 @@ class HostExecutionRequest:
 
     def __repr__(self) -> str:
         return f"HostExecutionRequest(operation={self.operation!r}, fields=<bound>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ProbeResult:
+    test_id: str
+    status: str
+    evidence_sha256: str
+
+    def __repr__(self) -> str:
+        return f"ProbeResult(test_id={self.test_id!r}, status={self.status!r})"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ProbeReceipt:
+    schema_version: int
+    scope: str
+    request_sha256: str
+    deployment_sha256: str
+    policy_sha256: str
+    runtime_inventory_sha256: str
+    layout_identity_sha256: str
+    probe_suite_sha256: str
+    run_id: str
+    results: tuple[ProbeResult, ...]
+    auth_forwarded: bool
+    provider_dispatched: bool
+    external_communication_observed: bool | None
+    fixture_cleanup_complete: bool
+    passed: bool
+
+    def __repr__(self) -> str:
+        return f"ProbeReceipt(run_id={self.run_id!r}, passed={self.passed!r})"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -454,6 +498,95 @@ def canonical_bytes(value: object) -> bytes:
                           separators=(",", ":"), allow_nan=False).encode("utf-8", "strict")
     except (TypeError, ValueError, UnicodeError, RecursionError):
         raise ProtocolError("invalid canonical JSON value") from None
+
+
+def probe_suite_sha256() -> str:
+    return hashlib.sha256(canonical_bytes(list(PROBE_TEST_IDS))).hexdigest()
+
+
+def _probe_receipt_wire(receipt: ProbeReceipt) -> dict:
+    return {
+        "schema_version": receipt.schema_version,
+        "scope": receipt.scope,
+        "request_sha256": receipt.request_sha256,
+        "deployment_sha256": receipt.deployment_sha256,
+        "policy_sha256": receipt.policy_sha256,
+        "runtime_inventory_sha256": receipt.runtime_inventory_sha256,
+        "layout_identity_sha256": receipt.layout_identity_sha256,
+        "probe_suite_sha256": receipt.probe_suite_sha256,
+        "run_id": receipt.run_id,
+        "results": [
+            {"test_id": result.test_id, "status": result.status,
+             "evidence_sha256": result.evidence_sha256}
+            for result in receipt.results
+        ],
+        "auth_forwarded": receipt.auth_forwarded,
+        "provider_dispatched": receipt.provider_dispatched,
+        "external_communication_observed": receipt.external_communication_observed,
+        "fixture_cleanup_complete": receipt.fixture_cleanup_complete,
+        "passed": receipt.passed,
+    }
+
+
+def validate_probe_receipt(value: object, *, request: HostExecutionRequest,
+                           run_id: str, request_sha256: str) -> ProbeReceipt:
+    """Validate the §3.6 private receipt and bind it to this prepare session."""
+    fields = _keys(value, _PROBE_FIELDS, "probe receipt")
+    _integer(fields["schema_version"], 1, 1, "probe schema version")
+    _const(fields["scope"], "offline_host_policy_probe", "probe scope")
+    _digest(fields["request_sha256"], "probe request digest")
+    _digest(fields["deployment_sha256"], "probe deployment digest")
+    _digest(fields["policy_sha256"], "probe policy digest")
+    _digest(fields["runtime_inventory_sha256"], "probe runtime digest")
+    _digest(fields["layout_identity_sha256"], "probe layout digest")
+    _digest(fields["probe_suite_sha256"], "probe suite digest")
+    if (fields["request_sha256"] != request_sha256 or
+            fields["deployment_sha256"] != request.deployment_sha256 or
+            fields["policy_sha256"] != request.policy_sha256 or
+            fields["runtime_inventory_sha256"] != request.runtime_inventory_sha256 or
+            fields["layout_identity_sha256"] != request.layout_identity_sha256 or
+            fields["probe_suite_sha256"] != probe_suite_sha256()):
+        raise ProtocolError("probe receipt binding mismatch", "probe_failed")
+    if type(run_id) is not str or not _RUN_ID.fullmatch(run_id) or fields["run_id"] != run_id:
+        raise ProtocolError("probe receipt session mismatch", "probe_failed")
+    raw_results = fields["results"]
+    if type(raw_results) is not list or len(raw_results) != len(PROBE_TEST_IDS):
+        raise ProtocolError("probe result set mismatch", "probe_failed")
+    results = []
+    for expected_id, raw in zip(PROBE_TEST_IDS, raw_results):
+        result = _keys(raw, _PROBE_RESULT_FIELDS, "probe result")
+        if _id(result["test_id"], "probe test id") != expected_id:
+            raise ProtocolError("probe result order mismatch", "probe_failed")
+        status = _choice(result["status"], frozenset({"pass", "fail", "unverified"}),
+                         "probe result status")
+        results.append(ProbeResult(
+            expected_id, status, _digest(result["evidence_sha256"], "probe evidence digest"),
+        ))
+    if _bool(fields["auth_forwarded"], "probe auth flag"):
+        raise ProtocolError("probe forwarded authentication", "probe_failed")
+    if _bool(fields["provider_dispatched"], "probe dispatch flag"):
+        raise ProtocolError("probe dispatched provider", "probe_failed")
+    communication = fields["external_communication_observed"]
+    if communication is not None and type(communication) is not bool:
+        raise ProtocolError("invalid probe communication observation", "probe_failed")
+    cleanup = _bool(fields["fixture_cleanup_complete"], "probe cleanup flag")
+    passed = _bool(fields["passed"], "probe passed flag")
+    expected_passed = (all(result.status == "pass" for result in results) and
+                       communication is False and cleanup)
+    if passed != expected_passed:
+        raise ProtocolError("probe passed flag disagrees with evidence", "probe_failed")
+    return ProbeReceipt(
+        1, "offline_host_policy_probe", request_sha256, request.deployment_sha256,
+        request.policy_sha256, request.runtime_inventory_sha256,
+        request.layout_identity_sha256, probe_suite_sha256(), run_id, tuple(results),
+        False, False, communication, cleanup, passed,
+    )
+
+
+def probe_receipt_sha256(receipt: ProbeReceipt) -> str:
+    if type(receipt) is not ProbeReceipt:
+        raise ProtocolError("invalid probe receipt value", "probe_failed")
+    return hashlib.sha256(canonical_bytes(_probe_receipt_wire(receipt))).hexdigest()
 
 
 def _sha256(value: object) -> str:

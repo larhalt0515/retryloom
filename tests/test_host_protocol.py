@@ -25,12 +25,33 @@ from retryloom.replay.host_protocol import (
     decode_json_line,
     layout_identity_sha256,
     read_frame_line,
-    request_sha256_for,
+    canonical_bytes,
     validate_frame,
     validate_outcome,
     validate_request,
     validate_stop,
+    PROBE_TEST_IDS,
+    probe_receipt_sha256,
+    validate_probe_receipt,
+    probe_suite_sha256,
+    request_sha256_for,
 )
+
+
+def _probe_receipt(request, run_id):
+    return {
+        "schema_version": 1, "scope": "offline_host_policy_probe",
+        "request_sha256": _digest("a"), "deployment_sha256": request.deployment_sha256,
+        "policy_sha256": request.policy_sha256,
+        "runtime_inventory_sha256": request.runtime_inventory_sha256,
+        "layout_identity_sha256": request.layout_identity_sha256,
+        "probe_suite_sha256": probe_suite_sha256(), "run_id": run_id,
+        "results": [{"test_id": test_id, "status": "pass",
+                     "evidence_sha256": _digest("c")} for test_id in PROBE_TEST_IDS],
+        "auth_forwarded": False, "provider_dispatched": False,
+        "external_communication_observed": False,
+        "fixture_cleanup_complete": True, "passed": True,
+    }
 
 RUN_ID = "0123456789abcdef0123456789abcdef"
 NONCE = "f" * 64
@@ -838,3 +859,35 @@ def test_repr_and_errors_do_not_leak_bound_values():
     with pytest.raises(ProtocolError) as error:
         validate_frame({**_frame(0, "hello", {}), "nonce": secret}, direction=CONTROLLER)
     assert secret not in str(error.value)
+def test_probe_receipt_is_closed_bound_and_hashed():
+    request = validate_request(_request())
+    request_hash = request_sha256_for(request, RUN_ID, NONCE)
+    payload = _probe_receipt(request, RUN_ID)
+    payload["request_sha256"] = request_hash
+    receipt = validate_probe_receipt(
+        payload, request=request, run_id=RUN_ID, request_sha256=request_hash,
+    )
+
+    assert receipt.passed is True
+    assert tuple(result.test_id for result in receipt.results) == PROBE_TEST_IDS
+    assert probe_receipt_sha256(receipt) == hashlib.sha256(
+        canonical_bytes(payload)
+    ).hexdigest()
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda value: value.update(extra="not allowed"),
+    lambda value: value.update(fixture_cleanup_complete=False, passed=True),
+    lambda value: value.update(external_communication_observed=None, passed=True),
+])
+def test_probe_receipt_rejects_open_or_inconsistent_evidence(mutate):
+    request = validate_request(_request())
+    request_hash = request_sha256_for(request, RUN_ID, NONCE)
+    payload = _probe_receipt(request, RUN_ID)
+    payload["request_sha256"] = request_hash
+    mutate(payload)
+
+    with pytest.raises(ProtocolError):
+        validate_probe_receipt(
+            payload, request=request, run_id=RUN_ID, request_sha256=request_hash,
+        )

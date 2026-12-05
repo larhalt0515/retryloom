@@ -417,12 +417,9 @@ def run_supervisor(*, stdin, stdout, implementation_version, child_argv,
                    timeout_ns, repository=None, probe=None):
     """Drive the supervisor side of the stage-1 protocol on stdin/stdout.
 
-    ``probe`` must be a callable returning a probe receipt digest for the
-    current request/policy/runtime; without it the supervisor fails closed at
-    ``prepare`` (``probe_failed``) instead of issuing a lease.  ``child_argv``
-    is the deployment-fixed launch vector; callers must pass a non-secret,
-    auth-free child (never the native CLI) unless a completed deployment has
-    been adopted.
+    ``probe`` must execute the fixed probe and return a closed §3.6 receipt
+    bound to the current request/session. Missing or invalid evidence blocks
+    prepare instead of issuing a lease.
     """
     host_protocol = _protocol_module()
     session = host_protocol.ProtocolSession(host_protocol.SUPERVISOR)
@@ -477,7 +474,23 @@ def run_supervisor(*, stdin, stdout, implementation_version, child_argv,
                     "reason_code": "probe_failed",
                 })
                 return 3
-            probe_receipt_sha256 = probe(request)
+            try:
+                raw_receipt = probe(request, run_id, request_sha256)
+                receipt = host_protocol.validate_probe_receipt(
+                    raw_receipt, request=request, run_id=run_id,
+                    request_sha256=request_sha256,
+                )
+                if not receipt.passed:
+                    raise host_protocol.ProtocolError(
+                        "probe receipt did not pass", "probe_failed",
+                    )
+                probe_receipt_digest = host_protocol.probe_receipt_sha256(receipt)
+            except Exception:
+                send_frame("blocked", {
+                    "request_sha256": request_sha256, "phase": "prepare",
+                    "reason_code": "probe_failed",
+                })
+                return 3
             if not _verify_layout_identities(request):
                 send_frame("blocked", {
                     "request_sha256": request_sha256, "phase": "prepare",
@@ -489,7 +502,7 @@ def run_supervisor(*, stdin, stdout, implementation_version, child_argv,
                 "request_sha256": request_sha256,
                 "layout_identity_sha256": request.layout_identity_sha256,
                 "policy_sha256": request.policy_sha256,
-                "probe_receipt_sha256": probe_receipt_sha256,
+                "probe_receipt_sha256": probe_receipt_digest,
                 "lease_issued_at_ns": lease_issued_at_ns,
                 "lease_ttl_ns": host_protocol.LEASE_TTL_NS,
             })
@@ -540,13 +553,31 @@ def _run_synthetic_child(host_protocol, child_argv, prompt, request, request_sha
             "execution_ready_at_dispatch": True, "authentication_passed": None,
         }
 
-    snapshots = snapshot_process_tree(process.pid)
-    if process.stdin is not None:
+    try:
+        return _supervise_spawned_child(
+            process, host_protocol, prompt, request, request_sha256,
+            send_frame, start_ns, deadline,
+        )
+    except BaseException:
         try:
-            process.stdin.write(prompt)
-            process.stdin.close()
-        except BrokenPipeError:
+            os.killpg(process.pid, signal.SIGKILL)
+        except Exception:
             pass
+        try:
+            process.wait(timeout=2)
+        except Exception:
+            pass
+        raise
+
+
+def _supervise_spawned_child(process, host_protocol, prompt, request, request_sha256,
+                             send_frame, start_ns, deadline):
+    snapshots = snapshot_process_tree(process.pid)
+    pending_prompt = memoryview(prompt)
+    if process.stdin is not None:
+        os.set_blocking(process.stdin.fileno(), False)
+        if not pending_prompt:
+            process.stdin.close()
 
     leader = snapshots[0] if snapshots else None
     send_frame("started", {
@@ -569,6 +600,7 @@ def _run_synthetic_child(host_protocol, child_argv, prompt, request, request_sha
     chunk_index = {"stdout": 0, "stderr": 0}
     timed_out = False
     pipe_eof = {"stdout": False, "stderr": False}
+    read_failed = False
     pipes = {"stdout": process.stdout, "stderr": process.stderr}
     for pipe in pipes.values():
         if pipe is not None:
@@ -576,13 +608,20 @@ def _run_synthetic_child(host_protocol, child_argv, prompt, request, request_sha
 
     while True:
         now = time.monotonic_ns()
-        if now >= deadline and process.poll() is None:
+        if now >= deadline:
             timed_out = True
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            break
         exited = process.poll() is not None
+        if process.stdin is not None and not process.stdin.closed:
+            try:
+                written = os.write(process.stdin.fileno(), pending_prompt)
+                pending_prompt = pending_prompt[written:]
+                if not pending_prompt:
+                    process.stdin.close()
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                process.stdin.close()
         progressed = False
         for channel in ("stdout", "stderr"):
             if pipe_eof[channel]:
@@ -593,7 +632,8 @@ def _run_synthetic_child(host_protocol, child_argv, prompt, request, request_sha
             except BlockingIOError:
                 continue
             except OSError:
-                data = b""
+                read_failed = True
+                break
             if not data:
                 pipe_eof[channel] = True
                 continue
@@ -616,19 +656,30 @@ def _run_synthetic_child(host_protocol, child_argv, prompt, request, request_sha
                     "raw_bytes": len(data),
                 })
                 chunk_index[channel] += 1
-        if exited and not progressed:
+        if read_failed or (exited and all(pipe_eof.values())):
             break
+        if not progressed:
+            time.sleep(min(0.01, max(0, (deadline - time.monotonic_ns()) / 1e9)))
 
-    process.wait()
+    if timed_out or read_failed:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
     receipt = stop_process_group(process, snapshots)
     output_limit = out_bytes >= host_protocol.MAX_OUTPUT or err_bytes >= host_protocol.MAX_OUTPUT
     layout_unchanged = _verify_layout_identities(request)
-    status = "completed" if (not timed_out and receipt.pgid_stopped and
+    status = "completed" if (not timed_out and not read_failed and
+                             all(pipe_eof.values()) and receipt.pgid_stopped and
                              process.returncode == 0 and not receipt.escaped_pids) else "aborted"
     if timed_out:
         reason = "execution_timeout"
+    elif read_failed or not all(pipe_eof.values()):
+        reason = "pipe_drain_failed"
     elif receipt.escaped_pids:
         reason = "escaped_process_observed"
+    elif not receipt.pgid_stopped:
+        reason = "cleanup_unverified"
     elif process.returncode != 0:
         reason = "child_nonzero"
     else:

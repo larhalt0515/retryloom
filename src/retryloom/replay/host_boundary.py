@@ -41,7 +41,7 @@ class HostSupervisorTransport:
     """
 
     def __init__(self, *, supervisor_argv, child_argv, implementation_version,
-                 timeout_ns=host_protocol.RUN_TIMEOUT_NS, probe=None):
+                 timeout_ns=host_protocol.RUN_TIMEOUT_NS):
         if (type(timeout_ns) is not int or
                 not 1 <= timeout_ns <= host_protocol.RUN_TIMEOUT_NS):
             raise ProtocolError("invalid timeout", "protocol_invalid")
@@ -53,7 +53,6 @@ class HostSupervisorTransport:
         self._child_argv = list(child_argv)
         self._implementation_version = implementation_version
         self._timeout_ns = timeout_ns
-        self._probe = probe
         self._registry = LeaseRegistry(self)
         self._lock = threading.Lock()
         self._process = None
