@@ -379,18 +379,38 @@ def _no_child_stop() -> dict:
     }
 
 
+def _has_hardlinked_files(root: str) -> bool:
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                    return True
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+    return False
+
+
 def _verify_layout_identities(request) -> bool:
-    """Re-check the request layout's directory identities against the live FS."""
+    """Re-check layout identities and reject hardlinks in writable roots."""
     try:
         for identity in request.layout.identities:
             info = os.lstat(identity.path)
-            mode = stat.S_IMODE(info.st_mode) if hasattr(stat, "S_IMODE") else info.st_mode & 0o7777
+            mode = stat.S_IMODE(info.st_mode)
             if (info.st_dev != identity.device or info.st_ino != identity.inode or
                     info.st_uid != identity.owner or mode != identity.mode):
                 return False
-    except OSError:
+        repository = request.layout.repository
+        state_root = request.layout.state_root
+        if os.path.commonpath((repository, state_root)) == state_root:
+            roots = (state_root,)
+        else:
+            roots = (repository, state_root)
+        return not any(_has_hardlinked_files(root) for root in roots)
+    except (OSError, ValueError):
         return False
-    return True
 
 
 def run_supervisor(*, stdin, stdout, implementation_version, child_argv,
@@ -457,12 +477,19 @@ def run_supervisor(*, stdin, stdout, implementation_version, child_argv,
                     "reason_code": "probe_failed",
                 })
                 return 3
+            probe_receipt_sha256 = probe(request)
+            if not _verify_layout_identities(request):
+                send_frame("blocked", {
+                    "request_sha256": request_sha256, "phase": "prepare",
+                    "reason_code": "layout_invalid",
+                })
+                return 3
             lease_issued_at_ns = time.monotonic_ns()
             send_frame("prepared", {
                 "request_sha256": request_sha256,
                 "layout_identity_sha256": request.layout_identity_sha256,
                 "policy_sha256": request.policy_sha256,
-                "probe_receipt_sha256": probe(request),
+                "probe_receipt_sha256": probe_receipt_sha256,
                 "lease_issued_at_ns": lease_issued_at_ns,
                 "lease_ttl_ns": host_protocol.LEASE_TTL_NS,
             })

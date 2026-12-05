@@ -130,6 +130,52 @@ def test_supervisor_blocks_prepare_on_layout_identity_mismatch(tmp_path):
     assert received[-1]["payload"]["reason_code"] == "layout_invalid"
 
 
+def test_supervisor_blocks_prepare_for_outside_hardlink(tmp_path):
+    layout = _make_layout(tmp_path)
+    repository = layout["repository"]
+    outside = tmp_path / "outside-canary"
+    outside.write_bytes(b"outside")
+    os.link(outside, os.path.join(repository, "outside-alias"))
+    request = _request(layout)
+    rc, received = _run(request, probe=lambda _req: _digest("a"))
+    assert rc == 3
+    assert [frame["event"] for frame in received] == ["hello", "blocked"]
+    assert received[-1]["payload"]["reason_code"] == "layout_invalid"
+
+
+def test_supervisor_blocks_prepare_for_git_hardlink_alias(tmp_path):
+    layout = _make_layout(tmp_path)
+    repository = layout["repository"]
+    git_dir = os.path.join(repository, ".git")
+    os.mkdir(git_dir)
+    protected = os.path.join(git_dir, "config-canary")
+    with open(protected, "wb") as canary:
+        canary.write(b"git")
+    os.link(protected, os.path.join(repository, "git-alias"))
+    request = _request(layout)
+    rc, received = _run(request, probe=lambda _req: _digest("a"))
+    assert rc == 3
+    assert [frame["event"] for frame in received] == ["hello", "blocked"]
+    assert received[-1]["payload"]["reason_code"] == "layout_invalid"
+
+
+def test_supervisor_rechecks_hardlinks_after_probe(tmp_path):
+    layout = _make_layout(tmp_path)
+    repository = layout["repository"]
+    outside = tmp_path / "outside-canary"
+    outside.write_bytes(b"outside")
+    request = _request(layout)
+
+    def create_hardlink(_request):
+        os.link(outside, os.path.join(repository, "late-alias"))
+        return _digest("a")
+
+    rc, received = _run(request, probe=create_hardlink)
+    assert rc == 3
+    assert [frame["event"] for frame in received] == ["hello", "blocked"]
+    assert received[-1]["payload"]["reason_code"] == "layout_invalid"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS libproc")
 def test_supervisor_happy_path_completes_with_streamed_output(tmp_path):
     request = _request(_make_layout(tmp_path))

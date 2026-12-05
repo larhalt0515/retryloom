@@ -75,6 +75,8 @@
 
 ;; Metadata traversal of the common roots is required to resolve the above;
 ;; content read outside the pinned roots stays denied by (deny default).
+;; Prevent creation of new hardlinks after the prepare-time scan.
+(deny file-link)
 
 ;; Network is deployment-scoped and bound per operation by the generator:
 ;;   seed/run -> (allow network-outbound) plus the reviewed IPC/DNS/TLS set
