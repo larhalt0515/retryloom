@@ -55,7 +55,7 @@ class CodexRunner:
         self.model_settings: dict = {}
 
     @property
-    def requires_guest_checks(self) -> bool:
+    def requires_isolated_checks(self) -> bool:
         return type(self.boundary) is LinuxGuestBoundary
 
     @property

@@ -417,7 +417,7 @@ class ReplayEngine:
             elif result.agent_error or not result.success or (result.exit_code is not None and result.exit_code != 0):
                 statuses.append("AGENT_ERROR")
             # Checks also run after agent failure, preserving all observable diagnostics.
-            if getattr(runner, "requires_guest_checks", False) is True:
+            if getattr(runner, "requires_isolated_checks", False) is True:
                 checks = []
                 for check in plan.checks:
                     check_started = time.monotonic()

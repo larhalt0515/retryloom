@@ -273,7 +273,7 @@ def test_replay_guest_checks_never_fall_back_to_host(replay_fixture,monkeypatch,
     from retryloom.replay.models import CheckResult
     import retryloom.replay.engine as module
     monkeypatch.setattr(module,'run_check',lambda *a,**k:pytest.fail('host check forbidden'))
-    runner=FixtureRunner([False]*3,[False]*3);runner.requires_guest_checks=True
+    runner=FixtureRunner([False]*3,[False]*3);runner.requires_isolated_checks=True
     if kind=='raises':
         def rejected(*args):raise RuntimeError('SYNTHETIC_PRIVATE_CANARY')
         runner.run_check=rejected
