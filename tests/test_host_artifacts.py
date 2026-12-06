@@ -1,0 +1,326 @@
+"""Closed Stage-2 artifact schema regression tests using synthetic values."""
+import copy
+import hashlib
+import json
+
+import pytest
+
+from retryloom.replay import host_policy as policy
+from retryloom.replay.host_policy import HostPolicyError
+
+
+DIGEST = "a" * 64
+PLATFORM = {
+    "os": "darwin", "product_version": "15.0", "build": "24A",
+    "arch": "arm64",
+}
+
+
+def _ref(name="artifact"):
+    raw = name.encode()
+    return {"path": f"/synthetic/{name}", "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _identity(inode=1, mode=0o600):
+    return {"device": 1, "inode": inode, "owner": 501, "group": 20, "mode": mode}
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _schemas():
+    tools = sorted(policy._TOOLS)
+    files = []
+    tool_rows = []
+    file_ids = []
+    for index, tool in enumerate(tools, 1):
+        file_id = f"file-{index}"
+        file_ids.append(file_id)
+        files.append({
+            "id": file_id,
+            "pin": {"path": f"/runtime/{tool}", "identity": _identity(index + 10, 0o755),
+                    "nlink": 1, "bytes": 1, "sha256": DIGEST},
+            "roles": ["check", "provider"], "access": ["exec", "read_data"],
+            "required_by": [tool],
+        })
+        tool_rows.append({
+            "id": tool, "file_id": file_id, "version": "1.0.0",
+            "roles": ["check", "provider"], "version_evidence": _ref(f"version-{tool}"),
+        })
+    runtime = {
+        "schema_version": 1, "platform": PLATFORM,
+        "files": files,
+        "directories": [{"path": "/runtime", "identity": _identity(2, 0o755),
+                         "roles": ["check", "provider"], "purpose": "traverse"}],
+        "trees": [], "tools": tool_rows, "os_cache": None, "firmlinks": [],
+        "closure_evidence": _ref("closure"),
+    }
+    closure = {
+        "schema_version": 1, "platform": PLATFORM,
+        "subjects": [{"file_id": file_id, "dependency_ids": [],
+                      "reason": "tool_root", "evidence_sha256": DIGEST}
+                     for file_id in file_ids],
+        "offline_results": [{"test_id": test_id, "status": "pass",
+                              "evidence_sha256": DIGEST}
+                             for test_id in policy._CLOSURE_TESTS],
+    }
+    source_files = [{"relative_path": "pyproject.toml", "bytes": 1,
+                     "sha256": DIGEST, "executable": False}]
+    source_files.extend({"relative_path": f"src/retryloom/replay/{name}",
+                         "bytes": 1, "sha256": DIGEST, "executable": False}
+                        for name in sorted(policy._COMPONENT_PATHS.values()))
+    source_files.sort(key=lambda row: row["relative_path"])
+    source = {
+        "schema_version": 1, "layout_mode": "source", "git_object_format": "sha1",
+        "git_commit": "b" * 40, "package_root": "src/retryloom",
+        "files": source_files, "build_artifact": None, "build_provenance": None,
+    }
+    wheel_source = {
+        **source, "layout_mode": "wheel", "package_root": "retryloom",
+        "files": [{**row, "relative_path": row["relative_path"].replace(
+            "src/retryloom", "retryloom", 1)} if row["relative_path"].startswith(
+                "src/retryloom/") else row for row in source_files],
+        "build_artifact": _ref("wheel.whl"), "build_provenance": _ref("provenance"),
+    }
+    wheel_source["files"].sort(key=lambda row: row["relative_path"])
+    build_provenance = {
+        "schema_version": 1, "source_commit": wheel_source["git_commit"],
+        "git_object_format": wheel_source["git_object_format"],
+        "wheel_sha256": DIGEST, "builder_runtime_sha256": DIGEST,
+        "build_log_sha256": DIGEST,
+    }
+
+    task = _ref("task")
+    check = {"id": "smoke", "argv": ["true"],
+             "argv_sha256": policy.canonical_sha256(["true"]),
+             "tool_id": tools[0], "timeout_ns": policy._LIMITS["check_timeout_ns"],
+             "required": True}
+    checks_sha = policy.canonical_sha256([{
+        "check_id": check["id"], "check_argv_sha256": check["argv_sha256"],
+    }])
+    config = {
+        "schema_version": 1, "case_id": "case-a", "agent": "codex",
+        "model": "model-a", "agent_version": "0.166.0", "runs": 2,
+        "timeout_ns": policy._LIMITS["run_timeout_ns"], "seed_seed": 0,
+        "run_seeds": [0, 1], "task_sha256": task["sha256"],
+        "checks_sha256": checks_sha, "frozen_lesson_sha256": "c" * 64,
+        "condition_order": ["CONTROL", "REFLEX"],
+    }
+    inputs = {"schema_version": 1, "cases": [{
+        "case_id": "case-a", "base_commit": "d" * 40, "git_object_format": "sha1",
+        "task": task, "checks_sha256": checks_sha,
+        "configuration": _ref("case-config"),
+        "instruction_mode": "control_empty_reflex_one",
+        "frozen_lesson_sha256": "c" * 64, "seed_seed": 0, "run_seeds": [0, 1],
+    }]}
+    config_discovery = {
+        "schema_version": 1, "native_codex_sha256": DIGEST,
+        "discovery_contract": "codex_0_166_0_config_v1", "evidence_sha256": DIGEST,
+    }
+    config_manifest = {
+        "schema_version": 1, "codex_home_config": None, "repository_inputs": [],
+        "ancestor_inputs": [], "discovery_evidence": _ref("discovery"),
+    }
+    template = _ref("template")
+    allowance_review = {
+        "schema_version": 1, "template_sha256": DIGEST,
+        "provider_fragment_sha256": DIGEST, "check_fragment_sha256": DIGEST,
+        "mapping_evidence_sha256": DIGEST, "removal_results_sha256": DIGEST,
+    }
+    allowance = {
+        "schema_version": 1, "runtime_inventory_sha256": DIGEST,
+        "grants": [], "system_ipc": [], "sysctls": [],
+        "devices": [{"path": "/dev/null", "operations": ["read_data", "write_data"]}],
+        "network": {"provider": "outbound_ip_unrestricted", "check": "deny",
+                    "probe_provider": "same_as_provider_observed",
+                    "probe_check": "same_as_check_deny", "incoming": False,
+                    "arbitrary_unix_socket": False},
+        "review": _ref("allowance-review"),
+    }
+    probe_suite = {
+        "schema_version": 2, "implementation_sha256": DIGEST,
+        "qualification_ids": list(policy._QUALIFICATION_IDS),
+        "prepare_ids": list(policy._PREPARE_IDS),
+        "observer": {"tool_id": "socket_observer",
+                     "method": "lsof_pgid_tcp_sampling_v1",
+                     "sample_interval_ns": 20_000_000,
+                     "command_timeout_ns": 500_000_000,
+                     "scope": "sampled_pgid_tcp_only",
+                     "unknown_action": "kill_and_fail",
+                     "detected_action": "kill_and_fail"},
+        "fixture_contract": "candidate_c_owned_canaries_v2",
+    }
+    policy_descriptor = {
+        "schema_version": 1, "generator_component": "policy", "template": template,
+        "allowance": _ref("allowance"), "config": _ref("config"),
+        "probe_suite": _ref("probe-suite"),
+        "profiles": {
+            "provider": {"sbpl": _ref("provider-profile"),
+                         "mode_fragment": _ref("provider-fragment"),
+                         "network_policy": "outbound_ip_unrestricted"},
+            "check": {"sbpl": _ref("check-profile"),
+                      "mode_fragment": _ref("check-fragment"),
+                      "network_policy": "deny"},
+        },
+        "parameter_names": list(policy._PARAMETER_NAMES),
+    }
+    checks = [check]
+    deployment = {
+        "schema_version": 2,
+        "identity": {"implementation_version": "2.0.0",
+                     "protocol_version": "retryloom-host-supervisor/2",
+                     "contract_id": "host_supervised_pgid_v1", "layout_mode": "source",
+                     "trust_root": "/synthetic/trust", "source_inventory": _ref("source-inventory"),
+                     "source_inventory_sha256": DIGEST,
+                     "supervisor_manifest": _ref("manifest"),
+                     "supervisor_manifest_sha256": DIGEST},
+        "platform": {**PLATFORM, "runtime_inventory": _ref("runtime-inventory"),
+                     "monotonic_clock": "same_host_monotonic_ns"},
+        "policy": {"descriptor": _ref("policy")},
+        "execution": {"path_entries": ["/usr/bin"], "model": "model-a",
+                      "provider": "openai", "auth_names": ["CODEX_API_KEY"],
+                      "checks": checks, "inputs": _ref("inputs"),
+                      "limits": dict(policy._LIMITS),
+                      "codex_argv_contract": "exec_workspace_write_v1"},
+        "administration": {name: f"/synthetic/work/{name}" for name in (
+            "work_root", "control_root", "evidence_root", "approval_directory",
+            "normal_home", "normal_codex_home", "run_parent", "seed_repository",
+            "seed_state_root", "seed_git")},
+    }
+    observation = {
+        "schema_version": 1, "test_id": policy._QUALIFICATION_IDS[0],
+        "observations": [{"operation": "read", "target_role": "runtime",
+                           "target_id": "runtime", "result": "allowed", "errno": None,
+                           "before": {"kind": "file", "identity": _identity(),
+                                      "bytes_sha256": DIGEST},
+                           "after": {"kind": "file", "identity": _identity(),
+                                     "bytes_sha256": DIGEST},
+                           "detail_sha256": DIGEST}],
+    }
+    provider_ids = tuple(item for item in policy._QUALIFICATION_IDS
+                         if item != "check_network")
+    receipt = {"schema_version": 2, "scope": "offline_host_policy_probe",
+               "request_sha256": DIGEST, "deployment_sha256": DIGEST,
+               "policy_sha256": DIGEST, "runtime_inventory_sha256": DIGEST,
+               "layout_identity_sha256": DIGEST, "probe_suite_sha256": DIGEST,
+               "run_id": "e" * 32,
+               "results": [{"test_id": test_id, "status": "pass",
+                            "evidence_sha256": DIGEST} for test_id in provider_ids],
+               "auth_forwarded": False, "provider_dispatched": False,
+               "external_communication_observed": False,
+               "fixture_cleanup_complete": True, "passed": True}
+    monotonic = {"schema_version": 1, "platform": PLATFORM,
+                 "runtime_inventory_sha256": DIGEST, "machine_id_sha256": DIGEST,
+                 "boot_id": "synthetic-boot", "samples": [
+                     {"controller_sent_ns": n, "supervisor_observed_ns": n + 1,
+                      "controller_received_ns": n + 2} for n in (1, 4, 7)]}
+    review = {"schema_version": 1, "deployment_sha256": DIGEST,
+              "source_inventory_sha256": DIGEST,
+              "supervisor_manifest_sha256": DIGEST,
+              "runtime_inventory_sha256": DIGEST, "closure_evidence_sha256": DIGEST,
+              "config_review_sha256": DIGEST, "monotonic_evidence_sha256": DIGEST,
+              "qualification": [
+                  {"mode": mode, "profile_sha256": DIGEST, "suite_sha256": DIGEST,
+                   "context": _ref(f"{mode}-context"),
+                   "receipt": _ref(f"{mode}-receipt"),
+                   "observations": [_ref(f"{mode}-observation-{n}") for n in range(2)]}
+                  for mode in ("provider", "check")],
+              }
+    manifest = {"schema_version": 2, "implementation_version": "2.0.0",
+                "protocol_version": "retryloom-host-supervisor/2",
+                "supported_os": ["darwin"], "codex_contract": "host_supervised_pgid_v1",
+                "components": {name: DIGEST for name in policy._COMPONENTS}}
+    approval = {"approval_id": "fixture-approval", "schema_version": 1,
+                "approved_by": "synthetic owner", "approved_at": "2026-12-07T00:00:00Z",
+                "trust_root": "/synthetic/trust", "layout_mode": "source",
+                "source_inventory_sha256": DIGEST,
+                "deployment_path": "/synthetic/work/source/deployment.json",
+                "deployment_sha256": DIGEST, "supervisor_manifest_sha256": DIGEST,
+                "review_evidence_sha256": DIGEST}
+    version_evidence = {"schema_version": 1, "tool_id": tools[0],
+                        "file_sha256": DIGEST, "observed_version": "1.0.0",
+                        "method": "offline_version_output", "evidence_sha256": DIGEST}
+    return {
+        "source": source, "wheel_source": wheel_source,
+        "build_provenance": build_provenance, "closure": closure,
+        "runtime": runtime, "deployment": deployment, "configuration": config,
+        "inputs": inputs, "policy": policy_descriptor, "allowance": allowance,
+        "config_manifest": config_manifest, "probe_suite": probe_suite,
+        "observation": observation, "receipt": receipt, "version": version_evidence,
+        "monotonic": monotonic, "review": review, "manifest": manifest,
+        "approval": approval, "allowance_review": allowance_review,
+        "config_discovery": config_discovery,
+    }
+
+
+def _schema_cases(docs):
+    file_ids = {row["id"] for row in docs["runtime"]["files"]}
+    wheel_source = docs["wheel_source"]
+    return [
+        ("source inventory", docs["source"], policy.validate_source_inventory),
+        ("closure evidence", docs["closure"],
+         lambda value: policy.validate_closure_evidence(value, file_ids)),
+        ("runtime inventory", docs["runtime"], policy.validate_runtime_inventory),
+        ("deployment descriptor", docs["deployment"], policy.validate_deployment_descriptor),
+        ("case configuration", docs["configuration"], policy.validate_case_configuration),
+        ("input registry", docs["inputs"], policy.validate_input_registry),
+        ("policy descriptor", docs["policy"], policy.validate_policy_descriptor),
+        ("allowance manifest", docs["allowance"], policy.validate_allowance_manifest),
+        ("config manifest", docs["config_manifest"], policy.validate_config_manifest),
+        ("probe suite", docs["probe_suite"], policy.validate_probe_suite),
+        ("observation bundle", docs["observation"], policy.validate_observation_bundle),
+        ("probe receipt", docs["receipt"],
+         lambda value: policy.validate_probe_receipt_v2(
+             value, expected_result_ids=tuple(
+                 item for item in policy._QUALIFICATION_IDS if item != "check_network"))),
+        ("version evidence", docs["version"], policy.validate_version_evidence),
+        ("build provenance", docs["build_provenance"],
+         lambda value: policy.validate_build_provenance(value, wheel_source)),
+        ("monotonic evidence", docs["monotonic"], policy.validate_monotonic_evidence),
+        ("review evidence", docs["review"], policy.validate_review_evidence),
+        ("allowance review", docs["allowance_review"], policy._validate_allowance_review),
+        ("config discovery evidence", docs["config_discovery"],
+         policy._validate_config_discovery),
+        ("supervisor manifest", docs["manifest"],
+         lambda value: policy.HostSupervisorManifest.parse(_json(value))),
+        ("approval record", docs["approval"],
+         lambda value: policy.HostApprovalRecord.parse(_json(value))),
+    ]
+
+
+def test_each_stage2_closed_schema_accepts_synthetic_fixture(tmp_path):
+    for name, value, validate in _schema_cases(_schemas()):
+        try:
+            validate(copy.deepcopy(value))
+        except Exception as exc:
+            pytest.fail(f"{name} synthetic fixture rejected: {exc}")
+
+
+@pytest.mark.parametrize("schema_index", range(20))
+def test_each_stage2_closed_schema_rejects_unknown_and_missing_fields(
+        tmp_path, schema_index):
+    name, value, validate = _schema_cases(_schemas())[schema_index]
+    with pytest.raises((HostPolicyError, TypeError, ValueError)):
+        validate({**copy.deepcopy(value), "unexpected": True})
+    missing = copy.deepcopy(value)
+    missing.pop(next(iter(missing)))
+    with pytest.raises((HostPolicyError, TypeError, ValueError)):
+        validate(missing)
+
+
+def test_nested_schema_fields_are_closed_and_semantically_typed():
+    docs = _schemas()
+    runtime = copy.deepcopy(docs["runtime"])
+    runtime["tools"][0]["unexpected"] = True
+    with pytest.raises(HostPolicyError):
+        policy.validate_runtime_inventory(runtime)
+    deployment = copy.deepcopy(docs["deployment"])
+    deployment["identity"]["unexpected"] = True
+    with pytest.raises(HostPolicyError):
+        policy.validate_deployment_descriptor(deployment)
+    observation = copy.deepcopy(docs["observation"])
+    observation["observations"][0]["errno"] = True
+    with pytest.raises(HostPolicyError):
+        policy.validate_observation_bundle(observation)

@@ -26,6 +26,10 @@ from retryloom.replay.host_protocol import (
     layout_identity_sha256,
     read_frame_line,
     canonical_bytes,
+    decode_json_document,
+    validate_artifact_ref,
+    validate_file_pin,
+    validate_node_identity,
     validate_frame,
     validate_outcome,
     validate_request,
@@ -891,3 +895,50 @@ def test_probe_receipt_rejects_open_or_inconsistent_evidence(mutate):
         validate_probe_receipt(
             payload, request=request, run_id=RUN_ID, request_sha256=request_hash,
         )
+
+
+def test_bounded_artifact_json_decoder_rejects_ambiguous_documents():
+    assert decode_json_document(b'{"schema_version":2}\n', limit=1024) == {
+        "schema_version": 2,
+    }
+    for raw in (
+        b"\xef\xbb\xbf{}",
+        b'{"x":1,"x":2}',
+        b'{"x":-0}',
+        b'{"x":1.0}',
+        b'{"x":NaN}',
+        b'{"x":1}\r\n',
+        b'{"x":1}\n\n',
+        b'{"x":1}\n{"y":2}',
+        b"[1]",
+        b'{"x":' + b"[" * 16 + b"0" + b"]" * 16 + b"}",
+    ):
+        with pytest.raises(ProtocolError):
+            decode_json_document(raw, limit=1024)
+    with pytest.raises(ProtocolError):
+        decode_json_document(b"{}" * 513, limit=1024)
+
+
+def test_closed_artifact_types_reject_unknown_fields_and_integer_booleans():
+    digest = "a" * 64
+    artifact = {"path": "/private/tmp/artifact", "bytes": 1, "sha256": digest}
+    assert validate_artifact_ref(artifact, max_bytes=8).sha256 == digest
+    with pytest.raises(ProtocolError):
+        validate_artifact_ref({**artifact, "extra": True}, max_bytes=8)
+    with pytest.raises(ProtocolError):
+        validate_artifact_ref({**artifact, "bytes": True}, max_bytes=8)
+
+    identity = {"device": 1, "inode": 2, "owner": 3, "group": 4, "mode": 0o600}
+    assert validate_node_identity(identity).inode == 2
+    with pytest.raises(ProtocolError):
+        validate_node_identity({**identity, "extra": 1})
+    with pytest.raises(ProtocolError):
+        validate_node_identity({**identity, "device": True})
+
+    pin = {
+        "path": "/private/tmp/runtime", "identity": identity, "nlink": 1,
+        "bytes": 1, "sha256": digest,
+    }
+    assert validate_file_pin(pin, max_bytes=8).nlink == 1
+    with pytest.raises(ProtocolError):
+        validate_file_pin({**pin, "nlink": 2}, max_bytes=8)

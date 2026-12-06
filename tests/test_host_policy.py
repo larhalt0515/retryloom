@@ -24,6 +24,8 @@ def _layout(tmp_path):
     components = {
         "supervisor": ("host_supervisor.py", b"supervisor bytes"),
         "policy": ("host_policy.py", b"policy bytes"),
+        "protocol": ("host_protocol.py", b"protocol bytes"),
+        "probe": ("host_probe.py", b"probe bytes"),
         "sandbox_template": ("host_sandbox.sb", b"sandbox template bytes"),
     }
     for filename, content in components.values():
@@ -31,9 +33,10 @@ def _layout(tmp_path):
         path.write_bytes(content)
         path.chmod(0o600)
     manifest = {
-        "implementation_version": "1.0.0",
-        "protocol_version": "retryloom-host-supervisor/1",
-        "supported_os": ["macos-arm64"],
+        "schema_version": 2,
+        "implementation_version": "2.0.0",
+        "protocol_version": "retryloom-host-supervisor/2",
+        "supported_os": ["darwin"],
         "codex_contract": "host_supervised_pgid_v1",
         "components": {
             name: hashlib.sha256(content).hexdigest()
@@ -96,8 +99,8 @@ def test_execution_layout_rejects_unpaired_seed(tmp_path):
 def test_independent_manifest_pin_returns_only_verified_component_bytes(tmp_path):
     root, raw, components = _layout(tmp_path)
     manifest, verified = verify_manifest(root, hashlib.sha256(raw).hexdigest())
-    assert manifest.protocol_version == "retryloom-host-supervisor/1"
-    assert manifest.codex_contract == "host_supervised_pgid_v1"
+    assert manifest.protocol_version == "retryloom-host-supervisor/2"
+    assert manifest.schema_version == 2
     assert verified == {name: content for name, (_, content) in components.items()}
 
 
@@ -138,11 +141,13 @@ def test_manifest_duplicate_keys_and_unsupported_contract_are_rejected():
         HostSupervisorManifest.parse(b'{"implementation_version":"1","implementation_version":"2"}')
     with pytest.raises(HostPolicyError, match="manifest values"):
         HostSupervisorManifest.parse(json.dumps({
+            "schema_version": 2,
             "implementation_version": "1.0.0",
-            "protocol_version": "retryloom-host-supervisor/1",
+            "protocol_version": "retryloom-host-supervisor/2",
             "supported_os": ["macos-arm64"],
             "codex_contract": "step5_cp4_v1",
-            "components": {name: "a" * 64 for name in ("supervisor", "policy", "sandbox_template")},
+            "components": {name: "a" * 64 for name in (
+                "supervisor", "policy", "protocol", "probe", "sandbox_template")},
         }).encode())
 
 

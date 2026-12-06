@@ -18,6 +18,7 @@ import threading
 import time
 from types import MappingProxyType
 from typing import NoReturn, Protocol, cast
+from datetime import datetime
 import unicodedata
 
 
@@ -307,6 +308,37 @@ class ProtocolFrame:
         return f"ProtocolFrame(event={self.event!r}, seq={self.seq})"
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class ArtifactRef:
+    path: str
+    sha256: str
+    bytes: int
+
+    def __repr__(self) -> str:
+        return "ArtifactRef(<pinned>)"
+
+
+@dataclass(frozen=True, slots=True)
+class NodeIdentity:
+    device: int
+    inode: int
+    owner: int
+    group: int
+    mode: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class FilePin:
+    path: str
+    identity: NodeIdentity
+    nlink: int
+    bytes: int
+    sha256: str
+
+    def __repr__(self) -> str:
+        return "FilePin(<pinned>)"
+
+
 # --------------------------------------------------------------------------
 # Scalar validators.  Every check tests ``type(...) is`` before comparing or
 # hashing, so hostile or unhashable values fail closed.
@@ -384,6 +416,114 @@ def _path(value: object, label: str = "path") -> str:
     if value != "/" and any(part in {"", ".", ".."} for part in value.split("/")[1:]):
         raise ProtocolError(f"invalid {label}")
     return value
+
+
+def validate_digest(value: object, label: str = "digest") -> str:
+    return _digest(value, label)
+
+
+def validate_id(value: object, label: str = "id") -> str:
+    return _id(value, label)
+
+
+def validate_text(value: object, label: str = "text") -> str:
+    return _text(value, label)
+
+
+def validate_path(value: object, label: str = "path") -> str:
+    return _path(value, label)
+
+
+def validate_rel_path(value: object, label: str = "relative path") -> str:
+    if type(value) is not str:
+        raise ProtocolError(f"invalid {label}")
+    size = _utf8_size(value, label)
+    if (not 1 <= size <= 4096 or value.startswith("/") or value.endswith("/") or
+            "\\" in value or any(unicodedata.category(ch) == "Cc" for ch in value) or
+            any(part in {"", ".", ".."} for part in value.split("/"))):
+        raise ProtocolError(f"invalid {label}")
+    return value
+
+
+def validate_arg(value: object, label: str = "argument") -> str:
+    if type(value) is not str:
+        raise ProtocolError(f"invalid {label}")
+    size = _utf8_size(value, label)
+    if not 1 <= size <= 4096 or any(
+            unicodedata.category(ch) == "Cc" for ch in value):
+        raise ProtocolError(f"invalid {label}")
+    return value
+
+
+def validate_utc(value: object, label: str = "UTC timestamp") -> str:
+    if (type(value) is not str or
+            not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                             value, re.ASCII)):
+        raise ProtocolError(f"invalid {label}")
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise ProtocolError(f"invalid {label}") from None
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+        raise ProtocolError(f"invalid {label}")
+    return value
+
+
+def validate_uuid(value: object, label: str = "UUID") -> str:
+    if (type(value) is not str or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            value, re.ASCII)):
+        raise ProtocolError(f"invalid {label}")
+    return value
+
+
+def validate_u32(value: object, label: str = "U32") -> int:
+    return _integer(value, 0, MAX_U32, label)
+
+
+def validate_u64(value: object, label: str = "U64") -> int:
+    return _integer(value, 0, MAX_U64, label)
+
+
+def validate_bool(value: object, label: str = "boolean") -> bool:
+    return _bool(value, label)
+
+
+def validate_artifact_ref(value: object, *, max_bytes: int,
+                          allow_empty: bool = False,
+                          label: str = "artifact reference") -> ArtifactRef:
+    fields = _keys(value, frozenset({"path", "sha256", "bytes"}), label)
+    path = _path(fields["path"], f"{label} path")
+    digest = _digest(fields["sha256"], f"{label} digest")
+    size = _integer(fields["bytes"], 0 if allow_empty else 1, max_bytes,
+                    f"{label} byte count")
+    return ArtifactRef(path, digest, size)
+
+
+def validate_node_identity(value: object, label: str = "node identity") -> NodeIdentity:
+    fields = _keys(value, frozenset({"device", "inode", "owner", "group", "mode"}), label)
+    return NodeIdentity(
+        _integer(fields["device"], 0, MAX_U64, f"{label} device"),
+        _integer(fields["inode"], 1, MAX_U64, f"{label} inode"),
+        _integer(fields["owner"], 0, MAX_U32, f"{label} owner"),
+        _integer(fields["group"], 0, MAX_U32, f"{label} group"),
+        _integer(fields["mode"], 0, 4095, f"{label} mode"),
+    )
+
+
+def validate_file_pin(value: object, *, max_bytes: int,
+                      label: str = "file pin") -> FilePin:
+    fields = _keys(value, frozenset({"path", "identity", "nlink", "bytes", "sha256"}),
+                   label)
+    if type(fields["nlink"]) is not int or fields["nlink"] != 1:
+        raise ProtocolError(f"invalid {label} link count")
+    return FilePin(
+        _path(fields["path"], f"{label} path"),
+        validate_node_identity(fields["identity"], f"{label} identity"),
+        1,
+        _integer(fields["bytes"], 1, max_bytes, f"{label} byte count"),
+        _digest(fields["sha256"], f"{label} digest"),
+    )
 
 
 def _base64(value: object, label: str) -> bytes:
@@ -498,6 +638,37 @@ def canonical_bytes(value: object) -> bytes:
                           separators=(",", ":"), allow_nan=False).encode("utf-8", "strict")
     except (TypeError, ValueError, UnicodeError, RecursionError):
         raise ProtocolError("invalid canonical JSON value") from None
+
+
+def decode_json_document(raw: bytes, *, limit: int) -> dict:
+    """Decode one bounded file JSON object with at most one terminal LF."""
+    if (type(raw) is not bytes or not 0 < len(raw) <= limit or
+            raw.startswith(b"\xef\xbb\xbf") or b"\r" in raw or raw.count(b"\n") > 1 or
+            (b"\n" in raw and not raw.endswith(b"\n"))):
+        raise ProtocolError("invalid JSON document size or framing")
+    document = raw[:-1] if raw.endswith(b"\n") else raw
+    if not document:
+        raise ProtocolError("empty JSON document")
+    try:
+        value = json.loads(
+            document.decode("utf-8", "strict"),
+            object_pairs_hook=_no_duplicates,
+            parse_int=_integer_token,
+            parse_float=_reject_float,
+            parse_constant=_reject_constant,
+        )
+    except ProtocolError:
+        raise
+    except (UnicodeError, ValueError, RecursionError):
+        raise ProtocolError("invalid JSON document") from None
+    if type(value) is not dict:
+        raise ProtocolError("JSON document must be an object")
+    _check_tree(value)
+    return value
+
+
+def canonical_sha256(value: object) -> str:
+    return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
 def probe_suite_sha256() -> str:
