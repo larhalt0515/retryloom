@@ -33,9 +33,13 @@ Phase 2〜4 の受入条件は未達。実走・production gate は閉鎖した�
 
 ## 検証
 
-- `./.venv/bin/python -m pytest -q tests/test_host_operation_issuance.py tests/test_host_boundary.py tests/test_host_probe.py tests/test_host_supervisor_ipc.py tests/test_host_protocol.py tests/test_host_policy.py tests/test_host_artifacts.py tests/test_host_deployment_pin.py` → 273 passed in 0.90s。
-- `./.venv/bin/python -m pytest` → 1223 passed in 138.74s。
+- `./.venv/bin/python -m pytest -q tests/test_host_supervisor_ipc.py tests/test_host_boundary.py tests/test_host_probe.py tests/test_host_protocol.py tests/test_host_policy.py tests/test_host_operation_issuance.py` → 244 passed in 0.81s。
+- `./.venv/bin/python -m pytest` → 1223 passed in 142.17s。
 - Phase 2〜4 のphase commitは未作成。受入条件未達のため、実装途中のソース・テスト変更は未commitのまま残る。Phase 0の採用記録commitは上記。
+
+## 作業復旧
+
+委譲agentが `host_supervisor.py` に `git checkout` を実行し、`host_boundary.py` を全面上書きした。`host_boundary.py` は委譲前の546行snapshotとfail-closed transport tailから復元し、`host_supervisor.py` は委譲前に確認したbootstrap parser、entrypoint、module registryを復元した。復元後のfocused testsは244 passed。全suiteの再実行結果は下記に記録する。
 
 ## 設計との差異・残件
 
