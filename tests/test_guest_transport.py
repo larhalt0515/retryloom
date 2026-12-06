@@ -125,8 +125,7 @@ class FakeController:
 
 def test_absent_runtime_and_auth_false_never_host_fallback(fixture,monkeypatch):
     item,boundary,env=fixture
-    import retryloom.replay.runner as module
-    monkeypatch.setattr(module,'execute_process',lambda *a,**k:pytest.fail('host Codex forbidden'))
+    monkeypatch.setattr("subprocess.Popen",lambda *a,**k:pytest.fail('host Codex forbidden'))
     transport=verified_transport(boundary,Path('/nonexistent/runtime.sock'))
     runner=CodexRunner(model=boundary.model,agent_version=boundary.codex_version,
                        boundary=boundary,guest_transport=transport)
@@ -217,8 +216,13 @@ def test_auth_preflight_rejects_non_guest_native_state(fixture,field,value):
 
 def test_synthetic_runner_and_checks_use_ipc_only_and_keep_unknown_metrics(fixture,monkeypatch):
     item,boundary,env=fixture;service=FakeController(boundary)
-    import retryloom.replay.runner as module
-    monkeypatch.setattr(module,'execute_process',lambda *a,**k:pytest.fail('host Codex forbidden'))
+    import subprocess
+    real_popen = subprocess.Popen
+    def forbid_provider(command,*args,**kwargs):
+        if command and command[0]=="git":
+            return real_popen(command,*args,**kwargs)
+        pytest.fail('host Codex forbidden')
+    monkeypatch.setattr(subprocess,"Popen",forbid_provider)
     try:
         runner=CodexRunner(model=boundary.model,agent_version=boundary.codex_version,
             boundary=boundary,guest_transport=verified_transport(boundary,service.endpoint))

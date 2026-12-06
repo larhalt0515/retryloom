@@ -186,8 +186,7 @@ def test_symlink_fixture_refused(boundary,tmp_path):
 
 @pytest.mark.parametrize('ready',[False,True])
 def test_ready_boolean_cannot_authorize_provider(boundary,ready,monkeypatch):
-    import retryloom.replay.runner as module
-    monkeypatch.setattr(module,'execute_process',lambda *a,**k:pytest.fail('spawn forbidden'))
+    monkeypatch.setattr("subprocess.Popen",lambda *a,**k:pytest.fail('spawn forbidden'))
     runner=CodexRunner(model=boundary.model,agent_version=boundary.codex_version,
                        boundary=replace(boundary,auth_state_ready=ready))
     with pytest.raises(BoundaryUnavailableError): runner.run('offline',boundary.host_target,[],1,{})
