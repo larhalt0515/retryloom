@@ -14,11 +14,13 @@ from retryloom.replay.engine import ReplayEngine
 from retryloom.replay.injection import FrozenLesson
 from retryloom.replay.models import ReplayCase, ReplayCheck, RunResult
 from retryloom.replay.runner import CodexRunner
+from retryloom.replay.subprocess import execute_process
 from retryloom.storage.database import connect
 
 
 class OfflineFixtureCodexRunner(CodexRunner):
-    """Test-only fake executable harness; never authenticated provider evidence."""
+    """Test-only local fake-process harness; never provider execution evidence."""
+
     def validate_configuration(self):
         assert Path(self.executable).is_absolute()
         assert Path(self.executable).name in {"agent", "nested-agent", "codex-fixture"}
@@ -26,6 +28,36 @@ class OfflineFixtureCodexRunner(CodexRunner):
     def _execution_environment(self, cwd, env):
         return dict(env)
 
+    def run(self, task, cwd, instructions, timeout_seconds, env):
+        self.validate_configuration()
+        env = self._execution_environment(cwd, env)
+        command = [
+            self.executable, "exec", "--json", "--ephemeral",
+            "--sandbox", "workspace-write",
+        ]
+        if self.model:
+            command.extend(["--model", self.model])
+        command.append("-")
+        prompt = task + ("\n\n" + "\n\n".join(instructions) if instructions else "")
+        result = execute_process(
+            command, cwd, env, timeout_seconds, input_text=prompt
+        )
+        success = result.success and not result.output_truncated and not result.cleanup_error
+        return RunResult(
+            success=success,
+            exit_code=result.exit_code,
+            elapsed_seconds=result.elapsed_seconds,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            timed_out=result.timed_out,
+            cleanup_error=result.cleanup_error,
+            model=self.model,
+            agent=self.agent,
+            agent_version=self.agent_version,
+            agent_error=result.error,
+            output_truncated=result.output_truncated,
+            efficiency_usable=success,
+        )
 
 def git(root, *args):
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
@@ -329,7 +361,7 @@ def test_original_cannot_be_temporary_parent(replay_fixture):
     source, case, lesson, database, _ = replay_fixture
     before = repository_state(source)
     runner = FixtureRunner((False,False,False))
-    replay = ReplayEngine(runner=runner, connection=database, env={}, temp_parent=source / "unsafe-temp")
+    replay = ReplayEngine(runner, database, env={}, temp_parent=source / "unsafe-temp")
     report = replay.execute(case, lesson)
     assert report.status == "INVALID_COMPARISON"
     assert not runner.calls

@@ -313,6 +313,8 @@ def replay_preflight(repository: Path, case_path: Path, *, guest_transport=None)
 
 def execute_replay(root: Path, case: ReplayCase, frozen, *, guest_transport=None,
                    host_auth_environment: bool = False):
+    if host_auth_environment:
+        raise ValueError("host-auth execution is currently unavailable")
     from retryloom.replay.runner import CodexRunner
     if guest_transport is not None:
         _preflight_guest_case(case, guest_transport)
@@ -326,14 +328,6 @@ def execute_replay(root: Path, case: ReplayCase, frozen, *, guest_transport=None
         if lesson.status != "candidate" or current != frozen:
             raise ValueError("candidate changed after preflight")
         engine_env = allowed_environment()
-        if host_auth_environment:
-            marker = host_auth_environment_marker()
-            if marker is None:
-                raise ValueError("no supported host authentication variable is set in this environment")
-            # The marker names allowlisted auth variables; their values already
-            # sit in this process environment and reach the engine as-is.
-            engine_env["RETRYLOOM_AUTH_ENVIRONMENT_JSON"] = marker
-            engine_env.update({name: os.environ[name] for name in json.loads(marker)})
         runner = CodexRunner(
             model=case.model,
             agent_version=case.agent_version,

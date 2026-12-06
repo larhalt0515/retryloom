@@ -13,7 +13,8 @@ from retryloom.replay.auth import (
     CodexAuthBoundary, BoundaryConfigurationError, BoundaryUnavailableError,
 )
 from retryloom.replay.host_policy import (
-    ExecutionLayout, HostPolicyError, approved_execution_environment,
+    AUTH_ENVIRONMENT_MARKER, ExecutionLayout, HostPolicyError,
+    approved_execution_environment,
 )
 from retryloom.replay.runner import CodexRunner
 from retryloom.replay.isolation import run_environment
@@ -26,7 +27,11 @@ from test_phase6 import replay_fixture, engine
 @pytest.fixture
 def no_provider(monkeypatch):
     import retryloom.replay.runner as module
-    monkeypatch.setattr(module, "execute_process", lambda *a, **k: pytest.fail("provider spawn forbidden"))
+    monkeypatch.setattr(
+        module, "execute_process",
+        lambda *a, **k: pytest.fail("provider spawn forbidden"),
+        raising=False,
+    )
 
 
 @pytest.fixture
@@ -145,6 +150,72 @@ def test_runner_identity_must_match_descriptor(no_provider):
         CodexRunner(boundary=CodexAuthBoundary.from_mapping(config())).validate_configuration()
 
 
+@pytest.mark.parametrize("host_auth_environment", [False, True])
+def test_host_runner_blocks_before_auth_access_or_provider_spawn(
+    no_provider, host_auth_environment,
+):
+    from collections.abc import Mapping
+
+    class AuthEnvironment(Mapping):
+        values = {
+            "CODEX_API_KEY": "SYNTHETIC_AUTH_CANARY",
+            AUTH_ENVIRONMENT_MARKER: json.dumps(["CODEX_API_KEY"]),
+        }
+
+        def __getitem__(self, key):
+            if key == "CODEX_API_KEY":
+                pytest.fail("host runner read an authentication value")
+            return self.values[key]
+
+        def __iter__(self):
+            return iter(self.values)
+
+        def __len__(self):
+            return len(self.values)
+
+    class UnvalidatedRunner(CodexRunner):
+        def validate_configuration(self):
+            pass
+
+    boundary = CodexAuthBoundary.from_mapping(config())
+    runner = UnvalidatedRunner(
+        model=boundary.model,
+        agent_version=boundary.codex_version,
+        boundary=boundary,
+        host_auth_environment=host_auth_environment,
+    )
+    with pytest.raises(BoundaryUnavailableError, match="verified transport"):
+        runner.run("offline", Path.cwd(), [], 1, AuthEnvironment())
+
+
+def test_host_boundary_requires_isolated_checks_without_host_fallback(
+    replay_fixture, no_provider, monkeypatch,
+):
+    import retryloom.replay.engine as engine_module
+
+    monkeypatch.setattr(
+        engine_module, "run_check",
+        lambda *a, **k: pytest.fail("host check fallback forbidden"),
+    )
+    class UnvalidatedRunner(CodexRunner):
+        def validate_configuration(self):
+            pass
+
+    boundary = CodexAuthBoundary.from_mapping(config())
+    runner = UnvalidatedRunner(
+        model=boundary.model,
+        agent_version=boundary.codex_version,
+        boundary=boundary,
+    )
+    assert runner.requires_isolated_checks
+
+    report = engine(replay_fixture, runner).execute(
+        replay_fixture[1], replay_fixture[2]
+    )
+    assert report.runs
+    assert all(not check.success for run in report.runs for check in run.checks)
+
+
 def test_disposable_context_and_runner_environment_allowlist(context):
     target, env = context
     env.update(OPENAI_API_KEY="SYNTHETIC_SECRET_CANARY", PATH="host-path", PYTHONPATH="host-path",
@@ -236,3 +307,24 @@ def test_public_cli_execute_fails_closed_and_persists_rejection(tmp_path, no_pro
     with sqlite3.connect(root / ".retryloom" / "retryloom.db") as db:
         assert db.execute("SELECT status FROM replay_reports").fetchone()[0] == "INVALID_COMPARISON"
         assert db.execute("SELECT COUNT(*) FROM replay_runs").fetchone()[0] == 0
+
+def test_public_cli_host_auth_rejected_before_auth_lookup_or_provider_spawn(
+    tmp_path, no_provider, monkeypatch,
+):
+    from retryloom import cli_workflows
+    from test_release_cli import lesson, plan, replay, repo
+
+    monkeypatch.setattr(
+        cli_workflows, "host_auth_environment_marker",
+        lambda: pytest.fail("host-auth lookup forbidden"),
+    )
+    monkeypatch.setenv("CODEX_API_KEY", "SYNTHETIC_AUTH_CANARY")
+    root = repo(tmp_path)
+    identity, digest = lesson(root)
+    result = replay(
+        root, plan(root, tmp_path, identity, digest), "--host-auth", "--execute"
+    )
+    assert result.exit_code != 0
+    assert "host-auth execution is currently unavailable" in result.output
+    assert "SYNTHETIC_AUTH_CANARY" not in result.output
+

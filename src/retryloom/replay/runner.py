@@ -3,14 +3,16 @@ import hashlib
 from pathlib import Path
 from typing import Protocol
 
-from .auth import AUTH_ENVIRONMENT_MARKER, BoundaryConfigurationError, CodexAuthBoundary
+from .auth import (
+    AUTH_ENVIRONMENT_MARKER, BoundaryConfigurationError, BoundaryUnavailableError,
+    CodexAuthBoundary,
+)
 from .host_policy import ExecutionLayout, HostPolicyError, approved_execution_environment
 from .guest_transport import ManagedGuestTransport
 from .isolation import git_command
 from .models import CheckResult, ReplayCheck, RunResult
 from .redaction import redact_text
 from .runtime import LinuxGuestBoundary
-from .subprocess import execute_process
 
 
 class AgentRunner(Protocol):
@@ -56,7 +58,7 @@ class CodexRunner:
 
     @property
     def requires_isolated_checks(self) -> bool:
-        return type(self.boundary) is LinuxGuestBoundary
+        return self.host_auth_environment or self.boundary is not None
 
     @property
     def execution_configuration(self) -> dict:
@@ -129,31 +131,20 @@ class CodexRunner:
         env: dict[str, str],
     ) -> RunResult:
         self.validate_configuration()
-        env = self._execution_environment(cwd, env)
-        if type(self.boundary) is LinuxGuestBoundary:
-            result = self.guest_transport.execute(
-                "run",
-                cwd=cwd,
-                task=task,
-                instructions=instructions,
-                commit=git_command(cwd, env, "rev-parse", "HEAD"),
-                seed=int(env["RETRYLOOM_RUN_SEED"]),
-                timeout=timeout_seconds,
+        if type(self.boundary) is not LinuxGuestBoundary:
+            raise BoundaryUnavailableError(
+                "host-supervised execution requires a verified transport"
             )
-        else:
-            command = [
-                self.executable,
-                "exec",
-                "--json",
-                "--ephemeral",
-                "--sandbox",
-                "workspace-write",
-            ]
-            if self.model:
-                command.extend(["--model", self.model])
-            command.append("-")
-            prompt = task + ("\n\n" + "\n\n".join(instructions) if instructions else "")
-            result = execute_process(command, cwd, env, timeout_seconds, input_text=prompt)
+        env = self._execution_environment(cwd, env)
+        result = self.guest_transport.execute(
+            "run",
+            cwd=cwd,
+            task=task,
+            instructions=instructions,
+            commit=git_command(cwd, env, "rev-parse", "HEAD"),
+            seed=int(env["RETRYLOOM_RUN_SEED"]),
+            timeout=timeout_seconds,
+        )
         # Exec JSON events are retained locally; no usage semantics are guessed.
         return RunResult(
             success=result.success and not result.output_truncated and not result.cleanup_error,
@@ -177,9 +168,11 @@ class CodexRunner:
         cwd: Path,
         env: dict[str, str],
     ) -> CheckResult:
-        self.validate_configuration()
         if type(self.boundary) is not LinuxGuestBoundary:
-            raise BoundaryConfigurationError("guest checks require a managed Linux guest")
+            raise BoundaryUnavailableError(
+                "isolated checks are unavailable for this execution boundary"
+            )
+        self.validate_configuration()
         layout = self.execution_layout or ExecutionLayout.measured_run(cwd)
         spawn_env = dict(env)
         spawn_env.pop(AUTH_ENVIRONMENT_MARKER, None)

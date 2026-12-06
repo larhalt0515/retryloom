@@ -178,27 +178,28 @@ def replay(
     host_auth: bool = typer.Option(
         False,
         "--host-auth",
-        help="Pass allowlisted host authentication variable names to the child Codex process. "
-        "Values are read only by the child at spawn; Retryloom never reads, copies, or logs them.",
+        help="Host-auth execution is currently blocked; Retryloom rejects it before looking up "
+        "authentication environment values.",
     ),
 ) -> None:
     """Replay a task under CONTROL and REFLEX conditions."""
     from retryloom.cli_workflows import (
         execute_replay,
-        host_auth_environment_marker,
         load_guest_transport_for_repository,
         replay_preflight,
     )
     try:
+        if host_auth:
+            if guest_runtime is not None:
+                raise ValueError("--host-auth is unavailable with --guest-runtime; "
+                                 "the managed guest uses its own authentication boundary")
+            raise ValueError("host-auth execution is currently unavailable")
         guest_transport = None
         if guest_runtime_trust_key is not None and guest_runtime is None:
             raise ValueError("--guest-runtime-trust-key requires --guest-runtime")
         if guest_runtime_trust_key_sha256 is not None and guest_runtime is None:
             raise ValueError("--guest-runtime-trust-key-sha256 requires --guest-runtime")
         if guest_runtime is not None:
-            if host_auth:
-                raise ValueError("--host-auth is unavailable with --guest-runtime; "
-                                 "the managed guest uses its own authentication boundary")
             guest_transport = load_guest_transport_for_repository(
                 repository, guest_runtime,
                 trust_key_path=guest_runtime_trust_key,
