@@ -294,19 +294,6 @@ class HostSupervisorManifest:
         return "HostSupervisorManifest(<pinned>)"
 
 
-def _pairs_without_duplicates(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise HostPolicyError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def _reject_json_constant(_value):
-    raise HostPolicyError("invalid JSON number")
-
-
 def _decode_json(raw: bytes, limit: int):
     try:
         return _protocol.decode_json_document(raw, limit=limit)
