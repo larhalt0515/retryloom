@@ -1,143 +1,93 @@
-"""Synthetic tests for the controller-side host transport and boundary.
-
-These drive ``HostSupervisorTransport`` against a real spawned supervisor
-process (the stage-1 supervisor loop) with a non-secret synthetic child.  The
-native Codex CLI, credentials, provider dispatch and ``replay --execute`` are
-never used.  The happy path (child spawn, snapshot, stop) requires macOS
-libproc and is skipped elsewhere.
-"""
-import hashlib
-import os
-import stat
-import sys
+"""Synthetic tests for fail-closed host transport and lease semantics."""
+from __future__ import annotations
 
 import pytest
 
-from retryloom.replay import host_protocol
+from retryloom.replay import host_policy, host_probe, host_protocol
 from retryloom.replay.host_boundary import (
     HostSupervisedBoundary,
     HostSupervisorTransport,
+    _DispatchLatch,
 )
-
-RUN_ID = "0123456789abcdef0123456789abcdef"
-PROMPT = b"print('hello')\n"
-STATE_NAMES = ("home", "codex", "config", "cache", "state", "data", "tmp", "pycache")
+from retryloom.replay import host_supervisor
 
 
-def _digest(char):
-    return char * 64
+def _forged_deployment():
+    deployment_type = getattr(host_policy, "VerifiedDeployment", None)
+    if deployment_type is None:
+        return object()
+    return object.__new__(deployment_type)
 
 
-def _make_layout(tmp_path):
-    parent = tmp_path / "case"
-    parent.mkdir()
-    root = parent / "retryloom-replay-0001"
-    root.mkdir(mode=0o700)
-    repository = root / "repository"
-    repository.mkdir(mode=0o700)
-    for name in STATE_NAMES:
-        (root / name).mkdir(mode=0o700)
-    private = {root, repository, *(root / name for name in STATE_NAMES)}
-    paths = sorted(private | {parent}, key=str)
-
-    def identity(path):
-        info = os.lstat(path)
-        return {"path": str(path), "device": info.st_dev, "inode": info.st_ino,
-                "owner": info.st_uid, "mode": stat.S_IMODE(info.st_mode)}
-
-    return {
-        "kind": "measured_run", "repository": str(repository), "state_root": str(root),
-        "fixed_path": "/usr/bin:/bin",
-        "identities": [identity(path) for path in paths],
-    }
+@pytest.mark.parametrize("deployment", [None, object()])
+def test_transport_rejects_missing_or_unissued_deployment(deployment):
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        HostSupervisorTransport(deployment)
+    assert error.value.code == "deployment_unapproved"
 
 
-def _request(layout):
-    value = {
-        "schema_version": 1, "operation": "run",
-        "contract_id": "host_supervised_pgid_v1",
-        "source_identity_sha256": _digest("1"), "deployment_sha256": _digest("2"),
-        "supervisor_manifest_sha256": _digest("3"),
-        "runtime_inventory_sha256": _digest("4"), "policy_sha256": _digest("5"),
-        "layout": layout,
-        "layout_identity_sha256": host_protocol.layout_identity_sha256(layout),
-        "model": "gpt-5-codex", "auth_names": ["CODEX_API_KEY"],
-        "host_auth_opt_in": True, "timeout_ns": 1_800_000_000_000, "seed": 17,
-        "task_sha256": _digest("6"),
-        "prompt_sha256": hashlib.sha256(PROMPT).hexdigest(),
-        "prompt_bytes": len(PROMPT), "check_id": None, "check_argv_sha256": None,
-        "input_binding_sha256": _digest("7"),
-    }
-    return host_protocol.validate_request(value)
+def test_transport_rejects_forged_verifier_instance():
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        HostSupervisorTransport(_forged_deployment())
+    assert error.value.code == "deployment_unapproved"
 
 
-def _supervisor_launcher():
-    return (
-        "import sys; sys.path[:0] = ['src', 'tests']; "
-        "from retryloom.replay import host_supervisor as hs; "
-        "from test_host_supervisor_ipc import _valid_probe; "
-        "hs.run_supervisor(stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, "
-        "implementation_version='1.0.0', "
-        "child_argv=[sys.executable, '-B', '-c', "
-        "'import sys; sys.stdout.write(sys.stdin.read())'], "
-        "timeout_ns=60_000_000_000, probe=_valid_probe)"
-    )
+def test_transport_has_no_caller_selected_launch_or_probe_arguments():
+    with pytest.raises(TypeError):
+        HostSupervisorTransport(
+            deployment=None,
+            supervisor_argv=["/tmp/supervisor"],
+            child_argv=["/tmp/child"],
+            probe=lambda *_args: True,
+        )
 
 
-def _transport(tmp_path):
-    return HostSupervisorTransport(
-        supervisor_argv=[sys.executable, "-B", "-c", _supervisor_launcher()],
-        child_argv=[sys.executable, "-B", "-c",
-                    "import sys; sys.stdout.write(sys.stdin.read())"],
-        implementation_version="1.0.0",
-        timeout_ns=60_000_000_000,
-    )
+def test_supervisor_blocks_missing_deployment_before_any_spawn(monkeypatch):
+    spawned = []
+
+    def forbidden_spawn(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("blocked startup must not spawn")
+
+    monkeypatch.setattr(host_supervisor.subprocess, "Popen", forbidden_spawn)
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        host_supervisor.run_supervisor(None)
+    assert error.value.code == "deployment_unapproved"
+    assert spawned == []
 
 
+def test_probe_eligibility_rejects_structural_and_forged_deployments():
+    assert host_probe.is_probe_eligible(None) is False
+    assert host_probe.is_probe_eligible(
+        type("DeploymentLike", (), {
+            "synthetic": False, "production_ready": True,
+        })()
+    ) is False
+    assert host_probe.is_probe_eligible(_forged_deployment()) is False
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS libproc")
-def test_transport_prepare_and_execute_completes(tmp_path):
-    request = _request(_make_layout(tmp_path))
-    transport = _transport(tmp_path)
-    try:
-        prepared = transport.prepare(request)
-        boundary = HostSupervisedBoundary(transport)
-        expected = host_protocol.request_sha256_for(request, prepared.run_id, prepared.nonce)
-        boundary.require_execution_ready(prepared, expected_request_sha256=expected)
-        outcome = transport.execute(prepared, PROMPT)
-        assert outcome.status == "completed"
-        assert outcome.reason_code == "completed"
-        assert outcome.child_returncode == 0
-        assert outcome.authentication_passed is None
-    finally:
-        transport.close()
+def test_lease_registry_rejects_forged_lease():
+    owner = object()
+    registry = host_protocol.LeaseRegistry(owner)
+    forged = object.__new__(host_protocol.PreparedHostExecution)
+
+    assert registry.is_ready(forged, now_ns=0) is False
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        registry.consume(forged, transport=owner, process=None, now_ns=0)
+    assert error.value.code == "lease_invalid"
 
 
-def test_boundary_rejects_mismatched_request_hash(tmp_path):
-    request = _request(_make_layout(tmp_path))
-    transport = _transport(tmp_path)
-    try:
-        prepared = transport.prepare(request)
-        boundary = HostSupervisedBoundary(transport)
-        with pytest.raises(host_protocol.ProtocolError, match="request"):
-            boundary.require_execution_ready(prepared, expected_request_sha256=_digest("f"))
-    finally:
-        transport.close()
+def test_fatal_dispatch_latch_preserves_first_failure_reason():
+    latch = _DispatchLatch()
+    latch.close("output_limit")
+    latch.close("execution_timeout")
+
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        latch.require_open()
+    assert error.value.code == "output_limit"
 
 
-def test_lease_cannot_be_reused(tmp_path):
-    request = _request(_make_layout(tmp_path))
-    transport = _transport(tmp_path)
-    try:
-        prepared = transport.prepare(request)
-        transport.execute(prepared, PROMPT)
-        with pytest.raises(host_protocol.ProtocolError, match="lease"):
-            transport.execute(prepared, PROMPT)
-    finally:
-        transport.close()
-
-
-def test_transport_requires_host_boundary_supervisor(tmp_path):
-    with pytest.raises(host_protocol.ProtocolError, match="transport"):
-        HostSupervisedBoundary(None)  # type: ignore[arg-type]
+def test_boundary_rejects_missing_transport():
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        HostSupervisedBoundary(None)
+    assert error.value.code == "deployment_unapproved"

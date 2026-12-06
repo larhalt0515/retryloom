@@ -1,10 +1,8 @@
-"""Darwin process-group supervision and best-effort escaped-process evidence.
+"""Fail-closed host supervisor entry and limited-PGID process utilities.
 
-This module is stdlib-only so the separately launched supervisor can use it
-without importing the Retryloom package.  It implements the supervisor side
-of the strict stage-1 IPC loop (hello/prepare/prepared/execute/started/
-child_output/terminal/cancel) and PGID stop evidence.  It does not apply the
-host sandbox, load deployment pins, or launch a provider/credential path.
+The production launch remains blocked until the exact deployment is adopted
+and qualified. Process supervision helpers operate only on an already-started
+process; they do not accept or launch caller-selected child commands.
 """
 from __future__ import annotations
 
@@ -65,6 +63,24 @@ class StopReceipt:
     evidence_complete: bool
     termination_scope: str = field(default="process_group", init=False)
     all_descendants_termination_verified: bool = field(default=False, init=False)
+@dataclass(frozen=True, slots=True)
+class ProcessSupervisionResult:
+    request_sha256: str
+    status: str
+    reason_code: str
+    child_returncode: int | None
+    stdout_bytes: int
+    stderr_bytes: int
+    stdout_sha256: str
+    stderr_sha256: str
+    output_limit_reached: bool
+    duration_ns: int
+    stop: StopReceipt
+    pipe_drain_complete: bool
+    layout_unchanged: bool
+    cleanup_disposition: str
+
+
 
 def _libproc():
     if sys.platform != "darwin":
@@ -314,69 +330,20 @@ def stop_process_group(process: subprocess.Popen, snapshots: tuple[ProcessIdenti
     )
 
 
-# --------------------------------------------------------------------------
-# Supervisor-side IPC loop (stage 1).  The controller speaks JSON lines on
-# stdin and the supervisor answers on stdout.  Child launch is synthetic for
-# this stage: the native CLI argv and the completed policy/profile are
-# deployment values pinned before any live dispatch.  This loop never reads
-# credentials and never launches a provider.
+def run_supervisor(deployment):
+    """Reject runtime startup until an adopted, production-ready deployment exists."""
+    from .host_boundary import _require_production_deployment
+    from .host_protocol import ProtocolError
+
+    _require_production_deployment(deployment)
+    raise ProtocolError("host runtime qualification is unavailable",
+                        "contract_unsupported")
 
 
-def _protocol_module():
-    try:
-        from . import host_protocol
-    except ImportError:  # standalone -I -S -B launch: sibling import
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import host_protocol
-    return host_protocol
 
 
-def _read_controller_line(stream, host_protocol):
-    """Read one controller frame line at the controller frame limit.
-
-    The prepare/execute boundary must accept either an execute (up to 1 MiB)
-    or a cancel, so the supervisor reads at the controller frame limit and
-    lets ``decode_frame`` enforce the per-event size limits.
-    """
-    limit = host_protocol.MAX_EXECUTE_FRAME
-    line = stream.readline(limit + 1)
-    if type(line) is not bytes:
-        raise host_protocol.ProtocolError("frame must be bytes")
-    if not line:
-        raise host_protocol.ProtocolError("end of stream", "controller_eof")
-    if len(line) > limit:
-        raise host_protocol.ProtocolError("frame exceeds size limit", "frame_limit")
-    if not line.endswith(b"\n"):
-        raise host_protocol.ProtocolError("unterminated frame")
-    return line
 
 
-def _stop_wire(receipt: StopReceipt) -> dict:
-    return {
-        "pgid": receipt.pgid,
-        "stopped_pids": list(receipt.stopped_pids),
-        "escaped_pids": list(receipt.escaped_pids),
-        "surviving_group_pids": list(receipt.surviving_group_pids),
-        "pgid_stopped": receipt.pgid_stopped,
-        "leader_reaped": receipt.leader_reaped,
-        "failure_code": receipt.failure_code,
-        "snapshot_sha256": receipt.snapshot_sha256,
-        "sweep_complete": receipt.sweep_complete,
-        "evidence_complete": receipt.evidence_complete,
-        "termination_scope": receipt.termination_scope,
-        "all_descendants_termination_verified": receipt.all_descendants_termination_verified,
-    }
-
-
-def _no_child_stop() -> dict:
-    """Stop wire object for an unlaunched or spawn-failed child (§1.5)."""
-    return {
-        "pgid": None, "stopped_pids": [], "escaped_pids": [],
-        "surviving_group_pids": [], "pgid_stopped": False, "leader_reaped": False,
-        "failure_code": None, "snapshot_sha256": None, "sweep_complete": False,
-        "evidence_complete": True, "termination_scope": "process_group",
-        "all_descendants_termination_verified": False,
-    }
 
 
 def _has_hardlinked_files(root: str) -> bool:
@@ -413,165 +380,10 @@ def _verify_layout_identities(request) -> bool:
         return False
 
 
-def run_supervisor(*, stdin, stdout, implementation_version, child_argv,
-                   timeout_ns, repository=None, probe=None):
-    """Drive the supervisor side of the stage-1 protocol on stdin/stdout.
-
-    ``probe`` must execute the fixed probe and return a closed §3.6 receipt
-    bound to the current request/session. Missing or invalid evidence blocks
-    prepare instead of issuing a lease.
-    """
-    host_protocol = _protocol_module()
-    session = host_protocol.ProtocolSession(host_protocol.SUPERVISOR)
-    seq = 0
-    run_id = nonce = None
-    request = None
-    request_sha256 = None
-    prepared = False
-
-    def send_frame(event, payload):
-        nonlocal seq
-        frame = {
-            "protocol": host_protocol.PROTOCOL, "run_id": run_id, "nonce": nonce,
-            "seq": seq, "event": event, "payload": payload,
-        }
-        raw = session.send(frame)
-        stdout.write(raw)
-        stdout.flush()
-        seq += 1
-        return raw
-
-    while True:
-        try:
-            raw = _read_controller_line(stdin, host_protocol)
-        except host_protocol.ProtocolError as error:
-            if error.code == "controller_eof" and session.ended:
-                return 0
-            return 4
-        try:
-            frame = session.receive(raw)
-        except host_protocol.ProtocolError:
-            return 4
-
-        if frame.event == "hello":
-            run_id, nonce = frame.run_id, frame.nonce
-            send_frame("hello", {
-                "implementation_version": implementation_version,
-                "capabilities": list(host_protocol.CAPABILITIES),
-            })
-        elif frame.event == "prepare":
-            request = frame.parsed
-            request_sha256 = frame.payload["request_sha256"]
-            if not _verify_layout_identities(request):
-                send_frame("blocked", {
-                    "request_sha256": request_sha256, "phase": "prepare",
-                    "reason_code": "layout_invalid",
-                })
-                return 3
-            if probe is None:
-                send_frame("blocked", {
-                    "request_sha256": request_sha256, "phase": "prepare",
-                    "reason_code": "probe_failed",
-                })
-                return 3
-            try:
-                raw_receipt = probe(request, run_id, request_sha256)
-                receipt = host_protocol.validate_probe_receipt(
-                    raw_receipt, request=request, run_id=run_id,
-                    request_sha256=request_sha256,
-                )
-                if not receipt.passed:
-                    raise host_protocol.ProtocolError(
-                        "probe receipt did not pass", "probe_failed",
-                    )
-                probe_receipt_digest = host_protocol.probe_receipt_sha256(receipt)
-            except Exception:
-                send_frame("blocked", {
-                    "request_sha256": request_sha256, "phase": "prepare",
-                    "reason_code": "probe_failed",
-                })
-                return 3
-            if not _verify_layout_identities(request):
-                send_frame("blocked", {
-                    "request_sha256": request_sha256, "phase": "prepare",
-                    "reason_code": "layout_invalid",
-                })
-                return 3
-            lease_issued_at_ns = time.monotonic_ns()
-            send_frame("prepared", {
-                "request_sha256": request_sha256,
-                "layout_identity_sha256": request.layout_identity_sha256,
-                "policy_sha256": request.policy_sha256,
-                "probe_receipt_sha256": probe_receipt_digest,
-                "lease_issued_at_ns": lease_issued_at_ns,
-                "lease_ttl_ns": host_protocol.LEASE_TTL_NS,
-            })
-            prepared = True
-        elif frame.event == "execute":
-            if not prepared:
-                return 4
-            start_ns = time.monotonic_ns()
-            outcome = _run_synthetic_child(
-                host_protocol, child_argv, frame.parsed, request, request_sha256,
-                send_frame, start_ns, start_ns + timeout_ns,
-            )
-            send_frame("terminal", {"outcome": outcome})
-            return 0
-        elif frame.event == "cancel":
-            return 3
-        else:
-            return 4
-
-
-def _run_synthetic_child(host_protocol, child_argv, prompt, request, request_sha256,
-                         send_frame, start_ns, deadline):
-    """Launch the deployment-fixed child, stream output, stop and build outcome."""
-    try:
-        process = subprocess.Popen(
-            child_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, start_new_session=True,
-        )
-    except OSError:
-        send_frame("started", {
-            "request_sha256": request_sha256, "launch_attempts": 1,
-            "native_cli_spawn_attempts": 0 if request.operation == "check" else 1,
-            "launch_result": "spawn_failed", "leader": None, "pgid": None,
-        })
-        return {
-            "request_sha256": request_sha256, "status": "aborted",
-            "reason_code": "spawn_failed", "launch_attempts": 1,
-            "native_cli_spawn_attempts": 0 if request.operation == "check" else 1,
-            "target_exec_observed": None, "child_returncode": None,
-            "stdout_bytes": 0, "stderr_bytes": 0,
-            "stdout_sha256": host_protocol._EMPTY_SHA256,
-            "stderr_sha256": host_protocol._EMPTY_SHA256,
-            "output_limit_reached": False,
-            "duration_ns": time.monotonic_ns() - start_ns,
-            "stop": _no_child_stop(), "pipe_drain_complete": True,
-            "layout_unchanged": _verify_layout_identities(request),
-            "cleanup_disposition": "eligible_for_owned_cleanup",
-            "execution_ready_at_dispatch": True, "authentication_passed": None,
-        }
-
-    try:
-        return _supervise_spawned_child(
-            process, host_protocol, prompt, request, request_sha256,
-            send_frame, start_ns, deadline,
-        )
-    except BaseException:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except Exception:
-            pass
-        try:
-            process.wait(timeout=2)
-        except Exception:
-            pass
-        raise
-
 
 def _supervise_spawned_child(process, host_protocol, prompt, request, request_sha256,
                              send_frame, start_ns, deadline):
+    """Stream one already-started process, stopping at deadline or output cap."""
     snapshots = snapshot_process_tree(process.pid)
     pending_prompt = memoryview(prompt)
     if process.stdin is not None:
@@ -599,6 +411,7 @@ def _supervise_spawned_child(process, host_protocol, prompt, request, request_sh
     err_hash = hashlib.sha256()
     chunk_index = {"stdout": 0, "stderr": 0}
     timed_out = False
+    output_limit_reached = False
     pipe_eof = {"stdout": False, "stderr": False}
     read_failed = False
     pipes = {"stdout": process.stdout, "stderr": process.stderr}
@@ -639,8 +452,10 @@ def _supervise_spawned_child(process, host_protocol, prompt, request, request_sh
                 continue
             progressed = True
             total = out_bytes if channel == "stdout" else err_bytes
-            if total + len(data) > host_protocol.MAX_OUTPUT:
-                data = data[: host_protocol.MAX_OUTPUT - total]
+            remaining = host_protocol.MAX_OUTPUT - total
+            if len(data) >= remaining:
+                data = data[:remaining]
+                output_limit_reached = True
             if channel == "stdout":
                 out_bytes += len(data)
                 out_hash.update(data)
@@ -656,53 +471,58 @@ def _supervise_spawned_child(process, host_protocol, prompt, request, request_sh
                     "raw_bytes": len(data),
                 })
                 chunk_index[channel] += 1
-        if read_failed or (exited and all(pipe_eof.values())):
+        if output_limit_reached or read_failed or (exited and all(pipe_eof.values())):
             break
         if not progressed:
             time.sleep(min(0.01, max(0, (deadline - time.monotonic_ns()) / 1e9)))
 
-    if timed_out or read_failed:
+    if timed_out or read_failed or output_limit_reached:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             pass
     receipt = stop_process_group(process, snapshots)
-    output_limit = out_bytes >= host_protocol.MAX_OUTPUT or err_bytes >= host_protocol.MAX_OUTPUT
     layout_unchanged = _verify_layout_identities(request)
-    status = "completed" if (not timed_out and not read_failed and
-                             all(pipe_eof.values()) and receipt.pgid_stopped and
-                             process.returncode == 0 and not receipt.escaped_pids) else "aborted"
+    status = "completed" if (
+        not timed_out and not read_failed and not output_limit_reached and
+        all(pipe_eof.values()) and receipt.pgid_stopped and
+        receipt.failure_code is None and receipt.sweep_complete and
+        receipt.evidence_complete and layout_unchanged and
+        process.returncode == 0 and not receipt.escaped_pids
+    ) else "aborted"
     if timed_out:
         reason = "execution_timeout"
+    elif output_limit_reached:
+        reason = "output_limit"
     elif read_failed or not all(pipe_eof.values()):
         reason = "pipe_drain_failed"
-    elif receipt.escaped_pids:
-        reason = "escaped_process_observed"
-    elif not receipt.pgid_stopped:
+    elif receipt.failure_code is not None or not receipt.pgid_stopped:
         reason = "cleanup_unverified"
+    elif not layout_unchanged:
+        reason = "layout_invalid"
     elif process.returncode != 0:
         reason = "child_nonzero"
     else:
         reason = "completed"
-    return {
-        "request_sha256": request_sha256,
-        "status": status,
-        "reason_code": reason,
-        "launch_attempts": 1,
-        "native_cli_spawn_attempts": 0 if request.operation == "check" else 1,
-        "target_exec_observed": None,
-        "child_returncode": process.returncode,
-        "stdout_bytes": out_bytes,
-        "stderr_bytes": err_bytes,
-        "stdout_sha256": out_hash.hexdigest(),
-        "stderr_sha256": err_hash.hexdigest(),
-        "output_limit_reached": output_limit,
-        "duration_ns": time.monotonic_ns() - start_ns,
-        "stop": _stop_wire(receipt),
-        "pipe_drain_complete": all(pipe_eof.values()),
-        "layout_unchanged": layout_unchanged,
-        "cleanup_disposition": ("quarantine" if receipt.escaped_pids else
-                                "eligible_for_owned_cleanup"),
-        "execution_ready_at_dispatch": True,
-        "authentication_passed": None,
-    }
+    return ProcessSupervisionResult(
+        request_sha256=request_sha256,
+        status=status,
+        reason_code=reason,
+        child_returncode=process.returncode,
+        stdout_bytes=out_bytes,
+        stderr_bytes=err_bytes,
+        stdout_sha256=out_hash.hexdigest(),
+        stderr_sha256=err_hash.hexdigest(),
+        output_limit_reached=output_limit_reached,
+        duration_ns=time.monotonic_ns() - start_ns,
+        stop=receipt,
+        pipe_drain_complete=all(pipe_eof.values()),
+        layout_unchanged=layout_unchanged,
+        cleanup_disposition=(
+            "quarantine" if (
+                receipt.escaped_pids or receipt.failure_code is not None or
+                not receipt.pgid_stopped or not receipt.sweep_complete or
+                not receipt.evidence_complete or not layout_unchanged
+            ) else "eligible_for_owned_cleanup"
+        ),
+    )
