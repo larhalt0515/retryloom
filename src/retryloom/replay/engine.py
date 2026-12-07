@@ -27,6 +27,43 @@ from .runner import AgentRunner
 class InvalidComparison(ValueError):
     pass
 
+def verify_frozen_lesson(plan: ReplayCase, lesson: FrozenLesson) -> None:
+    lesson.verify()
+    if lesson.lesson_hash != plan.lesson_hash:
+        raise ValueError("lesson hash differs from the replay case")
+    lines = lesson.text.splitlines()
+    if (not lesson.text.strip() or
+        any("```" in line or "~~~" in line for line in lines) or
+        re.search(r"\b(?:lines?\s*\d+|L\d+)\b", lesson.text, re.IGNORECASE)):
+        raise InvalidComparison("lesson failed mechanical lint: nonempty, no line references or code fences")
+
+
+def stored_frozen_lesson(connection: sqlite3.Connection, plan: ReplayCase,
+                         lesson: FrozenLesson) -> tuple:
+    row = connection.execute("SELECT rule,lesson_hash,leak_suspect FROM lessons WHERE id=?",
+                             (plan.lesson_id,)).fetchone()
+    if row is None:
+        raise InvalidComparison("replay lesson must already exist in local storage")
+    from retryloom.storage.repository import verify_managed_lesson
+    managed = verify_managed_lesson(connection, plan.lesson_id)
+    if managed is not None and (managed.status == "rejected" or managed.audit.status == "REJECT"):
+        raise InvalidComparison("stored managed lesson is rejected")
+    if managed is not None:
+        if (managed.scope != "repository" or
+                Path(managed.trigger.repository).resolve() != plan.repository.resolve()):
+            raise InvalidComparison("managed lesson repository scope differs from replay case")
+    if row[2]:
+        raise InvalidComparison("stored lesson is flagged leak_suspect; leakage audit required")
+    if row[0] != lesson.text or row[1] != plan.lesson_hash:
+        raise ValueError("stored lesson hash or text differs from the frozen payload")
+    if managed is not None:
+        resolutions = tuple(tuple(item) for item in connection.execute(
+            "SELECT id,reviewer,reason,approved,canonical_fingerprint,evidence_fingerprint,audit_fingerprint "
+            "FROM lesson_audit_resolutions WHERE lesson_id=? ORDER BY id", (plan.lesson_id,)))
+        return (*tuple(row), managed.canonical_fingerprint, managed.status, resolutions)
+    return tuple(row)
+
+
 
 class ReplayEngine:
     def __init__(self, runner: AgentRunner, connection: sqlite3.Connection,
@@ -78,15 +115,23 @@ class ReplayEngine:
             boundary_metadata = getattr(runner, "boundary_metadata", None)
             if boundary_metadata is not None:
                 report.metadata["execution_boundary"] = boundary_metadata()
-            source = ensure_repository(plan.repository, env=baseline)
-            gitdir = Path(git_command(source, baseline, "rev-parse", "--absolute-git-dir")).resolve()
-            common = Path(git_command(source, baseline, "rev-parse", "--git-common-dir"))
-            common = (source / common).resolve() if not common.is_absolute() else common.resolve()
+            authority = getattr(runner, "host_authority", None)
+            if authority is not None:
+                # Host runs use only the authority-bound case, its deployment-pinned
+                # Git/env and C-owned layouts. Without PATH Git the repository's Git
+                # directory is unknown here, so any in-repository database is rejected.
+                source = gitdir = common = authority._case.repository
+            else:
+                source = ensure_repository(plan.repository, env=baseline)
+                gitdir = Path(git_command(source, baseline, "rev-parse", "--absolute-git-dir")).resolve()
+                common = Path(git_command(source, baseline, "rev-parse", "--git-common-dir"))
+                common = (source / common).resolve() if not common.is_absolute() else common.resolve()
             administrative_paths = self._validate_database(source, gitdir, common, baseline)
             database_identities = self._database_identities(source)
             report.metadata["administrative_database_paths"] = [str(path.relative_to(source))
                                                                 for path in administrative_paths]
-            before = repository_state(source, env=baseline, excluded_paths=administrative_paths)
+            if authority is None:
+                before = repository_state(source, env=baseline, excluded_paths=administrative_paths)
             initialize_schema(self.connection)
             storage_ready = True
             self._verify_lesson(plan, lesson)
@@ -97,15 +142,21 @@ class ReplayEngine:
             for name in ("agent", "agent_version", "model"):
                 if config.get(name) is not None:
                     observed[name] = config[name]
-            parent = (self.temp_parent or Path(tempfile.gettempdir())).resolve()
-            if any(parent.is_relative_to(protected) for protected in (source, gitdir, common)):
-                raise InvalidComparison("temporary parent overlaps original worktree or Git directory")
-            parent.mkdir(parents=True, exist_ok=True)
-            if not parent.is_dir():
-                raise InvalidComparison("temporary parent must be a directory")
-            # Resolve the requested revision once. All runs use only this full OID.
-            commit = git_command(source, baseline, "rev-parse", "--verify", "--end-of-options",
-                                 plan.base_commit + "^{commit}")
+            if authority is not None:
+                self._require_host_case(plan, authority)
+                # The authority resolved this exact OID with the pinned Git at binding.
+                commit = authority._case.base_commit
+                parent = None
+            else:
+                parent = (self.temp_parent or Path(tempfile.gettempdir())).resolve()
+                if any(parent.is_relative_to(protected) for protected in (source, gitdir, common)):
+                    raise InvalidComparison("temporary parent overlaps original worktree or Git directory")
+                parent.mkdir(parents=True, exist_ok=True)
+                if not parent.is_dir():
+                    raise InvalidComparison("temporary parent must be a directory")
+                # Resolve the requested revision once. All runs use only this full OID.
+                commit = git_command(source, baseline, "rev-parse", "--verify", "--end-of-options",
+                                     plan.base_commit + "^{commit}")
             if len(commit) not in (40, 64) or any(char not in "0123456789abcdef" for char in commit):
                 raise InvalidComparison("base revision did not resolve to a full commit OID")
             report.metadata.update(resolved_base_commit=commit, runner=config)
@@ -118,8 +169,12 @@ class ReplayEngine:
                     if self._stored_lesson(plan, lesson) != stored_lesson:
                         raise InvalidComparison("stored lesson changed during replay")
                     self._assert_runner(runner, config)
-                    run = self._execute_run(plan, lesson, condition, number, source, commit,
-                                            parent, baseline, runner, manifest_hash)
+                    if authority is not None:
+                        run = self._execute_host_run(plan, condition, number, runner,
+                                                     manifest_hash)
+                    else:
+                        run = self._execute_run(plan, lesson, condition, number, source, commit,
+                                                parent, baseline, runner, manifest_hash)
                     report.runs.append(run)
                     if run.result.cleanup_error:
                         report.warnings.append(f"{condition} {number}: {run.result.cleanup_error}")
@@ -225,16 +280,7 @@ class ReplayEngine:
             report = ReplayReport.model_validate(redact_value(report.model_dump()))
         return report
 
-    @staticmethod
-    def _verify_lesson(plan: ReplayCase, lesson: FrozenLesson) -> None:
-        lesson.verify()
-        if lesson.lesson_hash != plan.lesson_hash:
-            raise ValueError("lesson hash differs from the replay case")
-        lines = lesson.text.splitlines()
-        if (not lesson.text.strip() or
-            any("```" in line or "~~~" in line for line in lines) or
-            re.search(r"\b(?:lines?\s*\d+|L\d+)\b", lesson.text, re.IGNORECASE)):
-            raise InvalidComparison("lesson failed mechanical lint: nonempty, no line references or code fences")
+    _verify_lesson = staticmethod(verify_frozen_lesson)
 
     def _validate_database(self, source: Path, gitdir: Path, common: Path,
                            env: dict[str, str]) -> tuple[Path, ...]:
@@ -306,31 +352,7 @@ class ReplayEngine:
                 raise InvalidComparison("database file or administrative parent was replaced")
 
     def _stored_lesson(self, plan: ReplayCase, lesson: FrozenLesson) -> tuple:
-        row = self.connection.execute("SELECT rule,lesson_hash,leak_suspect FROM lessons WHERE id=?",
-                                      (plan.lesson_id,)).fetchone()
-        if row is None:
-            raise InvalidComparison("replay lesson must already exist in local storage")
-        # Phase8 snapshots bind scope, refs, and audit as well as injected text.
-        from retryloom.storage.repository import verify_managed_lesson
-        managed = verify_managed_lesson(self.connection, plan.lesson_id)
-        if managed is not None and (managed.status == "rejected" or managed.audit.status == "REJECT"):
-            raise InvalidComparison("stored managed lesson is rejected")
-        if managed is not None:
-            # Scope is the exact recorded repository directory, including when
-            # it is a subdirectory; matching commit IDs do not widen that scope.
-            if (managed.scope != "repository" or
-                    Path(managed.trigger.repository).resolve() != plan.repository.resolve()):
-                raise InvalidComparison("managed lesson repository scope differs from replay case")
-        if row[2]:
-            raise InvalidComparison("stored lesson is flagged leak_suspect; leakage audit required")
-        if row[0] != lesson.text or row[1] != plan.lesson_hash:
-            raise ValueError("stored lesson hash or text differs from the frozen payload")
-        if managed is not None:
-            resolutions = tuple(tuple(item) for item in self.connection.execute(
-                "SELECT id,reviewer,reason,approved,canonical_fingerprint,evidence_fingerprint,audit_fingerprint "
-                "FROM lesson_audit_resolutions WHERE lesson_id=? ORDER BY id", (plan.lesson_id,)))
-            return (*tuple(row), managed.canonical_fingerprint, managed.status, resolutions)
-        return tuple(row)
+        return stored_frozen_lesson(self.connection, plan, lesson)
 
     @staticmethod
     def _validate_plan(plan: ReplayCase) -> None:
@@ -382,6 +404,106 @@ class ReplayEngine:
             if (expected is not None and actual != expected) or (name in observed and actual != observed[name]):
                 raise InvalidComparison(f"available {name} metadata differs across the comparison")
             observed[name] = actual
+
+    @staticmethod
+    def _require_host_case(plan: ReplayCase, authority) -> None:
+        """Bind the full case and every executed check before any host layout or dispatch."""
+        bound = authority._case
+        registered = authority._checks()
+        if (type(plan) is not ReplayCase or type(bound) is not ReplayCase or
+                plan.model_dump() != bound.model_dump() or
+                len(plan.checks) != len(registered) or any(
+                    (check.name, tuple(check.command), check.required,
+                     check.timeout_seconds * 1_000_000_000) !=
+                    (item["id"], tuple(item["argv"]), item["required"], item["timeout_ns"])
+                    for check, item in zip(plan.checks, registered))):
+            raise InvalidComparison("host authority is bound to a different replay case")
+
+    @staticmethod
+    def _execute_host_run(plan: ReplayCase, condition: str, number: int,
+                          runner: AgentRunner, manifest_hash: str) -> ReplayRun:
+        """One authority-scheduled host run; caller env, PATH Git and paths are unused.
+
+        Failures before the authority issues the run operation propagate to the
+        caller: no ReplayRun is recorded for a run that never existed.
+        """
+        start = time.monotonic()
+        authority = runner.host_authority
+        ReplayEngine._require_host_case(plan, authority)
+        operation = authority.next_run(authority.create_run_layout())
+        checks: list[CheckResult] = []
+        statuses: list[str] = []
+        tool_environment_keys: list[str] = []
+        result = RunResult(success=False, elapsed_seconds=0, stdout="", stderr="",
+                           lesson_hash=plan.lesson_hash, efficiency_usable=False)
+        try:
+            if (operation.context["condition"], operation.context["run_number"]) != (
+                    condition, number):
+                raise InvalidComparison("host schedule differs from the replay loop")
+            from . import host_policy, host_protocol, host_supervisor
+            context = host_policy.decode_operation_context(operation.context_raw)
+            request = host_protocol.validate_request(context["request"])
+            _, tool_environment = host_supervisor._fixed_execution_command(
+                authority._deployment, request, host_protocol)
+            tool_environment_keys = sorted(tool_environment)
+            result = RunResult.model_validate(runner.run_host(operation).model_dump())
+            result.lesson_hash = plan.lesson_hash
+            if runner.host_result(operation).fatal:
+                statuses.append("INVALID_COMPARISON")
+            else:
+                for check in plan.checks:
+                    check_operation = authority.next_check(operation)
+                    if check_operation.context["request"]["check_id"] != check.name:
+                        raise InvalidComparison("host check schedule differs from the replay case")
+                    checks.append(CheckResult.model_validate(
+                        runner.run_host_check(check_operation).model_dump()))
+                    if runner.host_result(check_operation).fatal:
+                        statuses.append("INVALID_COMPARISON")
+                        break
+                if not statuses and any(check.required and not check.success for check in checks):
+                    statuses.append("REQUIRED_CHECK_FAILED")
+        except Exception as error:
+            result.agent_error = f"{type(error).__name__}: {error}"
+            result.stderr = "\n".join(filter(None, [result.stderr, result.agent_error]))
+            statuses.append("INVALID_COMPARISON")
+        finally:
+            try:
+                # An issued operation the Engine refused to dispatch is sealed as a
+                # local failure, so cleanup is decided from sealed results only.
+                for issued in (operation, *operation.checks):
+                    runner.host_abort(issued)
+                disposition = authority.finalize_run(operation)
+                if disposition == "quarantine":
+                    result.cleanup_error = result.cleanup_error or "host cleanup quarantined"
+                    if result.agent_error is None:
+                        result.agent_error = result.cleanup_error
+                    if "INVALID_COMPARISON" not in statuses:
+                        statuses.insert(0, "INVALID_COMPARISON")
+                    if "CLEANUP_WARNING" not in statuses:
+                        statuses.append("CLEANUP_WARNING")
+            except Exception as error:
+                result.cleanup_error = f"host cleanup failed: {type(error).__name__}: {error}"
+                if result.agent_error is None:
+                    result.agent_error = result.cleanup_error
+                if "INVALID_COMPARISON" not in statuses:
+                    statuses.insert(0, "INVALID_COMPARISON")
+                if "CLEANUP_WARNING" not in statuses:
+                    statuses.append("CLEANUP_WARNING")
+        if statuses:
+            result.success = False
+            result.efficiency_usable = result.efficiency_usable and statuses == [
+                "REQUIRED_CHECK_FAILED"]
+        else:
+            statuses.append("COMPLETED")
+        return ReplayRun(id=str(uuid4()), condition=condition, run_number=number,
+                         result=result, checks=checks, status=statuses[0], statuses=statuses,
+                         seed=number - 1,
+                         metadata={"manifest_hash": manifest_hash,
+                                   "base_commit": authority._case.base_commit,
+                                   "tool_environment_keys": tool_environment_keys,
+                                   "seed_policy": "host authority schedule",
+                                   "host_request_sha256": operation.context["request_sha256"],
+                                   "total_elapsed_seconds": time.monotonic() - start})
 
     @staticmethod
     def _execute_run(plan: ReplayCase, lesson: FrozenLesson, condition: str, number: int,

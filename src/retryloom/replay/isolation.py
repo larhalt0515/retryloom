@@ -144,3 +144,31 @@ def create_clone(source: Path, root: Path, commit: str, env: dict[str, str]) -> 
         raise RuntimeError("clone has shared object alternates")
     # The seed is also per-run and contains no source history beyond the base.
     return destination
+
+
+def create_host_clone(source: Path, destination: Path, seed: Path, commit: str,
+                      git: str, env: dict[str, str]) -> Path:
+    """Clone only the registered commit using the verifier-pinned Git."""
+    def run(cwd: Path, *args: str) -> str:
+        result = execute_process(
+            [git, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+            cwd, env, 60,
+        )
+        if not result.success or result.output_truncated or result.cleanup_error:
+            raise RuntimeError("pinned Git operation failed")
+        return result.stdout.strip()
+
+    run(seed.parent, "init", "--bare", "--template=", str(seed))
+    run(seed, "fetch", "--depth=1", "--no-tags", "--no-write-fetch-head", "--",
+        str(source), f"{commit}:refs/heads/retryloom-base")
+    run(seed, "symbolic-ref", "HEAD", "refs/heads/retryloom-base")
+    run(destination.parent, "clone", "--no-local", "--no-hardlinks", "--no-tags",
+        "--template=", "--", str(seed), str(destination))
+    destination.chmod(0o700)
+    if run(destination, "rev-parse", "HEAD") != commit:
+        raise RuntimeError("clone HEAD differs from registered base")
+    run(destination, "remote", "remove", "origin")
+    if (run(destination, "rev-list", "--all") != commit or
+            (destination / ".git" / "objects" / "info" / "alternates").exists()):
+        raise RuntimeError("clone contains unregistered history or alternates")
+    return destination

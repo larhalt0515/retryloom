@@ -1,9 +1,6 @@
-"""Strict stage-1 IPC contract for the host-supervised limited-PGID protocol.
+"""Strict stage-2 IPC contract for the host-supervised limited-PGID protocol.
 
-This module only validates and encodes protocol values and tracks protocol
-state.  It does not launch processes, load deployment pins, apply sandbox
-policy, or prove anything about descendants outside the supervised process
-group.
+This module implements the `/2` protocol defined in BOUNDARY_STAGE2_DESIGN_ADDENDUM_20261207.md §2.
 """
 from __future__ import annotations
 
@@ -30,7 +27,7 @@ class _LineReader(Protocol):
     def readline(self, size: int = ..., /) -> bytes: ...
 
 
-PROTOCOL = "retryloom-host-supervisor/1"
+PROTOCOL = "retryloom-host-supervisor/2"
 CONTRACT_ID = "host_supervised_pgid_v1"
 LEASE_TTL_NS = 5_000_000_000
 MAX_CONTROL_FRAME = 65_536
@@ -91,8 +88,8 @@ _RUN_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}", re.ASCII)
 _LAYOUT_KIND = {"seed": "seed", "run": "measured_run", "check": "required_check"}
 PROBE_TEST_IDS = (
-    "external_read", "external_write", "git_write",
-    "internal_delete", "internal_read", "internal_write",
+    "external_read", "external_write", "fd_environment", "internal_rw",
+    "protected_entries", "root_identity",
 )
 _PROBE_FIELDS = frozenset({
     "schema_version", "scope", "request_sha256", "deployment_sha256",
@@ -199,7 +196,7 @@ class HostExecutionRequest:
     input_binding_sha256: str
 
     def __repr__(self) -> str:
-        return f"HostExecutionRequest(operation={self.operation!r}, fields=<bound>)"
+        return "HostExecutionRequest(<validated>)"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -671,8 +668,6 @@ def canonical_sha256(value: object) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-def probe_suite_sha256() -> str:
-    return hashlib.sha256(canonical_bytes(list(PROBE_TEST_IDS))).hexdigest()
 
 
 def _probe_receipt_wire(receipt: ProbeReceipt) -> dict:
@@ -699,11 +694,32 @@ def _probe_receipt_wire(receipt: ProbeReceipt) -> dict:
     }
 
 
-def validate_probe_receipt(value: object, *, request: HostExecutionRequest,
-                           run_id: str, request_sha256: str) -> ProbeReceipt:
-    """Validate the §3.6 private receipt and bind it to this prepare session."""
+def validate_probe_receipt(value: object, *, deployment: object,
+                           request: HostExecutionRequest,
+                           session: ProtocolSession, phase: str) -> ProbeReceipt:
+    """Validate a receipt against a verifier-issued deployment and live session."""
+    from . import host_policy
+    if (not host_policy.is_verified_deployment(deployment) or
+            type(request) is not HostExecutionRequest or
+            type(session) is not ProtocolSession or session.request is not request or
+            phase not in ("prepare", "qualification")):
+        raise ProtocolError("invalid probe authority", "probe_failed")
+    if (request.deployment_sha256 != deployment.deployment_sha256 or
+            request.runtime_inventory_sha256 != deployment.runtime_inventory_sha256):
+        raise ProtocolError("probe deployment mismatch", "probe_failed")
+    expected_ids = (host_policy._PREPARE_IDS if phase == "prepare"
+                    else host_policy._QUALIFICATION_IDS)
+    expected_ids = tuple(sorted(
+        test_id for test_id in expected_ids
+        if test_id != "check_network" or request.operation == "check"
+    ))
+    if phase == "prepare" and request.operation == "check":
+        expected_ids = tuple(sorted((*expected_ids, "check_network")))
+    request_sha256 = session.request_sha256
+    run_id = session._run_id
+    suite_sha256 = deployment.artifact_hashes["probe_suite"]
     fields = _keys(value, _PROBE_FIELDS, "probe receipt")
-    _integer(fields["schema_version"], 1, 1, "probe schema version")
+    _integer(fields["schema_version"], 2, 2, "probe schema version")
     _const(fields["scope"], "offline_host_policy_probe", "probe scope")
     _digest(fields["request_sha256"], "probe request digest")
     _digest(fields["deployment_sha256"], "probe deployment digest")
@@ -716,15 +732,15 @@ def validate_probe_receipt(value: object, *, request: HostExecutionRequest,
             fields["policy_sha256"] != request.policy_sha256 or
             fields["runtime_inventory_sha256"] != request.runtime_inventory_sha256 or
             fields["layout_identity_sha256"] != request.layout_identity_sha256 or
-            fields["probe_suite_sha256"] != probe_suite_sha256()):
+            fields["probe_suite_sha256"] != suite_sha256):
         raise ProtocolError("probe receipt binding mismatch", "probe_failed")
     if type(run_id) is not str or not _RUN_ID.fullmatch(run_id) or fields["run_id"] != run_id:
         raise ProtocolError("probe receipt session mismatch", "probe_failed")
     raw_results = fields["results"]
-    if type(raw_results) is not list or len(raw_results) != len(PROBE_TEST_IDS):
+    if type(raw_results) is not list or len(raw_results) != len(expected_ids):
         raise ProtocolError("probe result set mismatch", "probe_failed")
     results = []
-    for expected_id, raw in zip(PROBE_TEST_IDS, raw_results):
+    for expected_id, raw in zip(expected_ids, raw_results):
         result = _keys(raw, _PROBE_RESULT_FIELDS, "probe result")
         if _id(result["test_id"], "probe test id") != expected_id:
             raise ProtocolError("probe result order mismatch", "probe_failed")
@@ -738,8 +754,8 @@ def validate_probe_receipt(value: object, *, request: HostExecutionRequest,
     if _bool(fields["provider_dispatched"], "probe dispatch flag"):
         raise ProtocolError("probe dispatched provider", "probe_failed")
     communication = fields["external_communication_observed"]
-    if communication is not None and type(communication) is not bool:
-        raise ProtocolError("invalid probe communication observation", "probe_failed")
+    if type(communication) is not bool:
+        raise ProtocolError("unknown probe communication observation", "probe_failed")
     cleanup = _bool(fields["fixture_cleanup_complete"], "probe cleanup flag")
     passed = _bool(fields["passed"], "probe passed flag")
     expected_passed = (all(result.status == "pass" for result in results) and
@@ -747,9 +763,9 @@ def validate_probe_receipt(value: object, *, request: HostExecutionRequest,
     if passed != expected_passed:
         raise ProtocolError("probe passed flag disagrees with evidence", "probe_failed")
     return ProbeReceipt(
-        1, "offline_host_policy_probe", request_sha256, request.deployment_sha256,
+        2, "offline_host_policy_probe", request_sha256, request.deployment_sha256,
         request.policy_sha256, request.runtime_inventory_sha256,
-        request.layout_identity_sha256, probe_suite_sha256(), run_id, tuple(results),
+        request.layout_identity_sha256, suite_sha256, run_id, tuple(results),
         False, False, communication, cleanup, passed,
     )
 
@@ -853,7 +869,7 @@ def layout_identity_sha256(layout: ExecutionLayout | dict) -> str:
 
 def validate_request(value: object) -> HostExecutionRequest:
     fields = _keys(value, _REQUEST_FIELDS, "request")
-    _integer(fields["schema_version"], 1, 1, "schema version")
+    _integer(fields["schema_version"], 2, 2, "schema version")
     operation = _choice(fields["operation"], frozenset(_LAYOUT_KIND), "operation")
     if type(fields["contract_id"]) is not str or fields["contract_id"] != CONTRACT_ID:
         raise ProtocolError("unsupported contract", "contract_unsupported")
@@ -893,7 +909,7 @@ def validate_request(value: object) -> HostExecutionRequest:
                 prompt_bytes == 0 or check_id is not None or check_hash is not None):
             raise ProtocolError("invalid seed/run request")
     return HostExecutionRequest(
-        1, operation, CONTRACT_ID,
+        2, operation, CONTRACT_ID,
         fields["source_identity_sha256"], fields["deployment_sha256"],
         fields["supervisor_manifest_sha256"], fields["runtime_inventory_sha256"],
         fields["policy_sha256"], layout, fields["layout_identity_sha256"], model,
@@ -1317,7 +1333,7 @@ class ProtocolSession:
     __slots__ = ("role", "_lock", "_run_id", "_nonce", "_next_seq", "_expected_version",
                  "_events", "_request", "_request_sha256", "_prepared", "_started",
                  "_chunk_next", "_out_bytes", "_out_hash", "_latched",
-                 "_lease_registered", "_dispatch_authorized")
+                 "_lease_registered", "_dispatch_authorized", "_dispatch_invalidated")
 
     def __init__(self, role: str, *, run_id: str | None = None,
                  nonce: str | None = None) -> None:
@@ -1344,6 +1360,7 @@ class ProtocolSession:
         self._latched = False
         self._lease_registered = False
         self._dispatch_authorized = False
+        self._dispatch_invalidated = False
 
     def __repr__(self) -> str:
         return f"ProtocolSession(role={self.role!r}, latched={self._latched})"
@@ -1360,6 +1377,10 @@ class ProtocolSession:
         return self._request_sha256
 
     @property
+    def dispatch_invalidated(self) -> bool:
+        return self._dispatch_invalidated
+
+    @property
     def latched(self) -> bool:
         return self._latched
 
@@ -1367,13 +1388,29 @@ class ProtocolSession:
     def ended(self) -> bool:
         return bool(self._events[SUPERVISOR] & {"blocked", "terminal"})
 
+    def invalidate_dispatch(self) -> None:
+        """Prevent new controller work while keeping protocol draining open."""
+        with self._lock:
+            self._dispatch_invalidated = True
+            self._dispatch_authorized = False
+
     def latch(self) -> None:
-        """Close the dispatch latch (EOF, timeout, external failure)."""
-        self._latched = True
+        """Close protocol parsing after a framing or state violation."""
+        with self._lock:
+            self._latched = True
+            self._dispatch_invalidated = True
+            self._dispatch_authorized = False
 
     def send(self, value: dict) -> bytes:
         """Validate an outgoing frame object against session state; return wire bytes."""
         with self._lock:
+            event = value.get("event") if type(value) is dict else None
+            if (self.role == CONTROLLER and self._dispatch_invalidated and
+                    event in {"hello", "prepare", "execute"}):
+                raise ProtocolError("dispatch is invalidated", "lease_invalid")
+            if (self.role == CONTROLLER and event == "execute" and
+                    not self._dispatch_authorized):
+                raise ProtocolError("execute requires a consumed live lease", "lease_invalid")
             return self._accept(value, self.role, None)[1]
 
     def receive(self, raw: bytes) -> ProtocolFrame:
@@ -1395,6 +1432,8 @@ class ProtocolSession:
             self._advance(frame, direction)
         except ProtocolError:
             self._latched = True
+            self._dispatch_invalidated = True
+            self._dispatch_authorized = False
             raise
         return frame, raw
 
@@ -1434,8 +1473,10 @@ class ProtocolSession:
                     raise ProtocolError("execute before prepared")
                 if payload["request_sha256"] != bound:
                     raise ProtocolError("execute request binding mismatch", "request_mismatch")
-                if self.role == CONTROLLER and not self._dispatch_authorized:
-                    raise ProtocolError("execute requires a consumed live lease", "lease_invalid")
+                if (self.role == CONTROLLER and
+                        (not self._dispatch_authorized or self._dispatch_invalidated)):
+                    raise ProtocolError("execute requires a consumed live lease",
+                                        "lease_invalid")
             elif event == "cancel":
                 if "hello" not in s_seen:
                     raise ProtocolError("cancel before handshake completed")
@@ -1452,7 +1493,10 @@ class ProtocolSession:
                     raise ProtocolError("prepared request binding mismatch", "request_mismatch")
                 self._prepared = payload
             elif event == "blocked":
-                if "started" in s_seen or "execute" in c_seen:
+                if ("started" in s_seen or
+                        ("execute" in c_seen and
+                         (self.role != CONTROLLER or payload["phase"] != "prepared" or
+                          payload["reason_code"] != "lease_expired"))):
                     raise ProtocolError("blocked after execute was accepted")
                 phase = ("prepared" if self._prepared is not None else
                          "prepare" if "hello" in s_seen else "handshake")
@@ -1524,6 +1568,24 @@ class ProtocolSession:
 
 _LEASE_TOKEN = object()
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _VerifiedPrepare:
+    """Evidence registered by the transport after independent verification."""
+    session: ProtocolSession
+    process: _Process
+    prepare_sent_at_ns: int
+    received_at_ns: int
+
+    def __copy__(self) -> NoReturn:
+        raise ProtocolError("prepare evidence cannot be copied", "lease_invalid")
+
+    def __deepcopy__(self, _memo: object) -> NoReturn:
+        raise ProtocolError("prepare evidence cannot be copied", "lease_invalid")
+
+    def __reduce_ex__(self, _protocol: object) -> NoReturn:
+        raise ProtocolError("prepare evidence cannot be serialized", "lease_invalid")
+
+
 
 class PreparedHostExecution:
     """In-memory one-shot lease.  Not a bearer token: it cannot be copied,
@@ -1567,40 +1629,59 @@ class PreparedHostExecution:
 class LeaseRegistry:
     """Transport-owned registry of exact live lease instances."""
 
-    __slots__ = ("_transport", "_leases", "_lock")
+    __slots__ = ("_transport", "_leases", "_issued", "_lock", "_closed", "_sessions")
 
     def __init__(self, transport: object) -> None:
         if transport is None:
             raise ProtocolError("lease registry requires its owning transport")
         self._transport = transport
         self._leases: dict[int, PreparedHostExecution] = {}
+        self._issued: dict[int, PreparedHostExecution] = {}
         self._lock = threading.Lock()
-
+        self._closed = False
+        self._sessions: set[ProtocolSession] = set()
     def __repr__(self) -> str:
         return f"LeaseRegistry(live={len(self._leases)})"
 
     def __reduce_ex__(self, _protocol: object) -> NoReturn:
         raise ProtocolError("lease registries are not serializable")
 
+
     def register(self, session: ProtocolSession, process: _Process, *,
-                 received_at_ns: int) -> PreparedHostExecution:
-        """Issue the single lease for a controller session that just received prepared."""
+                 received_at_ns: int, verified: object) -> PreparedHostExecution:
+        """Issue a lease only for exact transport-owned verified evidence."""
         _integer(received_at_ns, 0, MAX_U64, "receive time")
+        with self._transport._verified_prepares_lock:
+            records = getattr(self._transport, "_verified_prepares", None)
+            if (type(records) is not dict or type(verified) is not _VerifiedPrepare or
+                    records.get(id(verified)) is not verified):
+                raise ProtocolError("prepare evidence is not registered", "lease_invalid")
+            del records[id(verified)]
+        if (verified.session is not session or verified.process is not process or
+                verified.received_at_ns != received_at_ns):
+            raise ProtocolError("prepare evidence binding mismatch", "lease_invalid")
+        _integer(verified.prepare_sent_at_ns, 0, MAX_U64, "prepare time")
+        try:
+            alive = process.poll() is None
+        except (OSError, ValueError):
+            alive = False
+        if not alive:
+            raise ProtocolError("supervisor is not alive", "lease_invalid")
         if type(session) is not ProtocolSession or session.role != CONTROLLER:
             raise ProtocolError("lease requires a controller session", "lease_invalid")
         with session._lock:
             prepared = session._prepared
-            if (session._latched or prepared is None or session._lease_registered or
-                    session.ended or session._events[CONTROLLER] & {"execute", "cancel"}):
+            if (session._latched or session._dispatch_invalidated or prepared is None or
+                    session._lease_registered or session.ended or
+                    session._events[CONTROLLER] & {"execute", "cancel"}):
                 raise ProtocolError("session is not in PREPARED state", "lease_invalid")
             session._lease_registered = True
             issued = prepared["lease_issued_at_ns"]
             expires = issued + LEASE_TTL_NS
-            if issued > received_at_ns:
-                session._latched = True
-                raise ProtocolError("lease issued in the future", "lease_invalid")
+            if issued < verified.prepare_sent_at_ns or issued > received_at_ns:
+                raise ProtocolError("invalid lease issue time", "lease_invalid")
             if received_at_ns >= expires:
-                session._latched = True
+                session._dispatch_authorized = False
                 raise ProtocolError("lease already expired", "lease_expired")
             lease = PreparedHostExecution(
                 _LEASE_TOKEN, transport=self._transport, process=process,
@@ -1611,7 +1692,12 @@ class LeaseRegistry:
                 _session=session, _registry=self,
             )
         with self._lock:
+            if self._closed:
+                lease._mark("invalidated")
+                raise ProtocolError("lease registry is closed", "lease_invalid")
             self._leases[id(lease)] = lease
+            self._issued[id(lease)] = lease
+            self._sessions.add(session)
         return lease
 
     def _live(self, lease: object) -> PreparedHostExecution:
@@ -1635,12 +1721,14 @@ class LeaseRegistry:
                 process_alive = False
             with session._lock:
                 invalid = (live.consumed or live.invalidated or session._latched or
+                           session._dispatch_invalidated or
                            "cancel" in session._events[CONTROLLER] or
                            now >= live.local_expires_at_ns or not process_alive)
                 if invalid:
                     self._leases.pop(id(live), None)
                     live._mark("invalidated")
-                    session.latch()
+                    session._dispatch_authorized = False
+                    session._dispatch_invalidated = True
                     return False
             return True
 
@@ -1673,31 +1761,42 @@ class LeaseRegistry:
             with session._lock:
                 if not process_alive or "cancel" in session._events[CONTROLLER]:
                     live._mark("invalidated")
-                    session.latch()
+                    session._dispatch_authorized = False
                     raise ProtocolError("lease process died or cancellation was requested",
                                         "lease_invalid")
                 if now >= live.local_expires_at_ns:
                     live._mark("invalidated")
-                    session.latch()
+                    session._dispatch_authorized = False
                     raise ProtocolError("lease expired", "lease_expired")
-                if session._latched:
+                if session._latched or session._dispatch_invalidated:
                     live._mark("invalidated")
-                    raise ProtocolError("session is closed", "lease_invalid")
+                    raise ProtocolError("session dispatch is invalidated", "lease_invalid")
                 session._dispatch_authorized = True
                 return live.request_sha256
 
     def invalidate(self, lease: object) -> None:
-        """Revoke one lease (process death, pin change, fatal latch)."""
+        """Revoke this registry's exact lease, including one already consumed."""
+        if type(lease) is not PreparedHostExecution:
+            return
         with self._lock:
-            if self._leases.get(id(lease)) is not lease:
+            if self._issued.get(id(lease)) is not lease:
                 return
-            live = self._leases.pop(id(lease))
-            live._mark("invalidated")
-            live._session.latch()
+            self._leases.pop(id(lease), None)
+            lease._mark("invalidated")
+            session = lease._session
+            with session._lock:
+                session._dispatch_authorized = False
+                session._dispatch_invalidated = True
 
     def invalidate_all(self) -> None:
         with self._lock:
-            leases, self._leases = list(self._leases.values()), {}
+            self._closed = True
+            leases, self._leases = list(self._issued.values()), {}
+            sessions, self._sessions = self._sessions, set()
+            self._issued = {}
         for live in leases:
             live._mark("invalidated")
-            live._session.latch()
+        for session in sessions:
+            with session._lock:
+                session._dispatch_authorized = False
+                session._dispatch_invalidated = True

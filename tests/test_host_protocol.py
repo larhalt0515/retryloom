@@ -5,6 +5,11 @@ import hashlib
 import io
 import json
 import pickle
+import threading
+from types import SimpleNamespace
+
+from retryloom.replay import host_boundary
+from retryloom.replay import host_policy
 
 import pytest
 
@@ -18,6 +23,7 @@ from retryloom.replay.host_protocol import (
     PROTOCOL,
     SUPERVISOR,
     LeaseRegistry,
+    _VerifiedPrepare,
     PreparedHostExecution,
     ProtocolError,
     ProtocolSession,
@@ -37,19 +43,18 @@ from retryloom.replay.host_protocol import (
     PROBE_TEST_IDS,
     probe_receipt_sha256,
     validate_probe_receipt,
-    probe_suite_sha256,
     request_sha256_for,
 )
 
 
 def _probe_receipt(request, run_id):
     return {
-        "schema_version": 1, "scope": "offline_host_policy_probe",
+        "schema_version": 2, "scope": "offline_host_policy_probe",
         "request_sha256": _digest("a"), "deployment_sha256": request.deployment_sha256,
         "policy_sha256": request.policy_sha256,
         "runtime_inventory_sha256": request.runtime_inventory_sha256,
         "layout_identity_sha256": request.layout_identity_sha256,
-        "probe_suite_sha256": probe_suite_sha256(), "run_id": run_id,
+        "probe_suite_sha256": _digest("b"), "run_id": run_id,
         "results": [{"test_id": test_id, "status": "pass",
                      "evidence_sha256": _digest("c")} for test_id in PROBE_TEST_IDS],
         "auth_forwarded": False, "provider_dispatched": False,
@@ -86,7 +91,7 @@ def _layout(kind="measured_run"):
 def _request(**changes):
     layout = _layout()
     value = {
-        "schema_version": 1,
+        "schema_version": 2,
         "operation": "run",
         "contract_id": "host_supervised_pgid_v1",
         "source_identity_sha256": _digest("1"),
@@ -162,6 +167,130 @@ class _Process:
         return self.returncode
 
 
+
+class _Transport:
+    def __init__(self):
+        self._verified_prepares = {}
+        self._verified_prepares_lock = threading.Lock()
+
+
+def _register(registry, session, process, *, received_at_ns):
+    evidence = _VerifiedPrepare(session, process, 0, received_at_ns)
+    registry._transport._verified_prepares[id(evidence)] = evidence
+    return registry.register(session, process, received_at_ns=received_at_ns,
+                             verified=evidence)
+
+
+def test_lease_requires_exact_registered_prepare_evidence():
+    controller, _, _ = _handshake()
+    transport, process = _Transport(), _Process()
+    registry = LeaseRegistry(transport)
+    evidence = _VerifiedPrepare(controller, process, 900, 1010)
+    with pytest.raises(TypeError):
+        registry.register(controller, process, received_at_ns=1010)
+    with pytest.raises(ProtocolError):
+        registry.register(controller, process, received_at_ns=1010, verified=evidence)
+    transport._verified_prepares[id(evidence)] = evidence
+    forged = _VerifiedPrepare(controller, process, 900, 1010)
+    with pytest.raises(ProtocolError):
+        registry.register(controller, process, received_at_ns=1010, verified=forged)
+    with pytest.raises(ProtocolError):
+        copy.copy(evidence)
+    lease = registry.register(controller, process, received_at_ns=1010, verified=evidence)
+    assert registry.is_ready(lease, now_ns=1020)
+    with pytest.raises(ProtocolError):
+        registry.register(controller, process, received_at_ns=1010, verified=evidence)
+
+
+def test_lease_rejects_issue_before_prepare_was_sent():
+    controller, _, _ = _handshake(issued_at=1000)
+    transport, process = _Transport(), _Process()
+    evidence = _VerifiedPrepare(controller, process, 1001, 1010)
+    transport._verified_prepares[id(evidence)] = evidence
+    with pytest.raises(ProtocolError) as error:
+        LeaseRegistry(transport).register(
+            controller, process, received_at_ns=1010, verified=evidence)
+    assert error.value.code == "lease_invalid"
+
+
+def test_invalidation_keeps_cancel_and_inflight_frames_parseable():
+    controller, supervisor, request_hash = _handshake()
+    transport, process = _Transport(), _Process()
+    registry = LeaseRegistry(transport)
+    lease = _register(registry, controller, process, received_at_ns=1010)
+    registry.invalidate(lease)
+    supervisor.receive(controller.send(_frame(2, "cancel", {
+        "request_sha256": request_hash, "reason_code": "caller_cancelled"})))
+    blocked = supervisor.send(_frame(2, "blocked", {
+        "request_sha256": request_hash, "phase": "prepared", "reason_code": "lease_expired",
+    }))
+    assert controller.receive(blocked).event == "blocked"
+
+
+def test_global_invalidation_revokes_consumed_dispatch_before_send():
+    controller, _, request_hash = _handshake()
+    transport, process = _Transport(), _Process()
+    registry = LeaseRegistry(transport)
+    lease = _register(registry, controller, process, received_at_ns=1010)
+    registry.consume(lease, transport=transport, process=process, now_ns=1020)
+    registry.invalidate_all()
+    assert lease.invalidated
+    with pytest.raises(ProtocolError):
+        controller.send(_frame(2, "execute", {
+            "request_sha256": request_hash,
+            "prompt_b64": base64.b64encode(PROMPT).decode(), "check_id": None,
+        }))
+    assert not controller.latched
+    controller.send(_frame(2, "cancel", {
+        "request_sha256": request_hash, "reason_code": "caller_cancelled",
+    }))
+
+
+def test_controller_accepts_expired_lease_after_execute_was_sent():
+    controller, _, request_hash = _dispatch()
+    blocked = _frame(2, "blocked", {
+        "request_sha256": request_hash, "phase": "prepared", "reason_code": "lease_expired",
+    })
+    assert controller.receive(_line(blocked)).event == "blocked"
+
+
+def test_supervisor_environment_is_derived_without_inherited_secrets(monkeypatch):
+    request = validate_request(_request())
+    deployment = object.__new__(host_policy.VerifiedDeployment)
+    object.__setattr__(deployment, "deployment_sha256", request.deployment_sha256)
+    object.__setattr__(deployment, "deployment", {
+        "execution": {"path_entries": ["/usr/bin", "/bin"]},
+    })
+    monkeypatch.setattr(host_policy, "is_verified_deployment", lambda value: value is deployment)
+    monkeypatch.setenv("DYLD_INSERT_LIBRARIES", "secret")
+    monkeypatch.setenv("CODEX_API_KEY", "secret")
+    env = host_boundary._supervisor_environment(deployment, request, 17)
+    assert env["RETRYLOOM_BOOTSTRAP_FD"] == "17"
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert env["RETRYLOOM_RUN_SEED"] == "17"
+    assert "DYLD_INSERT_LIBRARIES" not in env and "CODEX_API_KEY" not in env
+    with pytest.raises(ProtocolError):
+        host_boundary._supervisor_environment(deployment, request, 2)
+
+
+@pytest.mark.parametrize(("mode", "package"), [
+    ("source", "src/retryloom/replay"), ("wheel", "retryloom/replay"),
+])
+def test_fixed_supervisor_argv_is_derived_from_verified_layout(monkeypatch, mode, package):
+    deployment = object.__new__(host_policy.VerifiedDeployment)
+    object.__setattr__(deployment, "deployment", {
+        "identity": {"layout_mode": mode, "trust_root": "/private/trust"},
+    })
+    object.__setattr__(deployment, "runtime_tools", {"python": {"path": "/private/python"}})
+    argv = ("/private/python", "-I", "-S", "-B",
+            f"/private/trust/{package}/host_supervisor.py")
+    object.__setattr__(deployment, "fixed_supervisor_argv", argv)
+    monkeypatch.setattr(host_policy, "is_verified_deployment", lambda value: value is deployment)
+    assert host_boundary._fixed_supervisor_argv(deployment) == argv
+    object.__setattr__(deployment, "fixed_supervisor_argv", argv + ("--extra",))
+    with pytest.raises(ProtocolError):
+        host_boundary._fixed_supervisor_argv(deployment)
+
 def _supervisor_hello():
     return {"implementation_version": VERSION, "capabilities": list(CAPABILITIES)}
 
@@ -191,9 +320,9 @@ def _handshake(request=None, *, issued_at=1_000):
 
 def _dispatch(issued_at=1_000):
     controller, supervisor, request_hash = _handshake(issued_at=issued_at)
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=issued_at + 10)
+    lease = _register(registry, controller, process, received_at_ns=issued_at + 10)
     assert registry.consume(lease, transport=transport, process=process,
                             now_ns=issued_at + 20) == request_hash
     execute = _frame(2, "execute", {"request_sha256": request_hash,
@@ -236,6 +365,30 @@ def test_full_session_is_accepted_on_both_sides():
     # a cancel that races the terminal frame starts no new operation but is accepted
     supervisor.receive(controller.send(_frame(3, "cancel", {
         "request_sha256": request_hash, "reason_code": "caller_cancelled"})))
+
+def test_dispatch_invalidation_blocks_new_controller_work_and_drains_inflight_frames():
+    controller, supervisor, request_hash = _dispatch()
+    controller.invalidate_dispatch()
+
+    for event, seq in (("hello", 4), ("prepare", 4), ("execute", 4)):
+        with pytest.raises(ProtocolError, match="dispatch"):
+            controller.send(_frame(seq, event, {}))
+
+    supervisor.receive(controller.send(_frame(3, "cancel", {
+        "request_sha256": request_hash, "reason_code": "caller_cancelled"})))
+    frames = [
+        _frame(2, "started", _started(request_hash)),
+        _frame(3, "child_output", _output(request_hash, 0, b"partial")),
+        _frame(4, "terminal", {"outcome": _outcome(
+            request_hash, status="aborted", reason_code="caller_cancelled",
+            stdout=b"partial", child_returncode=-9)}),
+    ]
+    for value in frames:
+        controller.receive(supervisor.send(value))
+    assert controller.ended
+    assert controller.dispatch_invalidated
+
+
 
 
 def test_request_hash_is_canonical_and_session_bound():
@@ -448,7 +601,7 @@ def test_only_hello_is_bidirectional_with_distinct_schemas():
     {"check_id": "lint"},
     {"prompt_bytes": 0},
     {"prompt_sha256": "A" * 64},
-    {"schema_version": 2},
+    {"schema_version": 1},
     {"layout_identity_sha256": _digest("0")},
     {"unknown": None},
 ])
@@ -729,9 +882,9 @@ def test_execute_prompt_must_match_bound_hash_and_length():
 
 def test_lease_is_consumed_exactly_once():
     controller, _, request_hash = _handshake()
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_010)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
     assert registry.is_ready(lease, now_ns=1_020)
     assert registry.consume(lease, transport=transport, process=process,
                             now_ns=1_020) == request_hash
@@ -740,19 +893,19 @@ def test_lease_is_consumed_exactly_once():
         registry.consume(lease, transport=transport, process=process, now_ns=1_030)
     assert error.value.code == "lease_invalid"
     with pytest.raises(ProtocolError):
-        registry.register(controller, process, received_at_ns=1_040)
+        _register(registry, controller, process, received_at_ns=1_040)
 
 
 def test_lease_expiry_is_measured_from_supervisor_issue_time():
     controller, _, _ = _handshake(issued_at=1_000)
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_000 + LEASE_TTL_NS - 1)
+    lease = _register(registry, controller, process, received_at_ns=1_000 + LEASE_TTL_NS - 1)
     with pytest.raises(ProtocolError) as error:
         registry.consume(lease, transport=transport, process=process,
                          now_ns=1_000 + LEASE_TTL_NS)
     assert error.value.code == "lease_expired"
-    assert lease.consumed and lease.invalidated and controller.latched
+    assert lease.consumed and lease.invalidated and not controller.latched
 
 
 @pytest.mark.parametrize("received_at,code", [(999, "lease_invalid"),
@@ -760,15 +913,15 @@ def test_lease_expiry_is_measured_from_supervisor_issue_time():
 def test_lease_rejects_future_or_already_expired_issue(received_at, code):
     controller, _, _ = _handshake(issued_at=1_000)
     with pytest.raises(ProtocolError) as error:
-        LeaseRegistry(object()).register(controller, _Process(), received_at_ns=received_at)
+        _register(LeaseRegistry(_Transport()), controller, _Process(), received_at_ns=received_at)
     assert error.value.code == code
 
 
 def test_lease_is_not_honoured_by_a_foreign_registry_or_transport():
     controller, _, _ = _handshake()
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_010)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
     foreign = LeaseRegistry(transport)
     with pytest.raises(ProtocolError, match="not registered"):
         foreign.consume(lease, transport=transport, process=process, now_ns=1_020)
@@ -779,28 +932,46 @@ def test_lease_is_not_honoured_by_a_foreign_registry_or_transport():
 
 def test_lease_requires_the_same_live_process():
     controller, _, _ = _handshake()
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_010)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
     process.returncode = 0
     with pytest.raises(ProtocolError):
         registry.consume(lease, transport=transport, process=process, now_ns=1_020)
 
+def test_invalidate_consumed_lease_revokes_dispatch():
+    controller, _, request_hash = _handshake()
+    transport, process = _Transport(), _Process()
+    registry = LeaseRegistry(transport)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
+    assert registry.consume(lease, transport=transport, process=process,
+                            now_ns=1_020) == request_hash
+
+    registry.invalidate(lease)
+
+    assert lease.consumed and lease.invalidated
+    assert controller.dispatch_invalidated and not controller.latched
+    with pytest.raises(ProtocolError, match="dispatch"):
+        controller.send(_frame(2, "execute", {
+            "request_sha256": request_hash,
+            "prompt_b64": base64.b64encode(PROMPT).decode(),
+            "check_id": None}))
+
 def test_readiness_invalidates_a_dead_supervisor_process():
     controller, _, _ = _handshake()
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_010)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
     process.returncode = 0
     assert not registry.is_ready(lease, now_ns=1_020)
-    assert lease.invalidated and controller.latched
+    assert lease.invalidated and not controller.latched
 
 
 def test_lease_cannot_be_forged_copied_or_serialized():
     controller, _, _ = _handshake()
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_010)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
     with pytest.raises(ProtocolError):
         PreparedHostExecution(object(), request_sha256="0" * 64)
     forged = object.__new__(PreparedHostExecution)
@@ -818,9 +989,9 @@ def test_lease_cannot_be_forged_copied_or_serialized():
 
 def test_cancel_or_invalidation_closes_dispatch():
     controller, supervisor, request_hash = _handshake()
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_010)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
     registry.invalidate(lease)
     with pytest.raises(ProtocolError):
         registry.consume(lease, transport=transport, process=process, now_ns=1_020)
@@ -829,15 +1000,15 @@ def test_cancel_or_invalidation_closes_dispatch():
     supervisor.receive(controller.send(_frame(2, "cancel", {
         "request_sha256": request_hash, "reason_code": "watchdog_deadline"})))
     with pytest.raises(ProtocolError):
-        LeaseRegistry(object()).register(controller, _Process(), received_at_ns=1_010)
+        _register(LeaseRegistry(_Transport()), controller, _Process(), received_at_ns=1_010)
     controller, supervisor, request_hash = _handshake()
-    transport, process = object(), _Process()
+    transport, process = _Transport(), _Process()
     registry = LeaseRegistry(transport)
-    lease = registry.register(controller, process, received_at_ns=1_010)
+    lease = _register(registry, controller, process, received_at_ns=1_010)
     supervisor.receive(controller.send(_frame(2, "cancel", {
         "request_sha256": request_hash, "reason_code": "watchdog_deadline"})))
     assert not registry.is_ready(lease, now_ns=1_020)
-    assert lease.invalidated and controller.latched
+    assert lease.invalidated and not controller.latched
     with pytest.raises(ProtocolError):
         registry.consume(lease, transport=transport, process=process, now_ns=1_030)
 
@@ -848,7 +1019,7 @@ def test_cancel_or_invalidation_closes_dispatch():
 
 def test_repr_and_errors_do_not_leak_bound_values():
     controller, _, request_hash = _handshake()
-    lease = LeaseRegistry(object()).register(controller, _Process(), received_at_ns=1_010)
+    lease = _register(LeaseRegistry(_Transport()), controller, _Process(), received_at_ns=1_010)
     request = validate_request(_request())
     texts = [repr(lease), repr(controller), repr(request), repr(request.layout),
              repr(validate_frame(_frame(0, "hello", {"expected_implementation_version": VERSION}),
@@ -863,13 +1034,19 @@ def test_repr_and_errors_do_not_leak_bound_values():
     with pytest.raises(ProtocolError) as error:
         validate_frame({**_frame(0, "hello", {}), "nonce": secret}, direction=CONTROLLER)
     assert secret not in str(error.value)
-def test_probe_receipt_is_closed_bound_and_hashed():
-    request = validate_request(_request())
-    request_hash = request_sha256_for(request, RUN_ID, NONCE)
+def test_probe_receipt_is_closed_bound_and_hashed(monkeypatch):
+    session, _, request_hash = _handshake()
+    request = session.request
+    deployment = SimpleNamespace(
+        deployment_sha256=request.deployment_sha256,
+        runtime_inventory_sha256=request.runtime_inventory_sha256,
+        artifact_hashes={"probe_suite": _digest("b")},
+    )
+    monkeypatch.setattr(host_policy, "is_verified_deployment", lambda value: value is deployment)
     payload = _probe_receipt(request, RUN_ID)
     payload["request_sha256"] = request_hash
     receipt = validate_probe_receipt(
-        payload, request=request, run_id=RUN_ID, request_sha256=request_hash,
+        payload, request=request, deployment=deployment, session=session, phase="prepare",
     )
 
     assert receipt.passed is True
@@ -884,18 +1061,67 @@ def test_probe_receipt_is_closed_bound_and_hashed():
     lambda value: value.update(fixture_cleanup_complete=False, passed=True),
     lambda value: value.update(external_communication_observed=None, passed=True),
 ])
-def test_probe_receipt_rejects_open_or_inconsistent_evidence(mutate):
-    request = validate_request(_request())
-    request_hash = request_sha256_for(request, RUN_ID, NONCE)
+def test_probe_receipt_rejects_open_or_inconsistent_evidence(mutate, monkeypatch):
+    session, _, request_hash = _handshake()
+    request = session.request
+    deployment = SimpleNamespace(
+        deployment_sha256=request.deployment_sha256,
+        runtime_inventory_sha256=request.runtime_inventory_sha256,
+        artifact_hashes={"probe_suite": _digest("b")},
+    )
+    monkeypatch.setattr(host_policy, "is_verified_deployment", lambda value: value is deployment)
     payload = _probe_receipt(request, RUN_ID)
     payload["request_sha256"] = request_hash
     mutate(payload)
 
     with pytest.raises(ProtocolError):
         validate_probe_receipt(
-            payload, request=request, run_id=RUN_ID, request_sha256=request_hash,
+            payload, request=request, deployment=deployment, session=session, phase="prepare",
         )
 
+
+def test_protocol_and_request_v1_are_rejected():
+    with pytest.raises(ProtocolError):
+        validate_request(_request(schema_version=1))
+    with pytest.raises(ProtocolError):
+        validate_frame({**_frame(0, "hello", {"expected_implementation_version": VERSION}),
+                        "protocol": "retryloom-host-supervisor/1"}, direction=CONTROLLER)
+
+
+def test_operation_context_binds_session_and_schedule():
+    request = _request(seed=0)
+    context = {
+        "schema_version": 1, "run_id": RUN_ID, "nonce": NONCE,
+        "request": request, "request_sha256": request_sha256_for(request, RUN_ID, NONCE),
+        "case_id": "case-a", "condition": "CONTROL", "run_number": 1,
+        "parent_run_request_sha256": None, "other_run_roots": [],
+    }
+    assert host_policy.validate_operation_context(context) is context
+    for changes in ({"nonce": OTHER_NONCE}, {"condition": "seed"},
+                    {"run_number": 2}, {"parent_run_request_sha256": _digest("a")},
+                    {"schema_version": True}):
+        with pytest.raises(host_policy.HostPolicyError):
+            host_policy.validate_operation_context({**context, **changes})
+
+
+def test_operation_context_json_preserves_hobj_vs_hfile_distinction():
+    request = _request(seed=0)
+    context = {
+        "schema_version": 1, "run_id": RUN_ID, "nonce": NONCE,
+        "request": request, "request_sha256": request_sha256_for(request, RUN_ID, NONCE),
+        "case_id": "case-a", "condition": "CONTROL", "run_number": 1,
+        "parent_run_request_sha256": None, "other_run_roots": [],
+    }
+    compact = canonical_bytes(context)
+    spaced = compact.replace(b",", b", ")
+    assert host_policy.decode_operation_context(compact) == context
+    assert host_policy.decode_operation_context(spaced) == context
+    assert hashlib.sha256(compact).digest() != hashlib.sha256(spaced).digest()
+
+    duplicate = compact.replace(b'"case_id":"case-a"',
+                                b'"case_id":"case-a","case_id":"case-a"')
+    with pytest.raises(host_policy.HostPolicyError):
+        host_policy.decode_operation_context(duplicate)
 
 def test_bounded_artifact_json_decoder_rejects_ambiguous_documents():
     assert decode_json_document(b'{"schema_version":2}\n', limit=1024) == {

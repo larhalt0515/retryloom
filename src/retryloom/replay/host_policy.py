@@ -1151,8 +1151,6 @@ def validate_config_manifest(value: object) -> dict:
     inputs = _array(fields["repository_inputs"], 0, 128,
                     "repository config inputs", repository_input)
     _ordered(inputs, lambda row: row["relative_path"], "repository config inputs")
-    if fields["ancestor_inputs"] != []:
-        raise HostPolicyError("ancestor config inputs are forbidden")
     _array(fields["ancestor_inputs"], 0, 0, "ancestor config inputs", lambda x: None)
     _reference(fields["discovery_evidence"], _MAX_POLICY_BYTES,
                "config discovery evidence")
@@ -1608,11 +1606,19 @@ class VerifiedDeployment:
     component_bytes: MappingProxyType
     runtime_tools: MappingProxyType
     profile_bytes: MappingProxyType
+    profile_paths: MappingProxyType
     artifact_hashes: MappingProxyType
+    input_registry: MappingProxyType
+    case_artifacts: MappingProxyType
+    policy_config: MappingProxyType
+    input_registry_bytes: bytes
+    policy_config_bytes: bytes
     fixed_supervisor_argv: tuple[str, ...]
     synthetic: bool
     production_ready: bool
     blockers: tuple[str, ...]
+    approval_path: str
+    approval_sha256: str
 
     def __repr__(self) -> str:
         return "VerifiedDeployment(<synthetic, non-executable>)"
@@ -1694,6 +1700,65 @@ def _freeze_artifact(value: object):
     return value
 
 
+def validate_operation_context(value: object) -> dict:
+    """Validate the closed context shape and its session-bound request."""
+    fields = _object(value, {
+        "schema_version", "run_id", "nonce", "request", "request_sha256",
+        "case_id", "condition", "run_number", "parent_run_request_sha256",
+        "other_run_roots",
+    }, "operation context")
+    if _u32(fields["schema_version"], "context version") != 1:
+        raise HostPolicyError("unsupported operation context version")
+    _id(fields["case_id"], "case id")
+    condition = _enum(fields["condition"], {"seed", "CONTROL", "REFLEX"}, "condition")
+    try:
+        request = _protocol.validate_request(fields["request"])
+        digest = _protocol.request_sha256_for(request, fields["run_id"], fields["nonce"])
+    except _protocol.ProtocolError:
+        raise HostPolicyError("invalid operation context request") from None
+    if _digest(fields["request_sha256"], "request digest") != digest:
+        raise HostPolicyError("operation context request mismatch")
+    number = fields["run_number"]
+    parent = fields["parent_run_request_sha256"]
+    if request.operation == "seed":
+        if condition != "seed" or number is not None or parent is not None:
+            raise HostPolicyError("invalid seed context")
+    else:
+        if condition == "seed" or _u32(number, "run number") < 1:
+            raise HostPolicyError("invalid run context")
+        if request.seed != number - 1:
+            raise HostPolicyError("context seed mismatch")
+        if request.operation == "check":
+            _digest(parent, "parent request digest")
+        elif parent is not None:
+            raise HostPolicyError("run context cannot have a parent")
+    roots = fields["other_run_roots"]
+    if type(roots) is not list or len(roots) > 128:
+        raise HostPolicyError("invalid other run roots")
+    paths = []
+    for root in roots:
+        row = _object(root, {"path", "device", "inode", "owner", "mode"},
+                      "other run root")
+        paths.append(_path(row["path"], "other run root path"))
+        _u64(row["device"], "device")
+        if _u64(row["inode"], "inode") == 0:
+            raise HostPolicyError("invalid inode")
+        _u32(row["owner"], "owner")
+        if _u32(row["mode"], "mode") > 4095:
+            raise HostPolicyError("invalid mode")
+    if any(left >= right for left, right in zip(paths, paths[1:])):
+        raise HostPolicyError("other run roots must be sorted and unique")
+    return fields
+def decode_operation_context(raw: bytes) -> dict:
+    """Decode context bytes without conflating their file hash with Hobj."""
+    if type(raw) is not bytes or len(raw) > 4 * 1024 * 1024:
+        raise HostPolicyError("invalid operation context document")
+    try:
+        value = _protocol.decode_json_document(raw, limit=4 * 1024 * 1024)
+        return validate_operation_context(value)
+    except _protocol.ProtocolError:
+        raise HostPolicyError("invalid operation context document") from None
+
 def _read_ref(value: object, label: str, limit: int, *, private=True
               ) -> tuple[bytes, str]:
     _reference(value, limit, label)
@@ -1714,6 +1779,66 @@ def _read_json_ref(value: object, label: str, limit: int) -> tuple[bytes, dict]:
 def _check_artifact_path(reference: dict, path: Path, label: str) -> None:
     if reference["path"] != str(path):
         raise HostPolicyError(f"{label} path does not match its fixed location")
+
+
+def validate_completed_run_record(value: object, control_root: str,
+                                  check_context: object) -> dict:
+    """Validate persisted parent evidence without granting live authority."""
+    record = _object(value, {"schema_version", "context", "terminal",
+                             "terminal_receipt_sha256", "supervisor_exit_code"},
+                     "completed run record")
+    if (_u32(record["schema_version"], "record version") != 1 or
+            type(record["supervisor_exit_code"]) is not int or
+            record["supervisor_exit_code"] != 0):
+        raise HostPolicyError("invalid completed run record")
+    root = _path(control_root, "control root")
+    current = validate_operation_context(check_context)
+    if current["request"]["operation"] != "check":
+        raise HostPolicyError("completed run requires a check context")
+    _reference(record["context"], _MAX_REVIEW_BYTES, "parent context")
+    parent_run_id = Path(record["context"]["path"]).parent.name
+    if not re.fullmatch(r"[0-9a-f]{32}", parent_run_id, re.ASCII):
+        raise HostPolicyError("invalid parent session")
+    session = Path(root) / "sessions" / parent_run_id
+    _check_artifact_path(record["context"], session / "request-context.json", "parent context")
+    _reference(record["terminal"], 65_536, "parent terminal")
+    _check_artifact_path(record["terminal"], session / "terminal.json", "parent terminal")
+    _, parent_value = _read_json_ref(record["context"], "parent context", _MAX_REVIEW_BYTES)
+    parent = validate_operation_context(parent_value)
+    if parent["run_id"] != parent_run_id:
+        raise HostPolicyError("parent session mismatch")
+    _, terminal_value = _read_json_ref(record["terminal"], "parent terminal", 65_536)
+    if (parent["request"]["operation"] != "run" or
+            parent["request_sha256"] != current["parent_run_request_sha256"] or
+            any(parent[name] != current[name] for name in ("case_id", "condition", "run_number"))):
+        raise HostPolicyError("parent context mismatch")
+    parent_request = parent["request"]
+    check_request = current["request"]
+    for name in ("seed", "deployment_sha256", "source_identity_sha256",
+                 "supervisor_manifest_sha256", "runtime_inventory_sha256", "input_binding_sha256",
+                 "task_sha256"):
+        if parent_request[name] != check_request[name]:
+            raise HostPolicyError("parent request mismatch")
+    parent_layout = dict(parent_request["layout"])
+    check_layout = dict(check_request["layout"])
+    parent_layout.pop("kind")
+    check_layout.pop("kind")
+    if parent_layout != check_layout:
+        raise HostPolicyError("parent layout mismatch")
+    try:
+        request = _protocol.validate_request(parent_request)
+        frame = _protocol.validate_frame(terminal_value, direction=_protocol.SUPERVISOR,
+                                         request=request)
+    except _protocol.ProtocolError:
+        raise HostPolicyError("invalid parent terminal") from None
+    if (frame.event != "terminal" or frame.run_id != parent["run_id"] or
+            frame.nonce != parent["nonce"] or
+            frame.parsed.request_sha256 != parent["request_sha256"] or
+            frame.parsed.status != "completed" or frame.parsed.reason_code != "completed" or
+            _protocol.canonical_sha256(terminal_value["payload"]) !=
+            _digest(record["terminal_receipt_sha256"], "terminal receipt digest")):
+        raise HostPolicyError("parent terminal mismatch")
+    return record
 
 
 def _safe_source_tree(trust_root: Path, inventory: dict) -> None:
@@ -1810,6 +1935,7 @@ def _verify_runtime_files(inventory: dict, work_root: Path) -> dict[str, dict]:
             "path": path, "version": None, "file_id": row["id"],
             "sha256": pin["sha256"], "roles": tuple(row["roles"]),
             "access": tuple(row["access"]),
+            "identity": pin["identity"], "bytes": pin["bytes"],
         }
     for row in inventory["directories"]:
         path = row["path"]
@@ -1832,6 +1958,7 @@ def _verify_runtime_files(inventory: dict, work_root: Path) -> dict[str, dict]:
         tool_data[tool["id"]] = _freeze_artifact({
             "path": file["path"], "version": tool["version"],
             "file_id": tool["file_id"], "sha256": file["sha256"],
+            "identity": file["identity"], "bytes": file["bytes"],
             "roles": list(tool["roles"]),
         })
     return tool_data
@@ -1915,12 +2042,13 @@ def _validate_config_discovery(value: object) -> dict:
 
 
 def _validate_case_artifacts(registry: dict, deployment: dict,
-                             work_root: Path) -> None:
+                             work_root: Path) -> dict:
     execution = deployment["execution"]
     checks = [{
         "check_id": item["id"], "check_argv_sha256": item["argv_sha256"],
     } for item in execution["checks"]]
     checks_digest = canonical_sha256(checks)
+    artifacts = {}
     for case in registry["cases"]:
         if case["checks_sha256"] != checks_digest:
             raise HostPolicyError("input registry check binding mismatch")
@@ -1946,6 +2074,10 @@ def _validate_case_artifacts(registry: dict, deployment: dict,
                 config["seed_seed"] != case["seed_seed"] or
                 config["run_seeds"] != seeds):
             raise HostPolicyError("configuration input binding mismatch")
+        artifacts[case["case_id"]] = {
+            "task": task_raw, "configuration": config, "configuration_raw": config_raw,
+        }
+    return artifacts
 
 
 def _verify_qualification(review: dict, suite_sha256: str,
@@ -2245,6 +2377,7 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
     _check_allowance_targets(allowance, runtime)
 
     profile_bytes = {}
+    profile_paths = {}
     fragments = {}
     for name in ("provider", "check"):
         profile = policy_descriptor["profiles"][name]
@@ -2262,6 +2395,7 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
         if not profile_raw.endswith(b"\n") or not fragment_raw.endswith(b"\n"):
             raise HostPolicyError("frozen profile is not LF terminated")
         profile_bytes[name] = profile_raw
+        profile_paths[name] = str(profile_path)
         fragments[name] = fragment_raw
         if profile["network_policy"] != allowance["network"][name]:
             raise HostPolicyError("profile and allowance network modes disagree")
@@ -2272,7 +2406,7 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
         deployment["execution"]["inputs"], inputs_path, "input registry",
         _MAX_POLICY_BYTES)
     inputs = validate_input_registry(inputs_value)
-    _validate_case_artifacts(inputs, deployment, work_root)
+    case_artifacts = _validate_case_artifacts(inputs, deployment, work_root)
 
     review_path = approval_path.parent / f"{approval.approval_id}.review.json"
     review_file = _safe_read_absolute(
@@ -2308,7 +2442,6 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
         "firmlink_mapping_not_independently_verified",
         "native_runtime_and_supervisor_contract_not_executed",
         "qualification_semantics_not_independently_verified",
-        "fixed_supervisor_argv_not_pinned_by_phase1_schema",
     ]
     if source["layout_mode"] == "source":
         blockers.append("source_git_commit_not_independently_verified")
@@ -2327,6 +2460,7 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
         MappingProxyType(dict(component_bytes)),
         _freeze_artifact(runtime_tools),
         MappingProxyType(dict(profile_bytes)),
+        MappingProxyType(dict(profile_paths)),
         MappingProxyType({
             "allowance": hashlib.sha256(allowance_raw).hexdigest(),
             "config": hashlib.sha256(config_raw).hexdigest(),
@@ -2336,7 +2470,14 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
             "probe_suite": suite_sha,
             "review": review_file.sha256,
         }),
-        (), True, False, tuple(blockers),
+        _freeze_artifact(inputs),
+        _freeze_artifact(case_artifacts),
+        _freeze_artifact(config),
+        inputs_raw,
+        config_raw,
+        (runtime_tools["python"]["path"], "-I", "-S", "-B",
+         str(package_replay / "host_supervisor.py")), True, False, tuple(blockers),
+        str(approval_path), approval_file.sha256,
     )
     _ISSUED_DEPLOYMENTS.add(result)
     return result
