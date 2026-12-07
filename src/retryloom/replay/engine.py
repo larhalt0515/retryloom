@@ -251,7 +251,8 @@ class ReplayEngine:
         else:
             if callable(getattr(self.runner, "boundary_metadata", None)):
                 report = ReplayReport.model_validate(redact_value(report.model_dump()))
-            save_replay(self.connection, plan, report)
+            provisional = report.model_copy(update={"status": "INVALID_COMPARISON"})
+            save_replay(self.connection, plan, provisional)
             database_safe = False
             try:
                 self._revalidate_database(source, gitdir, common, baseline,
@@ -269,13 +270,19 @@ class ReplayEngine:
                 report.metadata["model_parity_verified"] = False
                 if callable(getattr(self.runner, "boundary_metadata", None)):
                     report = ReplayReport.model_validate(redact_value(report.model_dump()))
-                if database_safe:
-                    with self.connection:
-                        self.connection.execute("UPDATE replay_reports SET status=?,reason=?,metadata_json=? WHERE id=?",
-                                                (report.status, report.reason, json.dumps(report.metadata, sort_keys=True), report.id))
-                else:
-                    report.warnings.append("database ownership changed after saving; unsafe database was not updated again")
-                    report.metadata["persistence_error"] = "database ownership changed after saving"
+            if database_safe:
+                with self.connection:
+                    cursor = self.connection.execute(
+                        "UPDATE replay_reports SET status=?,reason=?,warnings_json=?,metadata_json=? "
+                        "WHERE id=?",
+                        (report.status, report.reason, json.dumps(report.warnings),
+                         json.dumps(report.metadata, sort_keys=True), report.id),
+                    )
+                if cursor.rowcount != 1:
+                    raise InvalidComparison("provisional replay report disappeared before finalization")
+            else:
+                report.warnings.append("database ownership changed after saving; unsafe database was not updated again")
+                report.metadata["persistence_error"] = "database ownership changed after saving"
         if callable(getattr(self.runner, "boundary_metadata", None)):
             report = ReplayReport.model_validate(redact_value(report.model_dump()))
         return report
