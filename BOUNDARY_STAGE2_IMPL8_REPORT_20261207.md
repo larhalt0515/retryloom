@@ -16,15 +16,19 @@ Phase 2〜4 を既存契約のまま合成実装・検証した。固定 probe c
    - 検証: `tests/test_host_probe.py`, `tests/test_host_boundary.py`, `tests/test_host_supervisor_ipc.py`, `tests/test_host_protocol.py`, `tests/test_host_policy.py` → **429 passed**。
 2. **Phase 3** — authority-bound host boundary、固定 supervisor protocol、operation issuance、親 run 完了証拠と runner 接続。
    - Commit: `e09b722d17aa9aa712e717a93ce837bfcea6725e`
-   - 検証: `tests/test_host_phase3_runner.py` → **33 passed**。
+   - 検証: `tests/test_host_phase3_runner.py` → **34 passed**。
 3. **Phase 4** — fatal-stop、quarantine、cleanup receipt/latch、stats exclusion、final report persistence gate。
    - Commit: `bcb2de1872035ea4e26e51220015a1173b076d9c`
-   - 検証: `tests/test_host_phase4.py` → **16 passed**。
+   - 検証: `tests/test_host_phase4.py` → **17 passed**。
+
+4. **Review follow-up** — preserve typed supervisor-blocked reasons when stderr closes empty; cover final REFLEX cleanup failure and stats exclusion.
+   - Commit: `ece77fa517e9c7c5b4e70394d6504878530ac00b`
+   - 検証: EOF-reason regression + final-REFLEX cleanup regression → **2 passed**。
 
 ## 合成 E2E と全 suite
 
 - 固定 probe suite の synthetic E2E: **1 passed**。計測値は上記の argv/FD 表のとおり。supervisor は専用 FD 1 本を渡し、probe child には継承 FD を渡さない。
-- 全 suite: `./.venv/bin/python -m pytest -q` → **1477 passed in 82.49s**。
+- 全 suite: `./.venv/bin/python -m pytest -q` → **1479 passed in 82.85s**。
 - PROGRAM 実測: `len(PROBE_CHILD_PROGRAM_V1.encode("utf-8"))` と `probe_child_program_bytes()` の長さが一致し、24,530 bytes。
 
 fixture と test-only 境界差替えを使用した。suite には隔離した synthetic Python child の process-group supervisor test が含まれるが、provider replay/dispatch、認証 lookup、実走 authorization、native ACL/xattr setter、canary/escrow metadata 操作、socket qualification は実行していない。OS enforcement や production 適合性を示す証拠ではない。
