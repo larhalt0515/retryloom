@@ -24,10 +24,10 @@ Phase 2 の未達: 固定Popen起動とS bootstrap/hello/prepare loop、same-pro
 
 ## 阻害点・設計差異
 
-- `host_policy.verify_host_deployment()` はsynthetic locator以外を拒否し、発行deploymentを `production_ready=False` とする。これは本ランでも解除していない。
-- `host_probe.py` はprobe eligibilityと観測evidence validatorのみで、runtime probe producer/independent observerを実装していない。`tests/test_host_probe.py` のfixtureはschema/evidence検証用で、実際のcanary実行・独立観測を提供しない。
-- typed `HostOperationResult` と親completed-runのlive registryも未実装。試行したPhase 2委譲は、P2-4 probe/observer APIとtyped-result/parent registryがなく、追補外のAPIを推測しない条件により停止。agentはファイル変更なし。
-- 追補§6.1–6.3の実装受入条件を満たしたとは扱わない。実配備不在・未採用の値を捏造せず、provider実走やauthorizationで迂回しない。
+- `host_policy.verify_host_deployment()` はsynthetic locator以外を拒否し、発行deploymentを `production_ready=False` とする。これは本ランでも解除していないため、実配備・live gateは引き続き閉じている。
+- ProbeSuiteのtest ID/matrix、Observerの固定argv、ObservationBundle schema、pass/fail条件はcanonical design §§6.1–6.2に定義されている。未規定なのはprobe child自体の固定起動argv・入力/出力契約と、C-owned canaryの具体的な生成・identity・修復境界。これらを補うと禁止されたargv/APIの推測になるため、P2-4接続を停止した。
+- `HostOperationResult` と親completed-run record/live registryはaddendum §§4.3–4.4、§5.1に契約が定義済みだが未実装。これらは仕様欠落ではなく残作業である。
+- 追補§6.1–6.3の実装受入条件は満たしていない。未採用の値を捏造せず、provider実走やauthorizationで迂回しない。
 
 ## 検証
 
@@ -40,7 +40,7 @@ Phase 2 の未達: 固定Popen起動とS bootstrap/hello/prepare loop、same-pro
 
 - Phase 2/3/4 code commit: **なし**。Phase 2〜4を完了したcommitは存在しない。
 - 本報告書: この文書のみcommit対象。
-- 未完了の次手: 追補にないprobe/independent-observerの実装契約と合成fixtureを確定し、その後に固定Popen/S IPC、lease・親run結果registry、runner/engine配線をPhase単位で実装・検証する。仕様上の未決が解けるまではproduction gateを閉じたままにする。
+- 次の着手: ProbeSuiteの固定child argv、stdin/stdout契約、C-owned canaryの生成・修復境界をcanonical designへ追加し、その後にtransport・result/parent registry・runner/engineをPhase単位で実装・検証する。
 - 別作業の残件: 実物qualification、pin/trust manifest/approvalの採用、canonical archive同期、OJ-2 live gate。これらを本ランで作成・採用していない。
 - 段1受入・release: **BLOCKED**。
 
