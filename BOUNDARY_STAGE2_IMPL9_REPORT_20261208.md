@@ -2,65 +2,66 @@
 
 ## 結論
 
-**BLOCKED。pin / trust manifest / approval は作成・採用していない。実物資格要件が未達で、採用前qualificationを起動する production 経路も存在しない。** 失敗を実測値で補完せず、弱いprofileや別filesystemへ切り替えていない。
+**BLOCKED。qualification-only の C/S 経路は追加したが、pin・trust manifest・approval は作成・採用していない。** 実ACL初期状態と未知xattrが契約条件を満たさず、実OS enforcement と採用前qualificationは未実施。`ready=false`、production gate と release は閉鎖のまま。
 
-実装範囲の調査では、候補artifactのschema validatorと合成artifact verifierは存在するが、candidate生成・runtime inventory実測生成・approvalの作成/保存経路は見つからなかった。`verify_host_deployment()` は `locator.synthetic is True` 以外を入口で拒否し、返す `VerifiedDeployment` も `synthetic=True, production_ready=False` と固定する。`run_supervisor()` はその後も `contract_unsupported` で停止する。既存の型・validatorがあることをproduction採用可能と読み替えていない。
+この実装は候補検証と隔離qualificationの入口を追加するが、qualification成功・adoption・production readinessを発行しない。実物qualificationを通していない。認証値、provider dispatch、課金、live replayには触れていない。
 
-## 実測
+## 実装
 
-| 項目 | 実測値 | 判定 |
+- `host_policy.py`: 明示されたdigest/pathを使う、承認前 `QualificationCandidate` verifierを追加。C/S共通のeffective policy bindingを要求し、raw policy descriptor hashだけでは受理しない。pinやmanifestの自動生成ではない。
+- `host_qualification.py`: 固定matrix、session-bound fault scenario、C側driverを追加。各faultは個別のqualification S processを使う。recipeのない `alias_denial` / `runtime_access` / `ipc_minimum` はspawn前に失敗する。
+- `host_supervisor.py`: `--qualification` 専用entrypointとcandidate再検証を追加。既存のproduction approval entryと共有するのはpinned module loaderだけ。production `run_supervisor()` は引き続きfail-closed。
+- `host_boundary.py` / `host_probe.py`: qualification phaseに限定したP起動・詳細record検証を追加。C↔Sは既存A1 `/2` framingを使い、普通のprobeとfault probe双方で既知P identityを追跡する。停止未確認は `cleanup_unverified` で失敗する。
+- 実行可能なqualification recipeがないケース、`pgid_stop` の `group` / `leader_exit` / `pipe_hold` trigger対応、および全matrixを集約するpassing receipt経路は未完了。`QualificationOutcome.passed` は常にfalseで、成功receiptを発行しない。
+
+## 実物preflight測定
+
+| 項目 | 実測 | 判定 |
 |---|---|---|
-| OS / arch | macOS 15.7.3 / build 24G419 / arm64 | A3の候補OSと一致。これだけではOS適合PASSではない |
-| Python ABI | project venv Python 3.14.6、`sizeof(void*)=8` | 固定LP64の一部だけ確認。runtime closure・loader・採用Python契約は未確認 |
-| sandbox / observer | `/usr/bin/sandbox-exec` と `/usr/sbin/lsof` は存在 | qualificationでは起動せず、採用Tool identity/versionも未確認 |
-| 既定TMPのAF_UNIX path | physical path 56 UTF-8 bytes、固定mapping endpoint 108 bytes | 103-byte上限超過。既定TMPは不適格 |
-| 隔離一時rootの長さ | HOME内mode 0700の一時root 30 bytes、対応endpoint 82 bytes、owner=euid、対象file nlink=1 / mode 0600 | 長さ・一部metadataのみ合格。A0不成立のため「適格layout」とは認定しない。終了後の削除を確認 |
-| 実ACL getter | 固定 `acl_get_fd_np(fd, ACL_TYPE_EXTENDED)` が `NULL`, errno `ENOENT`。固定A0/A1 recipe bytesは44/68 bytes | **BLOCKED**。A3はNULL+ENOENTをA0へ補完することを禁止 |
-| 実xattr列挙 | 固定FD APIが21 bytesを報告。strict parserが未知属性名として拒否 | **BLOCKED**。未知属性を読み飛ばさず、値は読んでいない |
-| ACL/xattr enforcement | 最終採用provider/check profileがなく、qualification runnerも `contract_unsupported` で閉鎖 | 未実測。native getter結果やsynthetic testをOS enforcementの証拠にしていない |
-| socket evidence export | socket handle/lifetimeはlive registryで確認する設計だが、A4 §3.3は永続raw証拠schemaが未定義と明記 | **BLOCKED**。bool/nullや`accepted=true`から証拠を復元していない |
+| OS / architecture | macOS 15.7.3、build 24G419、arm64 | 環境値のみ。OS適合PASSとはしない |
+| Python | project venv Python 3.14.6、pointer size 8 bytes | LP64確認のみ。採用runtime closure未確認 |
+| observer binaries | `/usr/bin/sandbox-exec`、`/usr/sbin/lsof` が存在 | identity/version pinおよび起動は未実施 |
+| ACL recipe | A0 44 bytes、A1 68 bytes。`acl_set_link_np(A1)` は0を返し、getterは68 bytesのA1を返した。`acl_set_link_np(A0)` も0だが、getterは `NULL` / `ENOENT` | **BLOCKED**。A3に従い、NULL+ENOENTをA0と推定しない |
+| xattr | `flistxattr` は21 bytes。`com.apple.provenance` を列挙しstrict parserが未知属性として拒否。scratch fileへの固定setterは0、`fgetxattr` は19 bytes | **BLOCKED**。setter/getter値をsandbox enforcement証拠に転用しない |
+| 短い隔離layout | root 37 bytes、state tmp 41 bytes、mapped socket endpoint 93 bytes。directory owner=euid、mode 0700、同一device | path長・基本metadataのみ適合。A0/xattr条件不成立のため適格layoutではない |
+| AF_UNIX境界 | 103-byte pathname endpointはbind/listen/connect/accept成功。104 bytesはPythonが `AF_UNIX path too long` で拒否（`errno` は `None`） | 測定値のみ。OS errnoを捏造しない |
+| ACL/xattr enforcement | 最終profile/pinがなく、実sandboxでdenyを測っていない | **未実測** |
+| socket永続証拠 | Addendum4 §3.3でraw evidence export/schemaが未定義 | **BLOCKED** |
+| cleanup | 試行用temporary layoutを削除し、終了後に不在を確認 | 一時layout外への書込みなし |
 
-一時ディレクトリは実験中にだけ作成し、Python `TemporaryDirectory` 終了後に不在を確認した。実HOMEの内容、認証情報、Codex実行、provider dispatchには触れていない。ACL/xattr setterは、A0取得失敗と未知xattrの時点で実行していない。
+この測定は実OS APIの実測であり、合成fixtureやbool/null値で補完していない。ただし、実物qualification runではない。
 
-## 現行コードで確認した経路
+## 採用判断と未実装経路
 
-- **存在:** 閉じたschema validator（`host_policy.py:621`, `741`, `882`, `1000`, `1036`, `1063`, `1131`, `1160`）、approval parser（`host_policy.py:409-462`）、raw bytesとancestorのno-follow検証（`host_policy.py:1397-1535`）。
-- **未実装:** candidate生成、runtime inventory実測生成、独立したproduction locator/manifest pinの登録、approval recordの作成・保存。CLIにもこれらのコマンドはない（`main.py` の現行command群）。
-- **production verifierは fail-closed:** `verify_host_deployment()` はsynthetic locatorだけを受ける（`host_policy.py:2208-2211`）。その結果を常にsynthetic/non-readyとして発行し、固定blockerを残す（`host_policy.py:2437-2483`）。
-- **全ancestor検査は未完成:** directory/fileのowner、mode、identity、no-followは検査するが、ACL/xattr enforcementとancestor ACL状態は照合しない（`host_policy.py:1415-1435`, `1538-1582`）。
-- **qualification経路は閉鎖:** `run_supervisor()` は `contract_unsupported` を返す（`host_supervisor.py:3236-3243`）。`host_probe.is_probe_eligible()` もproduction-ready verifier-issued deployment以外を拒否する（`host_probe.py:20-30`）。
-- **socket永続証拠:** A4で現在のschemaではsocket handleの完全なraw evidence exportを定義していないと明記されている（`BOUNDARY_STAGE2_DESIGN_ADDENDUM4_20261207.md:147-159`）。
+**不採用。** pin / trust manifest / approval recordは存在せず、hashを自動再計算して期待値へ昇格させていない。理由:
 
-## 採用判断
+1. A0取得が `NULL+ENOENT` で、未知の `com.apple.provenance` xattrもある。
+2. 最終profileによる実ACL/xattr拒否を測っていない。
+3. socket永続証拠の全件export・独立照合schemaが未定義。
+4. candidate/source/runtime inventoryの生成、最終deployment/trust manifest作成、approval作成・保存が未実装。approvalの固定trusted path/config keyも未決定。
+5. qualification matrixに未versioned recipeと未定義triggerが残り、aggregate passing receiptを発行するcontract上の経路がない。
 
-採用条件を満たさないため採用しない。具体的な停止理由:
+### fail-closedで止めた方式判断
 
-1. A3の対象filesystemでACL未設定状態が `NULL+ENOENT`。A3 §4.1/§9に従い、この状態からA0を推測できない。
-2. 新規mode-0600 fileにも未知xattr nameがあり、固定recipeの空xattr初期条件を満たさない。
-3. 既定TMPのsocket pathが上限を超過。短い一時rootはpath長だけ測定できたが、ACL/xattr条件を満たさず、永続的な採用layoutとして残していない。
-4. provider/checkの最終profileで実ACL/xattr拒否を確認できていない。
-5. qualificationのsocket固有証拠を全件export・再照合するschema/経路がない。
-6. production verifier・candidate生成・approval作成/保存・全ancestor ACL検証が揃っていない。
+- **aggregate receipt:** 選択肢は (A) 既存のprivate evidence recordを用いる、writer・validator・completion条件を追補で定義する、(B) S→C completion IPCを追加する、(C) passing receiptを発行せずBLOCKEDを維持する。**推奨: Cを維持し、Aのrecord/schema/writer authorityをAddendumで固定してから実装する。** BはA2の「新しいIPC eventを増やさない」制約と衝突するため選ばない。
+- **approval trust path:** 選択肢は固定されたtrusted absolute config path、または呼出し側任意path。**推奨: trusted configが管理する絶対pathを固定し、`HOME`由来pathや引数だけの信頼を避ける。** config key/pathの採用は未決定。
+- **pgid_stop group/leader_exit/pipe_hold:** trigger・expected FailureCode・証拠条件が不足。**推奨: unsupportedのままspawn前に拒否し、追補でシナリオごとに定義する。** 弱いprofileや別failureへfallbackしない。
+- **native A0/xattr:** A3の条件を満たすprivate filesystem/layoutで再qualifyするか、absence観測契約を設計変更する選択肢がある。**推奨: まず同一API契約の別private filesystemを確認し、設計変更は別承認にする。**
 
-hashを自動再計算して期待値に昇格せず、approvalファイル・locator登録・manifest・pinを作っていない。`ready=false`、production gate closedを維持する。
+## 検証・commit
 
-## 残る方式判断・推奨
+- `tests/test_host_qualification.py` → **42 passed**。
+- impl9対象9ファイルのfocused suite → **529 passed in 17.21s**。
+- `./.venv/bin/python -m pytest -q` → **1521 passed in 95.71s**。
+- 実装phase commit: `c658d7d59e93e68018ff0db46791f728910a070b` (`feat(retryloom): add fail-closed qualification driver`)。
+- 本報告は実装commit後に別phaseでcommit。pushなし。
 
-- **ACL未設定表現:** A3は本版の受入条件を「非NULL A0を取得できる環境」に固定し、それ以外は拒否する。候補は (A) 同じOS/API契約を満たす別のprivate filesystem/layoutで再qualifyする、(B) A0 absence用の別観測API/ABIを新設計する。**推奨: まずAを別qualificationで調べ、成立しなければBLOCKEDを維持。BはA3の契約変更なので、この実装ランでは行わない。**
-- **socket証拠:** (A) 新たな閉じたsocket observation recordとexport/照合契約を設計する、(B) 永続採用を拒否し続ける。**推奨: A4が明記した未解決を所有者承認の追補で閉じるまでB。** 現行bool/nullは代替不可。
-- **qualification経路:** schema、固定operation matrix、実物条件を変えずにqualification-only driverを有効化するには、専用入口と保存証拠の責務を確定する必要がある。今回確認した現在の `run_supervisor()` は明示的に閉鎖されているため、productionのauth/dispatch境界を迂回するdriverは追加していない。
-
-## 変更・検証・commit
-
-- 実装コードとtestは変更なし。既存のproduction fail-closed条件を取り除くと、未適格のartifactを実行権限へ昇格させるため。
-- 対象テスト: `tests/test_host_deployment_pin.py`, `tests/test_host_policy.py`, `tests/test_host_probe.py`, `tests/test_host_boundary.py`, `tests/test_host_supervisor_ipc.py` → **278 passed**。
-- 全suite: `./.venv/bin/python -m pytest -q` → **1479 passed in 82.64s**。
-- 実装Phase commitなし（qualification blocked）。報告commit: `32729a9319b0254c0f1427a18489fa18d5ed946d`。この後のcommitは報告hash記録のみ。
-- `replay --execute` / `--host-auth`、provider dispatch、認証値参照・転送、課金、push、既存データ削除は0。
+`replay --execute` / `--host-auth`、provider dispatch、認証値の参照・転送、課金、push、原本削除・上書きはいずれも0。
 
 ## 残件
 
 - 段1受入: **BLOCKED**。
 - Step 5: **BLOCKED**。
 - release / production gate: **BLOCKED**、`ready=false`。
-- 実 qualification adoption後のlive replay: **未実施・別工程**。本作業では許可範囲外のまま。
+- pin / trust manifest / approval adoption: **未実施**。
+- 実qualification・adoption後のlive replay: **未実施、別工程**。
