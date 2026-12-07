@@ -30,10 +30,11 @@ host transport・Runner・Engineを結ぶ一方向共有fatal latch、dispatch�
 
 ## 検証
 
-- `./.venv/bin/python -m pytest tests/test_host_probe.py` → **60 passed in 0.13s**。
-- `./.venv/bin/python -m pytest` → **1264 passed in 142.76s**。
-- 最初の対象テスト実行は `host_probe.py:418-421` の `xattrs_sha256` 内で `IndentationError` を検出した。条件本体の欠落を修正し、対象テストと全suiteを再実行して上記結果を得た。
-- これらは合成テスト結果であり、macOSのACL/xattr enforcement、OS資格、実配備資格を示さない。native APIの実物実行、canary作成、metadata変更、escrow移動、dispatch、live replay、provider実走はしていない。
+- `./.venv/bin/python -m pytest tests/test_host_probe.py` → **60 passed in 0.16s**。
+- `./.venv/bin/python -m pytest` → **1264 passed in 142.38s**。
+- `lsp diagnostics` → `host_probe.py` はエラー0件。`tests/test_host_probe.py` には今回編集していない行52、96〜97にPyrightエラー4件が残る。
+- 最初の対象テスト実行は `host_probe.py:418-421` の `xattrs_sha256` 内で `IndentationError` を検出した。条件本体の欠落を修正し、対象テストと全suiteを最終コード変更後に再実行して上記結果を得た。
+- テストは合成fixtureと偽native関数を使う。macOSのACL/xattr enforcement、OS資格、実配備資格を示さない。native APIの実物実行、canary作成、metadata変更、escrow移動、dispatch、live replay、provider実走はしていない。
 
 ## 安全状態・未達
 
