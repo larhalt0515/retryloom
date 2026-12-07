@@ -1580,11 +1580,13 @@ def test_child_cancel_variants_stop_at_synthetic_deadline(monkeypatch, variant):
             "variant": variant, "repetition": 1, "deadline_ns": 2,
             "repository": "/repo", "state_root": "/state", "targets": []}
     ticks = iter((1, 2))
+    sleeps = []
     code, events, errors = _run_child(monkeypatch, data, [
         (time, "monotonic_ns", lambda: next(ticks)),
-        (time, "sleep", lambda *_: pytest.fail("deadline already expired")),
+        (time, "sleep", sleeps.append),
     ])
     assert code == 3 and errors == b""
+    assert sleeps == [0.04]
     assert [event["event"] for event in events] == ["begin"]
     assert len(events[0]["payload"]["input_sha256"]) == 64
 

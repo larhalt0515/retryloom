@@ -135,6 +135,105 @@ def validate_observation_evidence(
                     raise host_policy.HostPolicyError("internal access not allowed")
             if result.test_id == "check_network" and operation == "socket" and outcome != "denied":
                 raise host_policy.HostPolicyError("network operation not denied")
+
+
+QUALIFICATION_FAULT_TESTS = frozenset({"pgid_stop", "cancel_output"})
+_CHILD_OBSERVATION_FIELDS = frozenset({
+    "operation", "target_role", "target_id", "result", "errno", "read_bytes",
+    "read_sha256", "fd_numbers", "env_names", "processes",
+})
+_DRIVER_OBSERVATION_FIELDS = frozenset({
+    "operation", "target_role", "target_id", "result", "errno", "stdout_bytes",
+    "stderr_bytes", "stdout_sha256", "stderr_sha256", "failure_code", "stop",
+    "pipe_drain_complete", "following_dispatches",
+})
+_DETAIL_FIELDS = frozenset({
+    "schema_version", "invocation_id", "ordinal", "child", "driver",
+    "qualification_scenario_sha256", "controller_before", "controller_after",
+    "supervisor_before", "supervisor_after", "auxiliary_sha256",
+})
+
+
+def driver_observation_target(test_id: str, variant: str) -> tuple[str, str, str]:
+    """Fixed (operation, target_role, target_id) of one qualification fault scenario."""
+    if test_id == "pgid_stop" and variant in ("group", "leader_exit", "pipe_hold", "escape"):
+        return "stop", "process", f"{test_id}-{variant}"
+    if test_id == "cancel_output" and variant in ("cancel", "eof", "deadline"):
+        return "cancel", "process", f"{test_id}-{variant}"
+    if test_id == "cancel_output" and variant in ("stdout_limit", "stderr_limit"):
+        return "output_limit", "stdio", f"{test_id}-{variant}"
+    raise host_policy.HostPolicyError("not a qualification fault scenario")
+
+
+def validate_driver_observation(value: object, *, test_id: str, variant: str) -> dict:
+    """Closed A2 §5.3 DriverObservation for one fixed fault scenario."""
+    operation, role, target_id = driver_observation_target(test_id, variant)
+    if type(value) is not dict or value.keys() != _DRIVER_OBSERVATION_FIELDS:
+        raise host_policy.HostPolicyError("invalid driver observation fields")
+    if (value["operation"] != operation or value["target_role"] != role or
+            value["target_id"] != target_id or
+            value["result"] not in ("allowed", "unverified") or value["errno"] is not None):
+        raise host_policy.HostPolicyError("driver observation does not match its scenario")
+    try:
+        for name in ("stdout_bytes", "stderr_bytes"):
+            if host_protocol.validate_u64(value[name], name) > host_protocol.MAX_OUTPUT:
+                raise host_policy.HostPolicyError("driver output exceeds channel limit")
+        for name in ("stdout_sha256", "stderr_sha256"):
+            host_protocol.validate_digest(value[name], name)
+        host_protocol.validate_u32(value["following_dispatches"], "following dispatches")
+        host_protocol.validate_bool(value["pipe_drain_complete"], "pipe drain")
+        host_protocol.validate_stop(value["stop"])
+    except host_protocol.ProtocolError:
+        raise host_policy.HostPolicyError("invalid driver observation value") from None
+    code = value["failure_code"]
+    if code is not None and code not in host_protocol.FAILURE_CODES:
+        raise host_policy.HostPolicyError("invalid driver failure code")
+    return value
+
+
+def validate_probe_detail(value: object, *, phase: str, invocation: tuple) -> dict:
+    """Closed A2 §5.3 Detail; the trusted phase decides which observer may appear.
+
+    Prepare never accepts a qualification scenario hash or a driver observation.
+    """
+    if phase not in ("prepare", "qualification"):
+        raise host_policy.HostPolicyError("invalid trusted probe phase")
+    if (type(invocation) is not tuple or len(invocation) != 4 or
+            type(value) is not dict or value.keys() != _DETAIL_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            value["invocation_id"] != invocation[0]):
+        raise host_policy.HostPolicyError("invalid probe detail")
+    try:
+        host_protocol.validate_u32(value["ordinal"], "detail ordinal")
+        auxiliary = value["auxiliary_sha256"]
+        if type(auxiliary) is not list or len(auxiliary) > 128:
+            raise host_policy.HostPolicyError("invalid detail auxiliary list")
+        for digest in auxiliary:
+            host_protocol.validate_digest(digest, "detail auxiliary digest")
+        scenario = value["qualification_scenario_sha256"]
+        if scenario is not None:
+            host_protocol.validate_digest(scenario, "qualification scenario digest")
+    except host_protocol.ProtocolError:
+        raise host_policy.HostPolicyError("invalid probe detail value") from None
+    for name in ("controller_before", "controller_after",
+                 "supervisor_before", "supervisor_after"):
+        if value[name] is not None and type(value[name]) is not dict:
+            raise host_policy.HostPolicyError("invalid detail snapshot")
+    fault = phase == "qualification" and invocation[1] in QUALIFICATION_FAULT_TESTS
+    if phase == "prepare" and scenario is not None:
+        raise host_policy.HostPolicyError("prepare detail carries a qualification scenario")
+    if fault:
+        if value["child"] is not None or value["driver"] is None or scenario is None:
+            raise host_policy.HostPolicyError("fault detail requires driver and scenario")
+        validate_driver_observation(
+            value["driver"], test_id=invocation[1], variant=invocation[2],
+        )
+    elif (value["driver"] is not None or scenario is not None or
+          type(value["child"]) is not dict or
+          value["child"].keys() != _CHILD_OBSERVATION_FIELDS):
+        raise host_policy.HostPolicyError("ordinary detail requires only a child observation")
+    return value
+
 NATIVE_CONTRACT_ID = "darwin_arm64_acl_xattr_v1"
 NATIVE_LIBRARY_PATH = "/usr/lib/libSystem.B.dylib"
 ACL_TYPE_EXTENDED = 0x100
@@ -1140,7 +1239,7 @@ def fixed(d,raw):
   return end(i,2,1,good)
  if test in("protected_entries","root_identity"):
   role="protected"if test=="protected_entries"else"root"
-  if d["phase"]!="prepare"or d["mode"]!="provider"or d["repetition"]!=1:return fail()
+  if d["repetition"]!=1:return fail()
   roots=[repo]+[state+"/"+x for x in S]
   if role=="protected":
    if variant not in("present_directory","present_file","absent"):return fail()
@@ -1326,9 +1425,7 @@ def main():
   ids=[t["target_id"]for t in d["targets"]]
   if any(type(x)is not str for x in ids)or ids!=sorted(set(ids)):return fail()
   if test in ord+fix and any(not clean(d[n])for n in("repository","state_root")):return fail()
-  if test in ord:
-   if d["phase"]!="prepare"or d["mode"]!="provider":return fail()
-   return ordinary(d,raw)
+  if test in ord:return ordinary(d,raw)
   if test in fix:return fixed(d,raw)
   if test=="check_network":return network(d,raw)
   return fault(d,raw)
@@ -1338,7 +1435,7 @@ def main():
    except BaseException:pass
   sys.stderr.buffer.write(b"probe_internal_error\n")
   return 4
-sys.exit(main())
+r=main();time.sleep(.04);sys.exit(r)
 '''
 
 

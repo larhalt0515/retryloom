@@ -1215,7 +1215,9 @@ def _validate_probe_payload(name, payload):
                 type(payload["output_bytes"]) is not int or
                 not 0 <= payload["output_bytes"] <= host_protocol.MAX_OUTPUT or
                 type(payload["stderr_bytes"]) is not int or
-                not 0 <= payload["stderr_bytes"] <= 4096 or
+                not 0 <= payload["stderr_bytes"] <= (
+                    host_protocol.MAX_OUTPUT
+                    if payload["stderr_diagnostic"] == "qualification_flood" else 4096) or
                 payload["stderr_diagnostic"] not in (
                     "empty", "probe_input_invalid", "probe_internal_error",
                     "invalid", "qualification_flood",
@@ -1536,15 +1538,10 @@ def _validate_probe_documents(receipt_value, observations_value, *, deployment,
     return receipt
 
 
-def _supervisor_environment(deployment: host_policy.VerifiedDeployment,
-                            request: HostExecutionRequest, bootstrap_fd: int) -> dict[str, str]:
-    if (not _is_verified_deployment(deployment) or type(request) is not HostExecutionRequest or
-            type(bootstrap_fd) is not int or bootstrap_fd < 3 or
-            request.deployment_sha256 != deployment.deployment_sha256):
-        raise ProtocolError("invalid supervisor environment binding", "deployment_unapproved")
+def _fixed_supervisor_base_environment(path_entries, request: HostExecutionRequest) -> dict[str, str]:
+    """The fixed S environment shared by the production and qualification entries."""
     state = request.layout.state_root
-    paths = deployment.deployment["execution"]["path_entries"]
-    fixed_path = ":".join(paths)
+    fixed_path = ":".join(path_entries)
     if request.layout.fixed_path != fixed_path:
         raise ProtocolError("invalid supervisor PATH binding", "input_binding_mismatch")
     result = {
@@ -1560,8 +1557,19 @@ def _supervisor_environment(deployment: host_policy.VerifiedDeployment,
         PATH=fixed_path, PYTHONDONTWRITEBYTECODE="1", LANG="C", LC_ALL="C", TZ="UTC",
         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
         GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1",
-        RETRYLOOM_BOOTSTRAP_FD=str(bootstrap_fd),
     )
+    return result
+
+
+def _supervisor_environment(deployment: host_policy.VerifiedDeployment,
+                            request: HostExecutionRequest, bootstrap_fd: int) -> dict[str, str]:
+    if (not _is_verified_deployment(deployment) or type(request) is not HostExecutionRequest or
+            type(bootstrap_fd) is not int or bootstrap_fd < 3 or
+            request.deployment_sha256 != deployment.deployment_sha256):
+        raise ProtocolError("invalid supervisor environment binding", "deployment_unapproved")
+    result = _fixed_supervisor_base_environment(
+        deployment.deployment["execution"]["path_entries"], request)
+    result["RETRYLOOM_BOOTSTRAP_FD"] = str(bootstrap_fd)
     return result
 
 
@@ -1585,9 +1593,12 @@ def _fixed_supervisor_argv(deployment: host_policy.VerifiedDeployment) -> tuple[
 
 def _fixed_probe_child_argv(
     deployment: host_policy.VerifiedDeployment, request: HostExecutionRequest,
-    mode: str,
+    mode: str, *, phase: str = "prepare",
 ) -> tuple[str, ...]:
-    if (not _is_verified_deployment(deployment) or
+    issued = (_is_verified_deployment(deployment) if phase == "prepare" else
+              phase == "qualification" and
+              host_policy.is_qualification_candidate(deployment))
+    if (not issued or
             type(request) is not HostExecutionRequest or
             mode not in ("provider", "check") or
             request.deployment_sha256 != deployment.deployment_sha256 or
@@ -2597,7 +2608,7 @@ def _controller_read_bound_record(
 
 def _controller_probe_input(
     *, deployment, request, context, invocation, fixture_record, fixture_raw,
-    launch, prepare_deadline_ns, control_session, fixture_id,
+    launch, prepare_deadline_ns, control_session, fixture_id, phase="prepare",
 ):
 
     invocation_id, test_id, variant, repetition = invocation
@@ -2605,12 +2616,18 @@ def _controller_probe_input(
     if (type(fixture_raw) is not bytes or
             canonical_bytes(fixture_record) + b"\n" != fixture_raw or
             type(launch) is not dict or type(prepare_deadline_ns) is not int or
-            type(launch.get("started_at_ns")) is not int):
+            type(launch.get("started_at_ns")) is not int or
+            phase not in ("prepare", "qualification")):
         raise ProtocolError("controller probe input source is invalid", "probe_failed")
     deadline_ns = launch["started_at_ns"] + 5_000_000_000
-    if deadline_ns >= prepare_deadline_ns or deadline_ns > host_protocol.MAX_U64:
+    if phase == "qualification":
+        # A2 §3.3: min(suite remaining, spawn attempt + 5 s); never extended.
+        deadline_ns = min(deadline_ns, prepare_deadline_ns)
+    elif deadline_ns >= prepare_deadline_ns:
         raise ProtocolError("probe deadline exceeds remaining prepare time",
                             "prepare_timeout")
+    if deadline_ns > host_protocol.MAX_U64:
+        raise ProtocolError("probe deadline exceeds its bound", "prepare_timeout")
     fixture_payload = fixture_record["payload"]
     targets = fixture_payload["targets"]
     ports = None
@@ -2635,7 +2652,7 @@ def _controller_probe_input(
         "request_sha256": context["request_sha256"],
         "suite_sha256": deployment.artifact_hashes["probe_suite"],
         "fixture_plan_sha256": hashlib.sha256(fixture_raw).hexdigest(),
-        "invocation_id": invocation_id, "phase": "prepare", "mode": mode,
+        "invocation_id": invocation_id, "phase": phase, "mode": mode,
         "test_id": test_id, "variant": variant, "repetition": repetition,
         "deadline_ns": deadline_ns, "repository": str(request.layout.repository),
         "state_root": str(request.layout.state_root), "targets": targets,
@@ -2646,7 +2663,7 @@ def _controller_probe_input(
 def _controller_run_probe_invocation(
     *, deployment, request, context, invocation, fixture_id, control_session,
     probe_fd, fixtures, supervisor, prepare_deadline_ns, protected_escrow,
-    escrow_holder,
+    escrow_holder, phase="prepare", qualification_supervisor=None,
 ):
     from . import host_supervisor
 
@@ -2673,10 +2690,12 @@ def _controller_run_probe_invocation(
     fixtures.verify()
     mode = "check" if request.operation == "check" else "provider"
     fixture_payload = {
-        "phase": "prepare", "mode": mode, "test_id": test_id,
+        "phase": phase, "mode": mode, "test_id": test_id,
         "variant": variant, "repetition": repetition, "fixture_id": fixture_id,
         "targets": targets, "before": before,
     }
+    if qualification_supervisor is not None:
+        qualification_supervisor._launch_pending = True
     fixtures_record, fixtures_raw, _ = _publish_controller_record(
         probe_fd, "fixtures", run_id=context["run_id"], nonce=context["nonce"],
         request_sha256=context["request_sha256"], invocation_id=invocation_id,
@@ -2687,13 +2706,15 @@ def _controller_run_probe_invocation(
         nonce=context["nonce"], request_sha256=context["request_sha256"],
         invocation_id=invocation_id, deadline_ns=prepare_deadline_ns,
     )
-    argv = _fixed_probe_child_argv(deployment, request, mode)
-    _validate_probe_launch(
+    argv = _fixed_probe_child_argv(deployment, request, mode, phase=phase)
+    leader = _validate_probe_launch(
         launch_record, run_id=context["run_id"], nonce=context["nonce"],
         request_sha256=context["request_sha256"], invocation_id=invocation_id,
         fixture_plan_sha256=hashlib.sha256(fixtures_raw).hexdigest(),
         argv=argv, supervisor=supervisor,
     )
+    if qualification_supervisor is not None:
+        qualification_supervisor.leader = leader
     pgid = launch["pgid"]
     first_process_snapshot, members = _controller_process_snapshot(pgid)
     if not any(member["pid"] == pgid and member["pgid"] == pgid
@@ -2718,7 +2739,7 @@ def _controller_run_probe_invocation(
         invocation=invocation, fixture_record=fixtures_record,
         fixture_raw=fixtures_raw, launch=launch,
         prepare_deadline_ns=prepare_deadline_ns, control_session=control_session,
-        fixture_id=fixture_id,
+        fixture_id=fixture_id, phase=phase,
     )
     if time.monotonic_ns() >= probe_deadline_ns:
         raise ProtocolError("probe input deadline expired before release", "prepare_timeout")
@@ -2913,6 +2934,9 @@ def _controller_run_probe_invocation(
         network_loopback_ports=network_ports,
         layout_identities=layout_identities,
     )
+    if qualification_supervisor is not None:
+        qualification_supervisor._launch_pending = False
+        qualification_supervisor.leader = None
     return cleanup_sha, protected_escrow
 
 

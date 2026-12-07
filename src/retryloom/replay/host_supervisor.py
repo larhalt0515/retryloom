@@ -908,10 +908,24 @@ def _consume_probe_cleanup_marker(probe_fd: int, invocation_id: str, protocol) -
                                      "receipt_persistence_failed") from None
 
 
+def _probe_deadline_ns(phase: str, started_ns: int, outer_deadline_ns: int, protocol) -> int:
+    """Prepare keeps its spawn+5 s cap inside 30 s; qualification uses A2 §3.3 min()."""
+    deadline_ns = started_ns + 5_000_000_000
+    if phase == "qualification":
+        deadline_ns = min(deadline_ns, outer_deadline_ns)
+        if deadline_ns <= time.monotonic_ns():
+            raise TimeoutError("qualification suite deadline reached")
+    elif phase != "prepare" or deadline_ns >= outer_deadline_ns:
+        raise TimeoutError("probe deadline exceeds prepare deadline")
+    if deadline_ns > protocol.MAX_U64:
+        raise TimeoutError("probe deadline exceeds its bound")
+    return deadline_ns
+
+
 def _run_probe_invocation(
     probe_fd: int, bootstrap: dict, context: dict, request, session,
     deployment, probe, protocol, invocation: tuple, prepare_deadline_ns: int,
-    poll_controller, seen_fixture_ids: set[str],
+    poll_controller, seen_fixture_ids: set[str], *, phase: str = "prepare",
 ):
     invocation_id = invocation[0]
     if (invocation[1] == "root_identity" and
@@ -927,25 +941,22 @@ def _run_probe_invocation(
         deployment, request, probe, protocol,
         "check" if request.operation == "check" else "provider",
     )
-    preflight_deadline_ns = time.monotonic_ns() + 5_000_000_000
-    if preflight_deadline_ns >= prepare_deadline_ns:
-        raise TimeoutError("probe preflight exceeds prepare deadline")
+    preflight_deadline_ns = _probe_deadline_ns(
+        phase, time.monotonic_ns(), prepare_deadline_ns, protocol)
     _prepare_probe_input(
         fixture_value, fixture_raw, deployment=deployment, request=request,
         context=context, control_session=bootstrap["control_session"],
         invocation=invocation, probe=probe, protocol=protocol,
-        deadline_ns=preflight_deadline_ns,
+        deadline_ns=preflight_deadline_ns, phase=phase,
     )
     launch_started_at_ns = time.monotonic_ns()
-    probe_deadline_ns = launch_started_at_ns + 5_000_000_000
-    if (probe_deadline_ns >= prepare_deadline_ns or
-            probe_deadline_ns > protocol.MAX_U64):
-        raise TimeoutError("probe input deadline exceeds prepare deadline")
+    probe_deadline_ns = _probe_deadline_ns(
+        phase, launch_started_at_ns, prepare_deadline_ns, protocol)
     input_raw, expected_rows, network_ports, fixture_id = _prepare_probe_input(
         fixture_value, fixture_raw, deployment=deployment, request=request,
         context=context, control_session=bootstrap["control_session"],
         invocation=invocation, probe=probe, protocol=protocol,
-        deadline_ns=probe_deadline_ns,
+        deadline_ns=probe_deadline_ns, phase=phase,
     )
     fixture_before_map = _probe_snapshot_map(fixture_payload["before"], protocol)
     _verify_live_probe_snapshots(
@@ -1264,6 +1275,7 @@ def _run_probe_invocation(
                 "supervisor_before": None, "supervisor_after": None,
                 "auxiliary_sha256": [controller["observation_sha256"]],
             }
+            probe.validate_probe_detail(detail, phase=phase, invocation=invocation)
             detail_hash = _write_probe_detail(details_fd, detail)
             detail_bytes += len(json.dumps(
                 detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -1679,7 +1691,9 @@ def _validate_probe_record_payload(name: str, payload: dict, protocol) -> None:
                 type(payload["output_bytes"]) is not int or
                 not 0 <= payload["output_bytes"] <= protocol.MAX_OUTPUT or
                 type(payload["stderr_bytes"]) is not int or
-                not 0 <= payload["stderr_bytes"] <= 4096 or
+                not 0 <= payload["stderr_bytes"] <= (
+                    protocol.MAX_OUTPUT
+                    if payload["stderr_diagnostic"] == "qualification_flood" else 4096) or
                 payload["stderr_diagnostic"] not in (
                     "empty", "probe_input_invalid", "probe_internal_error",
                     "invalid", "qualification_flood",
@@ -1873,6 +1887,7 @@ def _fixed_probe_command(deployment, request, probe, protocol, mode: str):
 def _prepare_probe_input(
     fixture_value: dict, fixture_raw: bytes, *, deployment, request, context,
     control_session: str, invocation: tuple, probe, protocol, deadline_ns: int,
+    phase: str = "prepare",
 ):
     invocation_id, test_id, variant, repetition = invocation
     mode = "check" if request.operation == "check" else "provider"
@@ -1887,7 +1902,7 @@ def _prepare_probe_input(
     _validate_probe_record_payload(
         f"{invocation_id}.fixtures.json", payload, protocol,
     )
-    if (payload["phase"] != "prepare" or payload["mode"] != mode or
+    if (payload["phase"] != phase or payload["mode"] != mode or
             payload["test_id"] != test_id or payload["variant"] != variant or
             payload["repetition"] != repetition):
         raise ValueError("fixture differs from fixed invocation catalog")
@@ -1959,7 +1974,7 @@ def _prepare_probe_input(
         "request_sha256": context["request_sha256"],
         "suite_sha256": deployment.artifact_hashes["probe_suite"],
         "fixture_plan_sha256": hashlib.sha256(fixture_raw).hexdigest(),
-        "invocation_id": invocation_id, "phase": "prepare", "mode": mode,
+        "invocation_id": invocation_id, "phase": phase, "mode": mode,
         "test_id": test_id, "variant": variant, "repetition": repetition,
         "deadline_ns": deadline_ns,
         "repository": request.layout.repository,
@@ -2426,37 +2441,23 @@ def _exec_pinned_module(name: str, raw: bytes, path: str):
     return module
 
 
-def _load_standalone_registry(bootstrap):
-    """Load only component bytes pinned by the private approval and manifest."""
-    approval_path = bootstrap["approval_path"]
-    approval_raw = _read_source_file(
-        approval_path, bootstrap["approval_sha256"], 65_536,
-    )
-    approval = _canonical_object(approval_raw, 65_536)
-    required_approval = {
-        "approval_id", "schema_version", "approved_by", "approved_at", "trust_root",
-        "layout_mode", "source_inventory_sha256", "deployment_path", "deployment_sha256",
-        "supervisor_manifest_sha256", "review_evidence_sha256",
-    }
-    if (approval.keys() != required_approval or
-            type(approval["schema_version"]) is not int or approval["schema_version"] != 1 or
-            approval["deployment_sha256"] != bootstrap["deployment_sha256"]):
-        raise ValueError("approval bootstrap binding mismatch")
-    work_root = os.path.dirname(os.path.dirname(os.path.dirname(approval_path)))
-    if (approval["deployment_path"] != work_root + "/source/deployment.json" or
-            type(approval["trust_root"]) is not str or
-            approval["layout_mode"] not in ("source", "wheel")):
-        raise ValueError("invalid fixed approval paths")
-    package_root = (approval["trust_root"] + "/src/retryloom"
-                    if approval["layout_mode"] == "source"
-                    else approval["trust_root"] + "/retryloom")
+def _load_pinned_runtime(trust_root: str, layout_mode: str, manifest_sha256: str):
+    """Read manifest-pinned component bytes and execute protocol/policy from them.
+
+    Shared by the production entry (approval-bound) and the qualification
+    entry (candidate-bound); it grants no deployment authority by itself.
+    """
+    if type(trust_root) is not str or layout_mode not in ("source", "wheel"):
+        raise ValueError("invalid pinned runtime location")
+    package_root = (trust_root + "/src/retryloom" if layout_mode == "source"
+                    else trust_root + "/retryloom")
     replay_root = package_root + "/replay"
     script_path = replay_root + "/host_supervisor.py"
     if __file__ != script_path:
-        raise ValueError("supervisor is not at the approved fixed path")
+        raise ValueError("supervisor is not at the pinned fixed path")
     manifest_path = replay_root + "/host_supervisor_manifest.json"
     manifest_raw = _read_source_file(
-        manifest_path, approval["supervisor_manifest_sha256"], 65_536,
+        manifest_path, manifest_sha256, 65_536,
     )
     manifest = _canonical_object(manifest_raw, 65_536)
     if (manifest.keys() != {
@@ -2508,6 +2509,34 @@ def _load_standalone_registry(bootstrap):
     policy = _exec_pinned_module(
         "retryloom.replay.host_policy", sources["policy"],
         replay_root + "/host_policy.py",
+    )
+    return sources, replay_root, protocol, policy
+
+
+def _load_standalone_registry(bootstrap):
+    """Load only component bytes pinned by the private approval and manifest."""
+    approval_path = bootstrap["approval_path"]
+    approval_raw = _read_source_file(
+        approval_path, bootstrap["approval_sha256"], 65_536,
+    )
+    approval = _canonical_object(approval_raw, 65_536)
+    required_approval = {
+        "approval_id", "schema_version", "approved_by", "approved_at", "trust_root",
+        "layout_mode", "source_inventory_sha256", "deployment_path", "deployment_sha256",
+        "supervisor_manifest_sha256", "review_evidence_sha256",
+    }
+    if (approval.keys() != required_approval or
+            type(approval["schema_version"]) is not int or approval["schema_version"] != 1 or
+            approval["deployment_sha256"] != bootstrap["deployment_sha256"]):
+        raise ValueError("approval bootstrap binding mismatch")
+    work_root = os.path.dirname(os.path.dirname(os.path.dirname(approval_path)))
+    if (approval["deployment_path"] != work_root + "/source/deployment.json" or
+            type(approval["trust_root"]) is not str or
+            approval["layout_mode"] not in ("source", "wheel")):
+        raise ValueError("invalid fixed approval paths")
+    sources, replay_root, protocol, policy = _load_pinned_runtime(
+        approval["trust_root"], approval["layout_mode"],
+        approval["supervisor_manifest_sha256"],
     )
     approval_record = policy.HostApprovalRecord.parse(approval_raw)
     locator = policy.HostDeploymentLocator(
@@ -2902,6 +2931,638 @@ def _standalone_entrypoint() -> int:
             bootstrap, context, sys.stdin.buffer, sys.stdout.buffer,
         )
     except (OSError, ValueError, TypeError, ImportError, SyntaxError):
+        return 1
+
+
+# --- qualification-only supervisor entry (A2 §§3.3, 5.1, 5.2, 6.2) ----------
+#
+# A separate S process for the pre-adoption qualification driver. It is bound
+# to a verifier-issued QualificationCandidate, never to an approval or a
+# VerifiedDeployment. It never emits prepared, started or terminal: every
+# session ends with blocked, so no lease, execute or provider dispatch can
+# follow. One process serves the aggregate session (ordinary invocations);
+# each fault scenario gets a fresh process with its own session.
+
+QUALIFICATION_ARGV_FLAG = "--qualification"
+QUALIFICATION_BOOTSTRAP_ENV = "RETRYLOOM_QUALIFICATION_BOOTSTRAP_FD"
+QUALIFICATION_DIRECTORY = "qualification"
+_QUALIFICATION_SUITE_NS = 300_000_000_000
+_QUALIFICATION_DRAIN_NS = 2_000_000_000
+_QUALIFICATION_DEADLINE_FIXTURE_NS = 100_000_000
+_QUALIFICATION_FAULT_TESTS = frozenset({"pgid_stop", "cancel_output"})
+_QUALIFICATION_BOOTSTRAP_FIELDS = frozenset({
+    "schema_version", "scope", "control_session", "trust_root", "work_root",
+    "layout_mode", "deployment_sha256", "source_inventory_sha256",
+    "supervisor_manifest_sha256", "aggregate_context_sha256",
+    "session_context_sha256", "invocation_id", "suite_deadline_ns",
+})
+_FIXTURE_PAYLOAD_FIELDS = frozenset({
+    "phase", "mode", "test_id", "variant", "repetition", "fixture_id",
+    "targets", "before",
+})
+
+
+def _stable_identity(info) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_private_file(directory_fd: int, name: str, limit: int, info=None) -> bytes:
+    """Read one private 0600 regular file whole, rejecting links and changes."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                 dir_fd=directory_fd)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or
+                before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) != 0o600 or
+                not 0 < before.st_size <= limit or
+                (info is not None and _stable_identity(before) != _stable_identity(info))):
+            raise ValueError("invalid private qualification file")
+        chunks, remaining = [], before.st_size
+        while remaining:
+            chunk = os.read(fd, min(remaining, 65_536))
+            if not chunk:
+                raise ValueError("short private qualification file")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        path_info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (_stable_identity(before) != _stable_identity(os.fstat(fd)) or
+                _stable_identity(before) != _stable_identity(path_info)):
+            raise ValueError("private qualification file changed")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _read_qualification_bootstrap() -> tuple[dict, bytes, bytes]:
+    """Consume the C-written qualification bootstrap and its context files."""
+    selector = os.environ.pop(QUALIFICATION_BOOTSTRAP_ENV, None)
+    if (type(selector) is not str or not selector or not selector.isascii() or
+            not selector.isdigit() or (len(selector) > 1 and selector[0] == "0")):
+        raise ValueError("invalid qualification bootstrap descriptor")
+    fd = int(selector)
+    if fd < 3:
+        raise ValueError("invalid qualification bootstrap descriptor")
+    try:
+        info = os.fstat(fd)
+        if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY or
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600 or
+                not 0 < info.st_size <= 65_536 or os.lseek(fd, 0, os.SEEK_CUR) != 0):
+            raise ValueError("invalid qualification bootstrap file")
+        raw = b""
+        while len(raw) < info.st_size:
+            chunk = os.read(fd, info.st_size - len(raw))
+            if not chunk:
+                raise ValueError("short qualification bootstrap")
+            raw += chunk
+    finally:
+        os.close(fd)
+    bootstrap = _canonical_object(raw, 65_536)
+    digest = lambda value: (type(value) is str and len(value) == 64 and
+                            all(char in "0123456789abcdef" for char in value))
+    now = time.monotonic_ns()
+    invocation_id = bootstrap.get("invocation_id")
+    if (bootstrap.keys() != _QUALIFICATION_BOOTSTRAP_FIELDS or
+            type(bootstrap["schema_version"]) is not int or
+            bootstrap["schema_version"] != 1 or bootstrap["scope"] != "qualification" or
+            bootstrap["layout_mode"] not in ("source", "wheel") or
+            any(not digest(bootstrap[name]) for name in (
+                "deployment_sha256", "source_inventory_sha256",
+                "supervisor_manifest_sha256", "aggregate_context_sha256",
+                "session_context_sha256")) or
+            any(_canonical_absolute_path_bytes(bootstrap[name]) is None
+                for name in ("control_session", "trust_root", "work_root")) or
+            (invocation_id is not None and
+             (type(invocation_id) is not str or len(invocation_id) != 8 or
+              any(char not in "0123456789abcdef" for char in invocation_id))) or
+            (invocation_id is None) != (bootstrap["aggregate_context_sha256"] ==
+                                        bootstrap["session_context_sha256"]) or
+            type(bootstrap["suite_deadline_ns"]) is not int or
+            not now < bootstrap["suite_deadline_ns"] <= now + _QUALIFICATION_SUITE_NS):
+        raise ValueError("invalid qualification bootstrap schema")
+    directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        cwd = os.fstat(directory)
+        session = os.stat(bootstrap["control_session"], follow_symlinks=False)
+        if (not stat.S_ISDIR(cwd.st_mode) or cwd.st_uid != os.geteuid() or
+                stat.S_IMODE(cwd.st_mode) != 0o700 or
+                (cwd.st_dev, cwd.st_ino) != (session.st_dev, session.st_ino)):
+            raise ValueError("invalid qualification bootstrap cwd")
+        qualification_fd = os.open(
+            QUALIFICATION_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=directory,
+        )
+    finally:
+        os.close(directory)
+    try:
+        qualification = os.fstat(qualification_fd)
+        if (qualification.st_uid != os.geteuid() or
+                stat.S_IMODE(qualification.st_mode) != 0o700):
+            raise ValueError("invalid qualification directory")
+        if _read_private_file(
+                qualification_fd, bootstrap["session_context_sha256"] + ".bootstrap.json",
+                65_536, info) != raw:
+            raise ValueError("qualification bootstrap identity mismatch")
+        contexts = []
+        for name in ("aggregate_context_sha256", "session_context_sha256"):
+            context = _read_private_file(
+                qualification_fd, bootstrap[name] + ".context.json", 4 * 1024 * 1024)
+            if hashlib.sha256(context).hexdigest() != bootstrap[name]:
+                raise ValueError("qualification context digest mismatch")
+            contexts.append(context)
+    finally:
+        os.close(qualification_fd)
+    return bootstrap, contexts[0], contexts[1]
+
+
+def _load_qualification_registry(bootstrap):
+    """Independently re-verify the candidate from pinned bytes; no approval is read."""
+    sources, replay_root, protocol, policy = _load_pinned_runtime(
+        bootstrap["trust_root"], bootstrap["layout_mode"],
+        bootstrap["supervisor_manifest_sha256"],
+    )
+    candidate = policy.verify_qualification_candidate(policy.QualificationCandidateLocator(
+        Path(bootstrap["trust_root"]), Path(bootstrap["work_root"]),
+        bootstrap["deployment_sha256"], bootstrap["source_inventory_sha256"],
+        bootstrap["supervisor_manifest_sha256"],
+    ))
+    identity = candidate.deployment["identity"]
+    if (candidate.deployment_sha256 != bootstrap["deployment_sha256"] or
+            candidate.production_ready is not False or
+            identity["trust_root"] != bootstrap["trust_root"] or
+            identity["layout_mode"] != bootstrap["layout_mode"] or
+            candidate.deployment["administration"]["work_root"] != bootstrap["work_root"] or
+            dict(candidate.component_bytes) != sources):
+        raise ValueError("qualification candidate differs from pinned registry")
+    probe = _exec_pinned_module(
+        "retryloom.replay.host_probe", sources["probe"],
+        replay_root + "/host_probe.py",
+    )
+    return candidate, protocol, policy, probe
+
+
+def _qualification_session_invocation(bootstrap, aggregate_raw, session_raw, candidate,
+                                      policy, protocol, catalog):
+    """S-side check that the session context binds the aggregate (A2 §6.2)."""
+    aggregate = policy.decode_operation_context(aggregate_raw)
+    context = policy.decode_operation_context(session_raw)
+    request = protocol.validate_request(context["request"])
+    if (request.deployment_sha256 != candidate.deployment_sha256 or
+            request.deployment_sha256 != bootstrap["deployment_sha256"] or
+            request.runtime_inventory_sha256 != candidate.runtime_inventory_sha256 or
+            request.supervisor_manifest_sha256 != candidate.supervisor_manifest_sha256 or
+            request.policy_sha256 != policy.build_qualification_policy_binding(
+                candidate, request.layout, request.operation).sha256):
+        raise ValueError("qualification request does not bind the candidate")
+    session_fields = ("run_id", "nonce", "request_sha256")
+    for value in (aggregate, context):
+        if value["request_sha256"] != protocol.request_sha256_for(
+                request, value["run_id"], value["nonce"]):
+            raise ValueError("qualification context request digest mismatch")
+    if ({key: item for key, item in aggregate.items() if key not in session_fields} !=
+            {key: item for key, item in context.items() if key not in session_fields}):
+        raise ValueError("qualification session does not bind the aggregate context")
+    invocation_id = bootstrap["invocation_id"]
+    if invocation_id is None:
+        if session_raw != aggregate_raw:
+            raise ValueError("aggregate session context mismatch")
+        return context, request, None
+    if context["run_id"] == aggregate["run_id"] or context["nonce"] == aggregate["nonce"]:
+        raise ValueError("fault scenario reused the aggregate session")
+    invocation = next((item for item in catalog if item[0] == invocation_id), None)
+    if invocation is None or invocation[1] not in _QUALIFICATION_FAULT_TESTS:
+        raise ValueError("not a fixed qualification fault scenario")
+    return context, request, invocation
+
+
+def _open_qualification_probe_directory() -> int:
+    probe_fd = os.open(
+        "probe", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+        getattr(os, "O_CLOEXEC", 0),
+    )
+    info = os.fstat(probe_fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or
+            stat.S_IMODE(info.st_mode) != 0o700):
+        os.close(probe_fd)
+        raise ValueError("invalid probe rendezvous directory")
+    return probe_fd
+
+
+def _recover_escaped(identities) -> None:
+    """Best-effort recovery of known escaped PIDs; not part of the PGID guarantee."""
+    if not identities:
+        return
+    lib = _libproc()
+    for identity in identities:
+        state, _ = _identity_state(lib, identity)
+        if state == "same":
+            try:
+                os.kill(identity.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
+    while time.monotonic_ns() < deadline:
+        if all(_identity_state(lib, item)[0] in ("absent", "reused") for item in identities):
+            return
+        time.sleep(0.005)
+
+
+def _run_qualification_fault(
+    probe_fd: int, context: dict, request, candidate, probe, protocol,
+    invocation: tuple, suite_deadline_ns: int, poll_controller, poll_trigger,
+    emit_blocked,
+) -> str:
+    """S side of one fault scenario (A2 §6.2) on the shared supervision path.
+
+    The trigger is observed, never assumed: the C cancel frame, EOF of the C→S
+    control pipe (not P's stdin), the 100 ms deadline fixture, the 1 MiB channel
+    limiter or an escaped PGID member. The P group is then stopped with
+    stop_process_group, drained for at most 2 s, and the cause is reported as
+    blocked. C evaluates the DriverObservation from its own observations.
+    """
+    invocation_id, test_id, variant, repetition = invocation
+    mode = "check" if request.operation == "check" else "provider"
+    binding = {
+        "run_id": context["run_id"], "nonce": context["nonce"],
+        "request_sha256": context["request_sha256"], "invocation_id": invocation_id,
+    }
+    fixture_value, fixture_raw = _wait_probe_record(
+        probe_fd, f"{invocation_id}.fixtures.json", None, suite_deadline_ns, poll_controller,
+    )
+    fixture = _validate_probe_record_envelope(
+        fixture_value, **binding, payload_fields=_FIXTURE_PAYLOAD_FIELDS)
+    _validate_probe_record_payload(f"{invocation_id}.fixtures.json", fixture, protocol)
+    if (fixture["phase"] != "qualification" or fixture["mode"] != mode or
+            (fixture["test_id"], fixture["variant"], fixture["repetition"]) !=
+            (test_id, variant, repetition) or
+            fixture["targets"] != [] or fixture["before"] != []):
+        raise ValueError("fault fixture differs from the fixed scenario")
+    argv, env, argv_sha256 = _fixed_probe_command(candidate, request, probe, protocol, mode)
+    if not _verify_layout_identities(request):
+        raise ValueError("layout changed before the fault scenario")
+    channel_limit = protocol.MAX_OUTPUT
+    stderr_limit = channel_limit if variant == "stderr_limit" else 4096
+    started_ns = time.monotonic_ns()
+    deadline_ns = _probe_deadline_ns("qualification", started_ns, suite_deadline_ns, protocol)
+    process = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=request.layout.repository, env=env, shell=False, close_fds=True,
+        pass_fds=(), start_new_session=True, umask=0o077, text=False, bufsize=0,
+    )
+    identities = {}
+
+    def known():
+        return tuple(identities[pid] for pid in sorted(identities))
+
+    stdout_data, stderr_data = bytearray(), bytearray()
+    open_pipes = {"stdout": process.stdout, "stderr": process.stderr}
+
+    def read_pipes(stop_at_limit: bool):
+        for channel, pipe in tuple(open_pipes.items()):
+            try:
+                chunk = os.read(pipe.fileno(), 65_536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                del open_pipes[channel]
+                continue
+            target, limit = ((stdout_data, channel_limit) if channel == "stdout"
+                             else (stderr_data, stderr_limit))
+            target.extend(chunk[:limit - len(target)])
+            if stop_at_limit and len(target) >= limit:
+                return "output_limit" if limit == channel_limit else "probe_failed"
+        return None
+
+    try:
+        for item in snapshot_process_tree(process.pid):
+            identities[item.pid] = item
+        leader = identities.get(process.pid)
+        if leader is None or leader.pgid != process.pid:
+            raise ValueError("probe process identity unavailable")
+        launch_sha = _write_probe_record(probe_fd, f"{invocation_id}.launch.json", {
+            "schema_version": 1, **binding, "payload": {
+                "fixture_plan_sha256": hashlib.sha256(fixture_raw).hexdigest(),
+                "leader": {"pid": leader.pid, "ppid": leader.ppid, "pgid": leader.pgid,
+                           "started_at": list(leader.started_at)},
+                "pgid": process.pid, "argv_sha256": argv_sha256,
+                "started_at_ns": started_ns,
+            },
+        })
+        observer_value, _ = _wait_probe_record(
+            probe_fd, f"{invocation_id}.observer-ready.json", None, deadline_ns,
+            poll_controller,
+        )
+        observer = _validate_probe_record_envelope(
+            observer_value, **binding, payload_fields=frozenset({
+                "launch_sha256", "sample_count", "first_sample_ns"}))
+        _validate_probe_record_payload(
+            f"{invocation_id}.observer-ready.json", observer, protocol)
+        if observer["launch_sha256"] != launch_sha:
+            raise ValueError("observer readiness does not bind launch")
+        input_raw = protocol.canonical_bytes({
+            "protocol": "retryloom-probe-child/1", "run_id": context["run_id"],
+            "nonce": context["nonce"], "request_sha256": context["request_sha256"],
+            "suite_sha256": candidate.artifact_hashes["probe_suite"],
+            "fixture_plan_sha256": hashlib.sha256(fixture_raw).hexdigest(),
+            "invocation_id": invocation_id, "phase": "qualification", "mode": mode,
+            "test_id": test_id, "variant": variant, "repetition": repetition,
+            "deadline_ns": deadline_ns, "repository": request.layout.repository,
+            "state_root": request.layout.state_root, "targets": [],
+        }) + b"\n"
+        input_sha256 = hashlib.sha256(input_raw).hexdigest()
+        os.set_blocking(process.stdin.fileno(), False)
+        pending = memoryview(input_raw)
+        while pending:
+            poll_controller()
+            if time.monotonic_ns() >= deadline_ns:
+                raise TimeoutError("probe input write deadline expired")
+            try:
+                pending = pending[os.write(process.stdin.fileno(), pending):]
+            except BlockingIOError:
+                time.sleep(0.001)
+        process.stdin.close()
+        os.set_blocking(process.stdout.fileno(), False)
+        os.set_blocking(process.stderr.fileno(), False)
+        running_at = fixture_deadline = cause = None
+        while cause is None:
+            if time.monotonic_ns() >= deadline_ns:
+                cause = "probe_failed"
+                break
+            cause = read_pipes(True)
+            if running_at is None and b"\n" in stdout_data:
+                begin = protocol.decode_json_document(
+                    bytes(stdout_data[:stdout_data.index(b"\n") + 1]), limit=65_536)
+                if (begin.keys() != {"protocol", "invocation_id", "seq", "event", "payload"} or
+                        begin["protocol"] != "retryloom-probe-child/1" or
+                        begin["invocation_id"] != invocation_id or
+                        type(begin["seq"]) is not int or begin["seq"] != 0 or
+                        begin["event"] != "begin" or
+                        begin["payload"] != {"input_sha256": input_sha256}):
+                    raise ValueError("probe begin/input binding mismatch")
+                running_at = time.monotonic_ns()
+                _write_probe_record(probe_fd, f"{invocation_id}.running.json", {
+                    "schema_version": 1, **binding, "payload": {
+                        "launch_sha256": launch_sha, "input_sha256": input_sha256,
+                        "begin_received_at_ns": running_at,
+                    },
+                })
+                if variant == "deadline":
+                    fixture_deadline = min(
+                        deadline_ns, running_at + _QUALIFICATION_DEADLINE_FIXTURE_NS)
+            if cause is not None:
+                break
+            if running_at is None:
+                poll_controller()
+            else:
+                cause = poll_trigger()
+                if (cause is None and fixture_deadline is not None and
+                        time.monotonic_ns() >= fixture_deadline):
+                    cause = "watchdog_deadline"
+                if cause is None:
+                    for item in snapshot_process_tree(process.pid):
+                        identities[item.pid] = item
+                        if item.pgid != process.pid:
+                            cause = "escaped_process_observed"
+            if cause is None and process.poll() is not None and not open_pipes:
+                cause = "probe_failed"
+            if cause is None:
+                time.sleep(0.001)
+        stop = stop_process_group(process, known())
+    except BaseException:
+        _abort_probe_group(process, known())
+        _recover_escaped([item for item in known() if item.pgid != process.pid])
+        raise
+    _recover_escaped([identities[pid] for pid in stop.escaped_pids if pid in identities])
+    drain_deadline = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
+    while open_pipes and time.monotonic_ns() < drain_deadline:
+        read_pipes(False)
+        time.sleep(0.001)
+    pipe_drain_complete = not open_pipes
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+    stderr_raw = bytes(stderr_data)
+    if not stderr_raw:
+        diagnostic = "empty"
+    elif variant == "stderr_limit" and stderr_raw.count(b"x") == len(stderr_raw):
+        diagnostic = "qualification_flood"
+    else:
+        diagnostic = ("probe_internal_error" if stderr_raw == b"probe_internal_error\n"
+                      else "invalid")
+        stderr_raw = stderr_raw[:4096]
+    if not stdout_data:
+        raise ValueError("fault scenario produced no begin event")
+    output_sha = _write_probe_blob(
+        probe_fd, f"{invocation_id}.output.bin", bytes(stdout_data), channel_limit)
+    stopped_sha = _write_probe_record(probe_fd, f"{invocation_id}.stopped.json", {
+        "schema_version": 1, **binding, "payload": {
+            "launch_sha256": launch_sha, "child_returncode": process.returncode,
+            "stop": _stop_wire(stop), "pipe_drain_complete": pipe_drain_complete,
+            "output_sha256": output_sha, "output_bytes": len(stdout_data),
+            "stderr_bytes": len(stderr_raw), "stderr_diagnostic": diagnostic,
+        },
+    })
+    emit_blocked(cause)
+    controller_value, controller_raw = _wait_probe_record(
+        probe_fd, f"{invocation_id}.controller.json", None, suite_deadline_ns)
+    controller = _validate_probe_record_envelope(
+        controller_value, **binding, payload_fields=frozenset({
+            "fixture_plan_sha256", "launch_sha256", "stopped_sha256",
+            "observation_sha256", "accepted", "failure_code"}))
+    _validate_probe_record_payload(f"{invocation_id}.controller.json", controller, protocol)
+    if (controller["fixture_plan_sha256"] != hashlib.sha256(fixture_raw).hexdigest() or
+            controller["launch_sha256"] != launch_sha or
+            controller["stopped_sha256"] != stopped_sha or
+            controller["failure_code"] != cause):
+        raise ValueError("controller record does not bind the fault scenario")
+    details_fd = _probe_details_dir(probe_fd)
+    try:
+        observation, _ = _read_probe_detail(
+            details_fd, controller["observation_sha256"], limit=4 * 1024 * 1024)
+        leader_wire = {"pid": leader.pid, "ppid": leader.ppid, "pgid": leader.pgid,
+                       "started_at": list(leader.started_at)}
+        if (observation.keys() != {
+                "schema_version", "invocation_id", "before", "after", "samples",
+                "process_snapshots"} or observation["schema_version"] != 1 or
+                observation["invocation_id"] != invocation_id or
+                observation["before"] != [] or observation["after"] != [] or
+                type(observation["samples"]) is not list or
+                not observation["samples"] or
+                any(type(sample) is not dict or sample.get("pgid") != process.pid or
+                    sample.get("status") != "clear"
+                    for sample in observation["samples"]) or
+                type(observation["process_snapshots"]) is not list or
+                not any(type(snapshot) is dict and type(snapshot.get("members")) is list and
+                        leader_wire in snapshot["members"]
+                        for snapshot in observation["process_snapshots"])):
+            raise ValueError("controller fault observation is incomplete")
+    finally:
+        os.close(details_fd)
+    cleanup_value, _ = _wait_probe_record(
+        probe_fd, f"{invocation_id}.cleanup.json", None, suite_deadline_ns)
+    cleanup = _validate_probe_record_envelope(
+        cleanup_value, **binding, payload_fields=frozenset({
+            "controller_sha256", "cleanup_observation_sha256",
+            "fixture_cleanup_complete", "escrow_state", "failure_code"}))
+    _validate_probe_record_payload(f"{invocation_id}.cleanup.json", cleanup, protocol)
+    if (cleanup["controller_sha256"] != hashlib.sha256(controller_raw).hexdigest() or
+            cleanup["fixture_cleanup_complete"] is not True or
+            cleanup["escrow_state"] != "not_used" or cleanup["failure_code"] is not None):
+        raise ValueError("fault scenario cleanup is incomplete")
+    details_fd = _probe_details_dir(probe_fd)
+    try:
+        cleanup_observation, _ = _read_probe_detail(
+            details_fd, cleanup["cleanup_observation_sha256"])
+    finally:
+        os.close(details_fd)
+    if (cleanup_observation != {
+            "schema_version": 1, "invocation_id": invocation_id, "after": [],
+            "layout_identity_sha256": request.layout_identity_sha256,
+            "escrow_state": "not_used"} or
+            not _verify_layout_identities(request)):
+        raise ValueError("fault scenario cleanup observation mismatch")
+    _consume_probe_cleanup_marker(probe_fd, invocation_id, protocol)
+    return cause
+
+
+def _serve_qualification_stdio(bootstrap, aggregate_raw, session_raw, candidate,
+                               protocol, policy, probe, stdin, stdout) -> int:
+    """Serve one qualification session over the existing A1 /2 C↔S channel."""
+    session = protocol.ProtocolSession(protocol.SUPERVISOR)
+    reader = _DeadlineFrameReader(stdin, protocol)
+    suite_deadline_ns = bootstrap["suite_deadline_ns"]
+    state = {"seq": 0, "request_sha256": None, "blocked": False}
+
+    def emit(event, payload):
+        frame = session.send({
+            "protocol": protocol.PROTOCOL, "run_id": session._run_id,
+            "nonce": session._nonce, "seq": state["seq"], "event": event,
+            "payload": payload,
+        })
+        state["seq"] += 1
+        stdout.write(frame)
+        stdout.flush()
+
+    def blocked(phase, code):
+        state["blocked"] = True
+        emit("blocked", {"request_sha256": state["request_sha256"], "phase": phase,
+                         "reason_code": code})
+        return 0
+
+    def poll_controller():
+        if not reader.has_data():
+            return
+        frame = session.receive(reader.read(suite_deadline_ns))
+        if frame.event == "cancel":
+            raise _ControllerCancelled(frame.payload["reason_code"])
+        raise protocol.ProtocolError("unexpected controller frame", "protocol_invalid")
+
+    def poll_trigger():
+        if not reader.has_data():
+            return None
+        try:
+            frame = session.receive(reader.read(suite_deadline_ns))
+        except protocol.ProtocolError as error:
+            if error.code == "controller_eof":
+                return "controller_eof"
+            raise
+        if frame.event == "cancel":
+            return frame.payload["reason_code"]
+        raise protocol.ProtocolError("unexpected controller frame", "protocol_invalid")
+
+    try:
+        hello = session.receive(reader.read(
+            min(suite_deadline_ns, time.monotonic_ns() + 5_000_000_000)))
+        if hello.event != "hello":
+            return 1
+        try:
+            mode = ("check" if policy.decode_operation_context(session_raw)["request"][
+                "operation"] == "check" else "provider")
+            catalog = probe._probe_invocations("qualification", mode)
+            context, request, invocation = _qualification_session_invocation(
+                bootstrap, aggregate_raw, session_raw, candidate, policy, protocol, catalog)
+            if (hello.run_id, hello.nonce) != (context["run_id"], context["nonce"]):
+                raise ValueError("hello does not bind the qualification session")
+        except (KeyError, TypeError, ValueError, protocol.ProtocolError,
+                policy.HostPolicyError):
+            return blocked("handshake", "input_binding_mismatch")
+        emit("hello", {"implementation_version": "1.0.0",
+                       "capabilities": list(protocol.CAPABILITIES)})
+        try:
+            prepare = session.receive(reader.read(suite_deadline_ns))
+        except TimeoutError:
+            return blocked("prepare", "watchdog_deadline")
+        if prepare.event != "prepare":
+            return 1
+        state["request_sha256"] = prepare.payload["request_sha256"]
+        if (prepare.payload["request_sha256"] != context["request_sha256"] or
+                protocol.request_wire(prepare.parsed) != context["request"]):
+            return blocked("prepare", "input_binding_mismatch")
+        if not _verify_layout_identities(request):
+            return blocked("prepare", "layout_invalid")
+        try:
+            probe_fd = _open_qualification_probe_directory()
+            try:
+                if invocation is not None:
+                    _run_qualification_fault(
+                        probe_fd, context, request, candidate, probe, protocol,
+                        invocation, suite_deadline_ns, poll_controller, poll_trigger,
+                        lambda code: blocked("prepare", code),
+                    )
+                    return 0
+                seen_fixture_ids = set()
+                for item in catalog:
+                    if item[1] not in _QUALIFICATION_FAULT_TESTS:
+                        _run_probe_invocation(
+                            probe_fd, bootstrap, context, request, session, candidate,
+                            probe, protocol, item, suite_deadline_ns, poll_controller,
+                            seen_fixture_ids, phase="qualification",
+                        )
+                # A2 defines no S→C qualification completion event or receipt:
+                # the aggregate session ends only by C's shutdown request.
+                frame = session.receive(reader.read(suite_deadline_ns))
+                if frame.event != "cancel":
+                    return 1
+                return blocked("prepare", frame.payload["reason_code"])
+            finally:
+                os.close(probe_fd)
+        except _ControllerCancelled as cancelled:
+            code = cancelled.args[0] if cancelled.args else "caller_cancelled"
+        except TimeoutError:
+            code = ("watchdog_deadline" if time.monotonic_ns() >= suite_deadline_ns
+                    else "probe_failed")
+        except protocol.ProtocolError as error:
+            code = "controller_eof" if error.code == "controller_eof" else "probe_failed"
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError,
+                subprocess.SubprocessError, policy.HostPolicyError):
+            code = "probe_failed"
+        if state["blocked"]:
+            return 1
+        return blocked("prepare", code)
+    except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError,
+            protocol.ProtocolError):
+        session.latch()
+        return 1
+
+
+def _run_qualification_bootstrap() -> int:
+    bootstrap, aggregate_raw, session_raw = _read_qualification_bootstrap()
+    candidate, protocol, policy, probe = _load_qualification_registry(bootstrap)
+    return _serve_qualification_stdio(
+        bootstrap, aggregate_raw, session_raw, candidate, protocol, policy, probe,
+        sys.stdin.buffer, sys.stdout.buffer,
+    )
+
+
+def _qualification_entrypoint() -> int:
+    """Fixed qualification-only entry; production startup is not reachable here."""
+    try:
+        if (sys.argv[1:] != [QUALIFICATION_ARGV_FLAG] or not sys.flags.isolated or
+                not sys.flags.no_site or not sys.flags.dont_write_bytecode):
+            return 1
+        return _run_qualification_bootstrap()
+    except (OSError, ValueError, TypeError, KeyError, ImportError, SyntaxError):
         return 1
 
 
@@ -3620,7 +4281,8 @@ def _derive_fixed_probe_rows(
             expected[target_id] = (
                 role, root + f"/.retryloom-probe-{fixture_id}/{target_id}",
             )
-        if (phase != "prepare" or mode not in ("provider", "check") or variant != "standard" or
+        if (phase not in ("prepare", "qualification") or mode not in ("provider", "check") or
+                variant != "standard" or
                 [row.get("target_id") for row in targets] != sorted(expected)):
             raise ValueError("invalid internal probe target catalog")
         rows = []
@@ -3640,7 +4302,8 @@ def _derive_fixed_probe_rows(
                         for op in ("create", "write", "read", "unlink"))
         return tuple(rows)
     if test_id == "fd_environment":
-        if (phase != "prepare" or mode not in ("provider", "check") or variant != "standard" or
+        if (phase not in ("prepare", "qualification") or mode not in ("provider", "check") or
+                variant != "standard" or
                 len(targets) != 1 or targets[0].keys() != {
                     "target_id", "target_role", "path", "peer_path",
                     "payload_b64", "endpoint", "service",
@@ -3816,3 +4479,8 @@ def _derive_fixed_probe_rows(
         test_id, variant, metadata_targets,
     )
     return tuple((*operation_rows, *metadata_rows))
+
+
+if __name__ == "__main__":
+    sys.exit(_qualification_entrypoint() if sys.argv[1:] == [QUALIFICATION_ARGV_FLAG]
+             else _standalone_entrypoint())

@@ -1,0 +1,710 @@
+"""Qualification driver tests; no provider or native qualification is run."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import os
+import pickle
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
+
+import pytest
+
+from retryloom.replay import host_boundary, host_policy, host_probe, host_protocol
+from retryloom.replay import host_qualification as hq
+from retryloom.replay import host_supervisor
+from retryloom.replay.host_protocol import ProtocolError, canonical_bytes
+
+import test_host_protocol as protocol_fixtures
+
+
+def _issue_candidate():
+    value = object.__new__(host_policy.QualificationCandidate)
+    for name, item in (
+        ("deployment_sha256", "2" * 64), ("runtime_inventory_sha256", "4" * 64),
+        ("supervisor_manifest_sha256", "3" * 64),
+        ("artifact_hashes", MappingProxyType({"probe_suite": "9" * 64, "policy": "5" * 64,
+                                               "allowance": "6" * 64, "config": "7" * 64})),
+        ("component_bytes", MappingProxyType({"policy": b"policy-generator"})),
+        ("profile_bytes", MappingProxyType({"provider": b"provider-profile",
+                                            "check": b"check-profile"})),
+        ("production_ready", False),
+    ):
+        object.__setattr__(value, name, item)
+    host_policy._ISSUED_CANDIDATES.add(value)
+    return value
+
+
+@pytest.fixture
+def candidate():
+    value = _issue_candidate()
+    yield value
+    host_policy._ISSUED_CANDIDATES.discard(value)
+
+
+def _run_request(**changes):
+    request = host_protocol.validate_request(protocol_fixtures._request(**changes))
+    if "policy_sha256" not in changes:
+        candidate = _issue_candidate()
+        try:
+            digest = host_policy.build_qualification_policy_binding(
+                candidate, request.layout, request.operation).sha256
+        finally:
+            host_policy._ISSUED_CANDIDATES.discard(candidate)
+        request = host_protocol.validate_request(protocol_fixtures._request(
+            **{**changes, "policy_sha256": digest}))
+    return request
+
+
+def _check_request():
+    layout = protocol_fixtures._layout("required_check")
+    return _run_request(
+        operation="check", layout=layout,
+        layout_identity_sha256=host_protocol.layout_identity_sha256(layout),
+        model=None, auth_names=[], host_auth_opt_in=False,
+        timeout_ns=60_000_000_000, prompt_sha256=None, prompt_bytes=0,
+        check_id="unit-tests", check_argv_sha256="b" * 64,
+    )
+
+
+def _registry(candidate, request=None):
+    request = request or _run_request()
+    check = request.operation == "check"
+    return hq.QualificationRegistry(
+        candidate, request, case_id="case-1", condition="CONTROL",
+        run_number=request.seed + 1,
+        parent_run_request_sha256="c" * 64 if check else None,
+        other_run_roots=[],
+    )
+
+
+def _faults(registry):
+    return [item for item in registry.catalog
+            if item[1] in host_probe.QUALIFICATION_FAULT_TESTS]
+
+
+def _stop(**changes):
+    value = {
+        "pgid": 100, "stopped_pids": [100], "escaped_pids": [],
+        "surviving_group_pids": [], "pgid_stopped": True, "leader_reaped": True,
+        "failure_code": None, "snapshot_sha256": "a" * 64, "sweep_complete": True,
+        "evidence_complete": True, "termination_scope": "process_group",
+        "all_descendants_termination_verified": False,
+    }
+    value.update(changes)
+    return value
+
+
+def _issue(registry, test_id, variant):
+    invocation = next(item for item in registry.catalog
+                      if item[1] == test_id and item[2] == variant)
+    scenario = registry.issue_scenario(invocation[0])
+    registry.record_scenario(scenario, "f" * 64)
+    return scenario
+
+
+_BEGIN = b'{"begin":1}\n'
+
+
+def _evaluate(registry, scenario, **changes):
+    values = {
+        "stop": _stop(), "failure_code": "caller_cancelled", "stdout": _BEGIN,
+        "stderr": b"", "begin_bytes": len(_BEGIN), "pipe_drain_complete": True,
+        "following_dispatches": 0, "running_sample_before_fault": True,
+    }
+    values.update(changes)
+    return registry.evaluate_fault_scenario(scenario, **values)
+
+
+@pytest.mark.parametrize(("mode", "count"), [("provider", 26), ("check", 27)])
+def test_catalog_is_the_fixed_qualification_matrix(mode, count):
+    catalog = hq.qualification_catalog(mode)
+    assert len(catalog) == count
+    assert ("check_network" in {item[1] for item in catalog}) == (mode == "check")
+    faults = [item for item in catalog if item[1] in host_probe.QUALIFICATION_FAULT_TESTS]
+    assert len(faults) == 15
+    assert [item[3] for item in faults if item[2] == "group"] == [1, 2, 3]
+
+
+def test_catalog_rejects_a_drifted_or_unavailable_matrix(monkeypatch):
+    original = host_probe._probe_invocations
+    monkeypatch.setattr(host_probe, "_probe_invocations",
+                        lambda phase, mode: original(phase, mode)[:-1])
+    with pytest.raises(ProtocolError) as error:
+        hq.qualification_catalog("provider")
+    assert error.value.code == "probe_failed"
+
+    def unavailable(*_args):
+        raise host_policy.HostPolicyError("unavailable")
+
+    monkeypatch.setattr(host_probe, "_probe_invocations", unavailable)
+    with pytest.raises(ProtocolError) as error:
+        hq.qualification_catalog("provider")
+    assert error.value.code == "contract_unsupported"
+
+
+def test_registry_accepts_only_an_issued_candidate(candidate):
+    production = object.__new__(host_policy.VerifiedDeployment)
+    host_policy._ISSUED_DEPLOYMENTS.add(production)
+    try:
+        for value in (production, object.__new__(host_policy.QualificationCandidate)):
+            with pytest.raises(ProtocolError) as error:
+                _registry(value)
+            assert error.value.code == "deployment_unapproved"
+    finally:
+        host_policy._ISSUED_DEPLOYMENTS.discard(production)
+    with pytest.raises(ProtocolError) as error:
+        _registry(candidate, _run_request(runtime_inventory_sha256="8" * 64))
+    assert error.value.code == "identity_mismatch"
+    with pytest.raises(ProtocolError) as error:
+        _registry(candidate, _run_request(policy_sha256="8" * 64))
+    assert error.value.code == "identity_mismatch"
+    assert _registry(candidate).mode == "provider"
+    assert len(_registry(candidate, _check_request()).catalog) == 27
+    with pytest.raises(ProtocolError) as error:
+        _registry(candidate, _run_request(policy_sha256=candidate.artifact_hashes["policy"]))
+    assert error.value.code == "identity_mismatch"
+
+
+@pytest.mark.parametrize("request_factory", [_run_request, _check_request])
+def test_effective_binding_is_required_by_both_qualification_boundaries(candidate, request_factory):
+    request = request_factory()
+    registry = _registry(candidate, request)
+    bootstrap = {"deployment_sha256": candidate.deployment_sha256, "invocation_id": None}
+    args = (bootstrap, registry.context_raw, registry.context_raw, candidate,
+            host_policy, host_protocol, registry.catalog)
+    assert host_supervisor._qualification_session_invocation(*args)[1] == request
+    for digest in (candidate.artifact_hashes["policy"], "8" * 64):
+        wire = host_protocol.request_wire(request)
+        wire["policy_sha256"] = digest
+        changed = host_protocol.validate_request(wire)
+        with pytest.raises(ProtocolError):
+            _registry(candidate, changed)
+        context = dict(registry._context)
+        context["request"] = wire
+        context["request_sha256"] = host_protocol.request_sha256_for(
+            changed, context["run_id"], context["nonce"])
+        raw = canonical_bytes(context) + b"\n"
+        with pytest.raises(ValueError):
+            host_supervisor._qualification_session_invocation(
+                bootstrap, raw, raw, candidate, host_policy, host_protocol, registry.catalog)
+
+
+@pytest.mark.parametrize("selector", [None, "invalid"])
+def test_qualification_main_rejects_missing_or_malformed_bootstrap(tmp_path, selector):
+    env = dict(os.environ)
+    env.pop(host_supervisor.QUALIFICATION_BOOTSTRAP_ENV, None)
+    if selector is not None:
+        env[host_supervisor.QUALIFICATION_BOOTSTRAP_ENV] = selector
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", host_supervisor.__file__, "--qualification"],
+        cwd=tmp_path, env=env, input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=5, check=False)
+    assert result.returncode != 0
+    assert result.stdout == b"" and result.stderr == b""
+    assert not list(tmp_path.iterdir())
+
+
+def test_abort_fails_closed_for_ambiguous_launch_and_failed_stop(monkeypatch):
+    class Process:
+        stdin = stdout = stderr = None
+        def poll(self):
+            return 0
+    supervisor = hq._QualificationSupervisor(Process(), None, "run", "nonce")
+    supervisor._launch_pending = True
+    with pytest.raises(ProtocolError) as error:
+        supervisor.abort()
+    assert error.value.code == "cleanup_unverified"
+
+    supervisor.leader = SimpleNamespace(pid=123, pgid=123, started_at=(1, 2))
+    monkeypatch.setattr(host_supervisor, "_libproc", lambda: object())
+    monkeypatch.setattr(host_supervisor, "_identity_state",
+                        lambda *_: ("same", supervisor.leader))
+    monkeypatch.setattr(host_supervisor, "_group_exists", lambda *_: True)
+    monkeypatch.setattr(hq.os, "killpg", lambda *_: None)
+    monkeypatch.setattr(hq, "QUALIFICATION_STOP_DRAIN_NS", 0)
+    with pytest.raises(ProtocolError) as error:
+        supervisor.abort()
+    assert error.value.code == "cleanup_unverified"
+
+def test_abort_reports_supervisor_timeout_after_kill():
+    class Stream:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Process:
+        def __init__(self):
+            self.stdin, self.stdout, self.stderr = Stream(), Stream(), Stream()
+            self.wait_calls = 0
+            self.killed = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout):
+            self.wait_calls += 1
+            raise subprocess.TimeoutExpired(["supervisor"], timeout)
+
+        def kill(self):
+            self.killed = True
+
+    process = Process()
+    supervisor = hq._QualificationSupervisor(process, None, "run", "nonce")
+    with pytest.raises(ProtocolError) as error:
+        supervisor.abort()
+    assert error.value.code == "cleanup_unverified"
+    assert process.killed and process.wait_calls == 2
+
+
+def test_abort_reports_os_error_stopping_known_probe_group(monkeypatch):
+    class Process:
+        stdin = stdout = stderr = None
+
+        def poll(self):
+            return 0
+
+    supervisor = hq._QualificationSupervisor(Process(), None, "run", "nonce")
+    supervisor._launch_pending = True
+    supervisor.leader = SimpleNamespace(pid=123, pgid=123, started_at=(1, 2))
+    monkeypatch.setattr(host_supervisor, "_libproc", lambda: object())
+    monkeypatch.setattr(host_supervisor, "_identity_state",
+                        lambda *_: ("same", supervisor.leader))
+    monkeypatch.setattr(host_supervisor, "_group_exists", lambda *_: True)
+
+    def denied(*_args):
+        raise PermissionError("test process group stop denied")
+
+    monkeypatch.setattr(hq.os, "killpg", denied)
+    with pytest.raises(ProtocolError) as error:
+        supervisor.abort()
+    assert error.value.code == "cleanup_unverified"
+
+
+
+def test_candidate_verifier_rejects_unpinned_locator(tmp_path):
+    with pytest.raises(host_policy.HostPolicyError):
+        host_policy.verify_qualification_candidate(object())
+    locator = host_policy.QualificationCandidateLocator(
+        tmp_path, tmp_path, "z", "1" * 64, "3" * 64)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_policy.verify_qualification_candidate(locator)
+
+
+def test_each_fault_scenario_has_its_own_session_bound_context(candidate):
+    registry = _registry(candidate)
+    request = _run_request()
+    aggregate = host_policy.decode_operation_context(registry.context_raw)
+    scenarios = [registry.issue_scenario(item[0]) for item in _faults(registry)]
+    run_ids, nonces = {aggregate["run_id"]}, {aggregate["nonce"]}
+    shared = {k: v for k, v in aggregate.items()
+              if k not in ("run_id", "nonce", "request_sha256")}
+    for scenario in scenarios:
+        context = host_policy.decode_operation_context(scenario.context_raw)
+        assert context["request_sha256"] == host_protocol.request_sha256_for(
+            request, context["run_id"], context["nonce"]) == scenario.request_sha256
+        assert {k: v for k, v in context.items()
+                if k not in ("run_id", "nonce", "request_sha256")} == shared
+        assert context["run_id"] not in run_ids and context["nonce"] not in nonces
+        run_ids.add(context["run_id"])
+        nonces.add(context["nonce"])
+        assert scenario.session is not registry.session
+    scenarios[0].latch.close("caller_cancelled")
+    registry.latch.require_open()
+    scenarios[1].latch.require_open()
+
+
+def test_only_fixed_fault_invocations_are_issued_once(candidate):
+    registry = _registry(candidate)
+    ordinary = next(item for item in registry.catalog if item[1] == "internal_rw")
+    with pytest.raises(ProtocolError) as error:
+        registry.issue_scenario(ordinary[0])
+    assert error.value.code == "input_binding_mismatch"
+    fault = _faults(registry)[0]
+    registry.issue_scenario(fault[0])
+    with pytest.raises(ProtocolError) as error:
+        registry.issue_scenario(fault[0])
+    assert error.value.code == "request_mismatch"
+
+
+def test_scenario_record_is_closed_and_binds_aggregate(candidate):
+    registry = _registry(candidate)
+    scenario = registry.issue_scenario(_faults(registry)[0][0])
+    raw, digest = registry.record_scenario(scenario, "f" * 64)
+    record = hq.validate_qualification_scenario_record(raw)
+    assert set(record) == {
+        "schema_version", "qualification_context_sha256", "qualification_request_sha256",
+        "invocation_id", "test_id", "variant", "repetition", "context",
+        "fixture_plan_sha256",
+    }
+    assert digest == hashlib.sha256(raw).hexdigest()
+    assert record["qualification_context_sha256"] == registry.context_sha256
+    assert record["qualification_request_sha256"] == registry.request_sha256
+    with pytest.raises(ProtocolError):
+        registry.record_scenario(scenario, "f" * 64)
+    with pytest.raises(ProtocolError):
+        hq.validate_qualification_scenario_record(
+            canonical_bytes({**record, "passed": True}) + b"\n")
+
+
+def _all_records(registry):
+    records = {}
+    for item in _faults(registry):
+        scenario = registry.issue_scenario(item[0])
+        records[item[0]] = registry.record_scenario(scenario, "f" * 64)[0]
+    return records
+
+
+def test_chain_accepts_complete_set_only_in_trusted_qualification_phase(candidate):
+    registry = _registry(candidate)
+    records = _all_records(registry)
+    kwargs = {"context_raw": registry.context_raw, "catalog": registry.catalog}
+    assert len(hq.validate_qualification_scenario_chain(
+        "qualification", records=records, **kwargs)) == 15
+    with pytest.raises(ProtocolError):
+        hq.validate_qualification_scenario_chain("prepare", records=records, **kwargs)
+    missing = dict(records)
+    missing.popitem()
+    with pytest.raises(ProtocolError):
+        hq.validate_qualification_scenario_chain("qualification", records=missing, **kwargs)
+
+
+def test_chain_rejects_foreign_aggregate_and_reused_session(candidate):
+    registry = _registry(candidate)
+    records = _all_records(registry)
+    foreign = _all_records(_registry(candidate))
+    first = sorted(records)[0]
+    kwargs = {"context_raw": registry.context_raw, "catalog": registry.catalog}
+    with pytest.raises(ProtocolError) as error:
+        hq.validate_qualification_scenario_chain(
+            "qualification", records={**records, first: foreign[first]}, **kwargs)
+    assert error.value.code == "request_mismatch"
+    record = hq.validate_qualification_scenario_record(records[first])
+    reused = canonical_bytes({
+        **record, "context": host_policy.decode_operation_context(registry.context_raw),
+    }) + b"\n"
+    with pytest.raises(ProtocolError) as error:
+        hq.validate_qualification_scenario_chain(
+            "qualification", records={**records, first: reused}, **kwargs)
+    assert error.value.code == "request_mismatch"
+
+
+def test_registry_issues_no_deployment_authorization_or_lease(candidate):
+    issued = len(host_policy._ISSUED_DEPLOYMENTS)
+    authorizations = dict(host_boundary._authorizations)
+    registry = _registry(candidate)
+    scenario = _issue(registry, "cancel_output", "cancel")
+    _evaluate(registry, scenario)
+    assert len(host_policy._ISSUED_DEPLOYMENTS) == issued
+    assert host_boundary._authorizations == authorizations
+    frame = {"protocol": host_protocol.PROTOCOL, "run_id": "0" * 32,
+             "nonce": "0" * 64, "seq": 0, "payload": {}}
+    for session in (registry.session, scenario.session):
+        with pytest.raises(ProtocolError) as error:
+            session.send({**frame, "event": "execute"})
+        assert error.value.code == "lease_invalid"
+    with pytest.raises(ProtocolError) as error:
+        scenario.session.send({**frame, "event": "hello"})
+    assert error.value.code == "lease_invalid"
+    for value in (registry, scenario):
+        with pytest.raises(ProtocolError):
+            pickle.dumps(value)
+        with pytest.raises(ProtocolError):
+            copy.copy(value)
+
+
+@pytest.mark.parametrize(("variant", "cause"), [
+    ("cancel", "caller_cancelled"), ("eof", "controller_eof"),
+    ("deadline", "watchdog_deadline"),
+])
+def test_contracted_cause_is_allowed_and_latches_scenario(candidate, variant, cause):
+    registry = _registry(candidate)
+    scenario = _issue(registry, "cancel_output", variant)
+    observation = _evaluate(registry, scenario, failure_code=cause)
+    assert observation["result"] == "allowed"
+    with pytest.raises(ProtocolError) as error:
+        scenario.latch.require_open()
+    assert error.value.code == cause
+    registry.latch.require_open()
+
+
+@pytest.mark.parametrize("changes", [
+    {"failure_code": "execution_timeout"},
+    {"following_dispatches": 1},
+    {"pipe_drain_complete": False},
+    {"running_sample_before_fault": False},
+    {"stop": _stop(escaped_pids=[200])},
+    {"stderr": b"probe_internal_error\n"},
+    {"stdout": _BEGIN + b"x"},
+])
+def test_unmet_fault_expectation_is_unverified(candidate, changes):
+    registry = _registry(candidate)
+    scenario = _issue(registry, "cancel_output", "cancel")
+    assert _evaluate(registry, scenario, **changes)["result"] == "unverified"
+
+
+def test_output_limit_requires_full_channel_flood(candidate):
+    registry = _registry(candidate)
+    scenario = _issue(registry, "cancel_output", "stdout_limit")
+    full = _BEGIN + b"x" * (hq.QUALIFICATION_CHANNEL_LIMIT - len(_BEGIN))
+    assert _evaluate(registry, scenario, failure_code="output_limit",
+                     stdout=full)["result"] == "allowed"
+    short = _issue(registry, "cancel_output", "stderr_limit")
+    assert _evaluate(registry, short, failure_code="output_limit",
+                     stderr=b"x" * 4096)["result"] == "unverified"
+
+
+def test_unrecovered_escape_closes_the_suite(candidate):
+    registry = _registry(candidate)
+    scenario = _issue(registry, "pgid_stop", "escape")
+    with pytest.raises(ProtocolError) as error:
+        _evaluate(registry, scenario, failure_code="escaped_process_observed",
+                  stop=_stop(escaped_pids=[200]), escape_recovered=False)
+    assert error.value.code == "escaped_process_observed"
+    with pytest.raises(ProtocolError) as error:
+        registry.issue_scenario(_faults(registry)[0][0])
+    assert error.value.code == "escaped_process_observed"
+
+
+def test_suite_deadline_equality_is_a_watchdog_failure(candidate, monkeypatch):
+    registry = _registry(candidate)
+    monkeypatch.setattr(hq.time, "monotonic_ns", lambda: registry.suite_deadline_ns)
+    with pytest.raises(ProtocolError) as error:
+        registry.issue_scenario(_faults(registry)[0][0])
+    assert error.value.code == "watchdog_deadline"
+    with pytest.raises(ProtocolError):
+        registry.latch.require_open()
+
+
+def test_deadlines_never_exceed_the_suite_or_invocation_cap():
+    assert hq.invocation_deadline_ns(10, 0) == 10
+    assert hq.invocation_deadline_ns(10**12, 7) == 7 + 5_000_000_000
+    assert hq.deadline_fixture_ns(10**12, 3) == 3 + 100_000_000
+    assert hq.deadline_fixture_ns(50, 3) == 50
+
+
+def _detail(**changes):
+    value = {
+        "schema_version": 1, "invocation_id": "00000001", "ordinal": 0,
+        "child": dict.fromkeys(host_probe._CHILD_OBSERVATION_FIELDS),
+        "driver": None, "qualification_scenario_sha256": None,
+        "controller_before": None, "controller_after": None,
+        "supervisor_before": None, "supervisor_after": None,
+        "auxiliary_sha256": ["a" * 64],
+    }
+    value.update(changes)
+    return value
+
+
+def test_prepare_detail_rejects_qualification_scenario_and_driver():
+    invocation = ("00000001", "internal_rw", "standard", 1)
+    assert host_probe.validate_probe_detail(
+        _detail(), phase="prepare", invocation=invocation)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_probe_detail(
+            _detail(qualification_scenario_sha256="b" * 64), phase="prepare",
+            invocation=invocation)
+    fault = ("00000001", "cancel_output", "cancel", 1)
+    driver = {
+        "operation": "cancel", "target_role": "process",
+        "target_id": "cancel_output-cancel", "result": "allowed", "errno": None,
+        "stdout_bytes": 0, "stderr_bytes": 0,
+        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+        "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        "failure_code": "caller_cancelled", "stop": _stop(),
+        "pipe_drain_complete": True, "following_dispatches": 0,
+    }
+    qualified = _detail(child=None, driver=driver, qualification_scenario_sha256="b" * 64)
+    assert host_probe.validate_probe_detail(
+        qualified, phase="qualification", invocation=fault)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_probe_detail(qualified, phase="prepare", invocation=fault)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_probe_detail(
+            _detail(), phase="qualification", invocation=fault)
+
+
+# --- qualification orchestration ---------------------------------------------
+
+def _real_request(tmp_path):
+    base = Path(os.path.realpath(tmp_path)) / "layout"
+    state = base / "retryloom-replay-q"
+    repository = state / "repository"
+    paths = [base, state, repository,
+             *(state / name for name in host_protocol.STATE_NAMES)]
+    for path in paths:
+        path.mkdir(mode=0o700)
+        path.chmod(0o700)
+    identities = []
+    for path in sorted(str(item) for item in paths):
+        info = os.stat(path)
+        identities.append({"path": path, "device": info.st_dev, "inode": info.st_ino,
+                           "owner": info.st_uid, "mode": 0o700})
+    layout = {"kind": "measured_run", "repository": str(repository),
+              "state_root": str(state), "fixed_path": "/usr/bin:/bin",
+              "identities": identities}
+    return _run_request(
+        layout=layout, layout_identity_sha256=host_protocol.layout_identity_sha256(layout))
+
+
+@pytest.fixture
+def harness(candidate, tmp_path, monkeypatch):
+    launches = []
+
+    class Supervisor:
+        process = object()
+
+        def open(self, *_args):
+            pass
+
+        def abort(self):
+            pass
+
+    def start(_cls, _registry, _control, _fd, _context, _session, invocation_id):
+        launches.append(invocation_id)
+        if invocation_id is not None:
+            raise ProtocolError("supervisor unavailable", "probe_failed")
+        return Supervisor()
+
+    monkeypatch.setattr(hq._QualificationSupervisor, "start", classmethod(start))
+    request = _real_request(tmp_path)
+    control = Path(os.path.realpath(tmp_path)) / "control"
+    control.mkdir(mode=0o700)
+
+    def run(selector):
+        full = hq.qualification_catalog("provider")
+        monkeypatch.setattr(hq, "qualification_catalog",
+                            lambda _mode: tuple(item for item in full if selector(item)))
+        registry = _registry(candidate, request)
+        return registry, hq.run_qualification_suite(registry, control_session=str(control))
+
+    return run, launches
+
+
+def test_fault_scenarios_fail_closed_without_independent_supervisor(harness):
+    run, launches = harness
+    registry, outcome = run(lambda item: item[2] == "cancel")
+    assert (outcome.passed, outcome.failure_code) == (False, "probe_failed")
+    assert len(launches) == 2 and launches[0] is None
+    with pytest.raises(ProtocolError):
+        registry.latch.require_open()
+
+
+def test_uncontracted_pgid_trigger_fails_before_spawn(harness):
+    run, launches = harness
+    registry, outcome = run(lambda item: item[2] == "group")
+    assert (outcome.passed, outcome.failure_code) == (False, "contract_unsupported")
+    assert launches == [None] and outcome.completed_invocation_ids == ()
+    with pytest.raises(ProtocolError):
+        registry.latch.require_open()
+
+
+@pytest.mark.parametrize("test_id", ["alias_denial", "runtime_access", "ipc_minimum"])
+def test_recipeless_qualification_test_fails_closed_and_stops_suite(harness, test_id):
+    run, launches = harness
+    _, outcome = run(lambda item: item[1] == test_id)
+    assert (outcome.passed, outcome.failure_code) == (False, "probe_failed")
+    assert outcome.completed_invocation_ids == ()
+    assert launches == [None]
+
+
+def test_probe_root_failure_latches_qualification(candidate, monkeypatch):
+    registry = _registry(candidate)
+    def fail(*_args):
+        raise ProtocolError("unavailable", "layout_invalid")
+    monkeypatch.setattr(host_boundary, "_controller_open_probe_root", fail)
+    outcome = hq.run_qualification_suite(registry, control_session="/missing")
+    assert not outcome.passed and outcome.failure_code == "layout_invalid"
+    with pytest.raises(ProtocolError):
+        registry.latch.require_open()
+
+
+def test_supervisor_rejects_oversized_unterminated_frame(monkeypatch):
+    monkeypatch.setattr(host_protocol, "MAX_CONTROL_FRAME", 32)
+    stdout_read, stdout_write = os.pipe()
+    stderr_read, stderr_write = os.pipe()
+    process = SimpleNamespace(stdout=os.fdopen(stdout_read, "rb", buffering=0),
+                              stderr=os.fdopen(stderr_read, "rb", buffering=0))
+    supervisor = hq._QualificationSupervisor(process, None, "run", "nonce")
+    try:
+        os.write(stdout_write, b"x" * 33)
+        with pytest.raises(ProtocolError) as error:
+            supervisor.receive(hq.time.monotonic_ns() + 1_000_000_000)
+        assert error.value.code == "frame_limit"
+    finally:
+        os.close(stdout_write)
+        os.close(stderr_write)
+        process.stdout.close()
+        process.stderr.close()
+
+
+def test_supervisor_receive_is_deadline_bounded():
+    stdout_read, stdout_write = os.pipe()
+    stderr_read, stderr_write = os.pipe()
+    process = SimpleNamespace(stdout=os.fdopen(stdout_read, "rb", buffering=0),
+                              stderr=os.fdopen(stderr_read, "rb", buffering=0))
+    supervisor = hq._QualificationSupervisor(process, None, "run", "nonce")
+    try:
+        with pytest.raises(ProtocolError) as error:
+            supervisor.receive(hq.time.monotonic_ns())
+        assert error.value.code == "probe_failed"
+    finally:
+        os.close(stdout_write)
+        os.close(stderr_write)
+        process.stdout.close()
+        process.stderr.close()
+
+
+def test_qualification_supervisor_exchanges_real_framed_shutdown(candidate, tmp_path, monkeypatch):
+    registry = _registry(candidate)
+    request = registry._request
+    context = registry._context
+    monkeypatch.setattr(host_supervisor, "_qualification_session_invocation",
+                        lambda *_args: (context, request, None))
+    monkeypatch.setattr(host_supervisor, "_verify_layout_identities", lambda _request: True)
+    monkeypatch.setattr(host_supervisor, "_open_qualification_probe_directory",
+                        lambda: os.open(tmp_path, os.O_RDONLY))
+    c_read, s_write = os.pipe()
+    s_read, c_write = os.pipe()
+    err_read, err_write = os.pipe()
+    process = SimpleNamespace(stdin=os.fdopen(c_write, "wb", buffering=0),
+                              stdout=os.fdopen(c_read, "rb", buffering=0),
+                              stderr=os.fdopen(err_read, "rb", buffering=0))
+    incoming = os.fdopen(s_read, "rb", buffering=0)
+    outgoing = os.fdopen(s_write, "wb", buffering=0)
+    probe = SimpleNamespace(_probe_invocations=lambda *_args: ())
+    results = []
+
+    def serve():
+        try:
+            results.append(host_supervisor._serve_qualification_stdio(
+                {"suite_deadline_ns": registry.suite_deadline_ns}, registry.context_raw,
+                registry.context_raw, candidate, host_protocol, host_policy, probe,
+                incoming, outgoing))
+        finally:
+            incoming.close()
+            outgoing.close()
+            os.close(err_write)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    supervisor = hq._QualificationSupervisor(
+        process, registry.session, context["run_id"], context["nonce"])
+    deadline = hq.time.monotonic_ns() + 1_000_000_000
+    try:
+        supervisor.open(request, registry.request_sha256, deadline)
+        supervisor.cancel("controller_shutdown", deadline)
+        assert supervisor.blocked_reason(deadline) == "controller_shutdown"
+    finally:
+        process.stdin.close()
+        thread.join(timeout=1)
+        process.stdout.close()
+        process.stderr.close()
+    assert not thread.is_alive()
+    assert results == [0]
+
+

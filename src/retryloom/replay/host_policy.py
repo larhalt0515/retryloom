@@ -1649,6 +1649,18 @@ def build_policy_binding(deployment: VerifiedDeployment, request_layout: object,
         raise HostPolicyError("deployment was not issued by the verifier")
     if deployment.production_ready is not False:
         raise HostPolicyError("production deployment unavailable in phase 1")
+    return _build_effective_policy_binding(deployment, request_layout, operation)
+
+
+def build_qualification_policy_binding(candidate, request_layout: object,
+                                       operation: str) -> EffectivePolicyBinding:
+    if not is_qualification_candidate(candidate) or candidate.production_ready is not False:
+        raise HostPolicyError("candidate was not issued for qualification")
+    return _build_effective_policy_binding(candidate, request_layout, operation)
+
+
+def _build_effective_policy_binding(deployment, request_layout: object,
+                                    operation: str) -> EffectivePolicyBinding:
     if type(request_layout) is not _protocol.ExecutionLayout:
         raise HostPolicyError("invalid request layout")
     if type(operation) is not str or operation not in {"seed", "run", "check"}:
@@ -2205,16 +2217,19 @@ def _verify_allowance_review(allowance: dict, template: bytes,
         _read_evidence(work_root, row["removal_evidence_sha256"])
 
 
-def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment:
-    """Verify pinned artifacts for synthetic fixtures; never adopt production."""
-    if type(locator) is not HostDeploymentLocator or locator.synthetic is not True:
-        raise HostPolicyError("production deployment adoption is unavailable")
-    if any(type(path) is not Path or not path.is_absolute() for path in (
-            locator.approval_path, locator.trust_root, locator.work_root)):
+def _verify_artifact_set(
+    trust_root: Path, work_root: Path, *, deployment_sha256: str,
+    layout_mode: str | None, source_inventory_sha256: str,
+    supervisor_manifest_sha256: str,
+) -> dict:
+    """Verify one pinned artifact set against independently supplied digests.
+
+    Shared by approval-backed verification and pre-adoption qualification
+    candidates; it grants no authority by itself.
+    """
+    if any(type(path) is not Path or not path.is_absolute()
+           for path in (trust_root, work_root)):
         raise HostPolicyError("deployment locator paths must be absolute Path values")
-    approval_path = locator.approval_path
-    trust_root = locator.trust_root
-    work_root = locator.work_root
     _safe_directory(trust_root, private=True)
     _safe_directory(work_root, private=True)
     _safe_directory(work_root / "source", private=True)
@@ -2222,24 +2237,10 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
     _safe_directory(work_root / "source" / "evidence", private=True)
     _safe_directory(work_root / "source" / "evidence" / "sha256", private=True)
     _safe_directory(work_root / "source" / "profiles", private=True)
-    _safe_directory(approval_path.parent, private=True)
-    if approval_path.parent != work_root / "control" / "approvals":
-        raise HostPolicyError("approval path is not at the fixed location")
-
-    approval_file = _safe_read_absolute(
-        approval_path, "approval record", _MAX_MANIFEST_BYTES, private=True)
-    if approval_file.raw is None:
-        raise HostPolicyError("approval bytes were not retained")
-    approval = HostApprovalRecord.parse(approval_file.raw)
     deployment_path = work_root / "source" / "deployment.json"
-    if approval.deployment_path != str(deployment_path):
-        raise HostPolicyError("approval deployment path mismatch")
-    if approval.trust_root != str(trust_root):
-        raise HostPolicyError("approval trust root mismatch")
-
     deployment_file = _safe_read_absolute(
         deployment_path, "deployment descriptor", _MAX_DEPLOYMENT_BYTES,
-        expected_sha256=approval.deployment_sha256, private=True)
+        expected_sha256=deployment_sha256, private=True)
     if deployment_file.raw is None:
         raise HostPolicyError("deployment bytes were not retained")
     deployment = validate_deployment_descriptor(
@@ -2249,10 +2250,11 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
     administration = deployment["administration"]
     if (identity["trust_root"] != str(trust_root) or
             administration["work_root"] != str(work_root) or
-            administration["approval_directory"] != str(approval_path.parent) or
-            identity["layout_mode"] != approval.layout_mode or
-            identity["source_inventory_sha256"] != approval.source_inventory_sha256 or
-            identity["supervisor_manifest_sha256"] != approval.supervisor_manifest_sha256):
+            administration["approval_directory"] !=
+            str(work_root / "control" / "approvals") or
+            (layout_mode is not None and identity["layout_mode"] != layout_mode) or
+            identity["source_inventory_sha256"] != source_inventory_sha256 or
+            identity["supervisor_manifest_sha256"] != supervisor_manifest_sha256):
         raise HostPolicyError("approval and deployment identities disagree")
 
     source_inventory_path = trust_root / "source-inventory.json"
@@ -2261,7 +2263,7 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
         _MAX_INVENTORY_BYTES)
     source_sha = hashlib.sha256(source_raw).hexdigest()
     if (source_sha != identity["source_inventory_sha256"] or
-            source_sha != approval.source_inventory_sha256):
+            source_sha != source_inventory_sha256):
         raise HostPolicyError("source inventory digest mismatch")
     source = validate_source_inventory(source_value)
     if source["layout_mode"] != identity["layout_mode"]:
@@ -2282,14 +2284,14 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
     manifest_path = package_replay / "host_supervisor_manifest.json"
     manifest_file = _safe_read_absolute(
         manifest_path, "supervisor manifest", _MAX_MANIFEST_BYTES,
-        expected_sha256=approval.supervisor_manifest_sha256,
+        expected_sha256=supervisor_manifest_sha256,
         allowed_modes={0o400, 0o444, 0o600, 0o644})
     if manifest_file.raw is None:
         raise HostPolicyError("manifest bytes were not retained")
     manifest = HostSupervisorManifest.parse(manifest_file.raw)
     if (manifest.implementation_version != identity["implementation_version"] or
             manifest.protocol_version != identity["protocol_version"] or
-            identity["supervisor_manifest_sha256"] != approval.supervisor_manifest_sha256):
+            identity["supervisor_manifest_sha256"] != supervisor_manifest_sha256):
         raise HostPolicyError("manifest and deployment identity disagree")
     source_component_paths = {
         name: f'{source["package_root"]}/replay/{relative}'
@@ -2407,6 +2409,146 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
         _MAX_POLICY_BYTES)
     inputs = validate_input_registry(inputs_value)
     case_artifacts = _validate_case_artifacts(inputs, deployment, work_root)
+    return {
+        "deployment": deployment, "deployment_sha": deployment_sha,
+        "source": source, "source_sha": source_sha, "manifest": manifest,
+        "manifest_file": manifest_file, "package_replay": package_replay,
+        "component_bytes": component_bytes, "runtime": runtime,
+        "runtime_sha": runtime_sha, "runtime_tools": runtime_tools,
+        "closure_raw": closure_raw, "policy_raw": policy_raw,
+        "allowance_raw": allowance_raw, "config_raw": config_raw, "config": config,
+        "suite_sha": suite_sha, "profile_bytes": profile_bytes,
+        "profile_paths": profile_paths, "config_review_sha": config_review_sha,
+        "inputs_raw": inputs_raw, "inputs": inputs, "case_artifacts": case_artifacts,
+    }
+
+
+def _candidate_hashes(artifacts: dict) -> dict:
+    return {
+        "allowance": hashlib.sha256(artifacts["allowance_raw"]).hexdigest(),
+        "config": hashlib.sha256(artifacts["config_raw"]).hexdigest(),
+        "inputs": hashlib.sha256(artifacts["inputs_raw"]).hexdigest(),
+        "policy": hashlib.sha256(artifacts["policy_raw"]).hexdigest(),
+        "runtime_inventory": artifacts["runtime_sha"],
+        "probe_suite": artifacts["suite_sha"],
+    }
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class QualificationCandidateLocator:
+    """Operator-supplied digests of a non-adopted artifact set (no approval)."""
+
+    trust_root: Path
+    work_root: Path
+    deployment_sha256: str
+    source_inventory_sha256: str
+    supervisor_manifest_sha256: str
+
+    def __repr__(self) -> str:
+        return "QualificationCandidateLocator(<fixed paths>)"
+
+
+@dataclass(frozen=True, slots=True, eq=False, weakref_slot=True, repr=False)
+class QualificationCandidate:
+    """Verified, never-adopted artifact set usable only by the qualification driver."""
+
+    deployment_sha256: str
+    source_inventory_sha256: str
+    supervisor_manifest_sha256: str
+    runtime_inventory_sha256: str
+    deployment: MappingProxyType
+    component_bytes: MappingProxyType
+    runtime_tools: MappingProxyType
+    profile_bytes: MappingProxyType
+    profile_paths: MappingProxyType
+    artifact_hashes: MappingProxyType
+    production_ready: bool
+
+    def __repr__(self) -> str:
+        return "QualificationCandidate(<non-adopted>)"
+
+
+_ISSUED_CANDIDATES = weakref.WeakSet()
+
+
+def is_qualification_candidate(value: object) -> bool:
+    return type(value) is QualificationCandidate and value in _ISSUED_CANDIDATES
+
+
+def verify_qualification_candidate(
+    locator: QualificationCandidateLocator,
+) -> QualificationCandidate:
+    """Verify a candidate without approval or review evidence.
+
+    The result is never a VerifiedDeployment, is never production-ready and is
+    accepted only by the qualification driver.
+    """
+    if type(locator) is not QualificationCandidateLocator:
+        raise HostPolicyError("invalid qualification candidate locator")
+    for name in ("deployment_sha256", "source_inventory_sha256",
+                 "supervisor_manifest_sha256"):
+        _digest(getattr(locator, name), name)
+    artifacts = _verify_artifact_set(
+        locator.trust_root, locator.work_root,
+        deployment_sha256=locator.deployment_sha256, layout_mode=None,
+        source_inventory_sha256=locator.source_inventory_sha256,
+        supervisor_manifest_sha256=locator.supervisor_manifest_sha256,
+    )
+    result = QualificationCandidate(
+        artifacts["deployment_sha"], artifacts["source_sha"],
+        artifacts["manifest_file"].sha256, artifacts["runtime_sha"],
+        _freeze_artifact(artifacts["deployment"]),
+        MappingProxyType(dict(artifacts["component_bytes"])),
+        _freeze_artifact(artifacts["runtime_tools"]),
+        MappingProxyType(dict(artifacts["profile_bytes"])),
+        MappingProxyType(dict(artifacts["profile_paths"])),
+        MappingProxyType(_candidate_hashes(artifacts)), False,
+    )
+    _ISSUED_CANDIDATES.add(result)
+    return result
+
+
+def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment:
+    """Verify pinned artifacts for synthetic fixtures; never adopt production."""
+    if type(locator) is not HostDeploymentLocator or locator.synthetic is not True:
+        raise HostPolicyError("production deployment adoption is unavailable")
+    if any(type(path) is not Path or not path.is_absolute() for path in (
+            locator.approval_path, locator.trust_root, locator.work_root)):
+        raise HostPolicyError("deployment locator paths must be absolute Path values")
+    approval_path = locator.approval_path
+    trust_root = locator.trust_root
+    work_root = locator.work_root
+    _safe_directory(approval_path.parent, private=True)
+    if approval_path.parent != work_root / "control" / "approvals":
+        raise HostPolicyError("approval path is not at the fixed location")
+    approval_file = _safe_read_absolute(
+        approval_path, "approval record", _MAX_MANIFEST_BYTES, private=True)
+    if approval_file.raw is None:
+        raise HostPolicyError("approval bytes were not retained")
+    approval = HostApprovalRecord.parse(approval_file.raw)
+    if approval.deployment_path != str(work_root / "source" / "deployment.json"):
+        raise HostPolicyError("approval deployment path mismatch")
+    if approval.trust_root != str(trust_root):
+        raise HostPolicyError("approval trust root mismatch")
+    artifacts = _verify_artifact_set(
+        trust_root, work_root, deployment_sha256=approval.deployment_sha256,
+        layout_mode=approval.layout_mode,
+        source_inventory_sha256=approval.source_inventory_sha256,
+        supervisor_manifest_sha256=approval.supervisor_manifest_sha256,
+    )
+    deployment, deployment_sha = artifacts["deployment"], artifacts["deployment_sha"]
+    source, source_sha = artifacts["source"], artifacts["source_sha"]
+    manifest, manifest_file = artifacts["manifest"], artifacts["manifest_file"]
+    package_replay = artifacts["package_replay"]
+    component_bytes = artifacts["component_bytes"]
+    runtime, runtime_sha = artifacts["runtime"], artifacts["runtime_sha"]
+    runtime_tools, closure_raw = artifacts["runtime_tools"], artifacts["closure_raw"]
+    config, suite_sha = artifacts["config"], artifacts["suite_sha"]
+    profile_bytes, profile_paths = artifacts["profile_bytes"], artifacts["profile_paths"]
+    config_review_sha = artifacts["config_review_sha"]
+    inputs_raw, inputs = artifacts["inputs_raw"], artifacts["inputs"]
+    case_artifacts = artifacts["case_artifacts"]
+    config_raw = artifacts["config_raw"]
 
     review_path = approval_path.parent / f"{approval.approval_id}.review.json"
     review_file = _safe_read_absolute(
@@ -2462,13 +2604,7 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
         MappingProxyType(dict(profile_bytes)),
         MappingProxyType(dict(profile_paths)),
         MappingProxyType({
-            "allowance": hashlib.sha256(allowance_raw).hexdigest(),
-            "config": hashlib.sha256(config_raw).hexdigest(),
-            "inputs": hashlib.sha256(inputs_raw).hexdigest(),
-            "policy": hashlib.sha256(policy_raw).hexdigest(),
-            "runtime_inventory": runtime_sha,
-            "probe_suite": suite_sha,
-            "review": review_file.sha256,
+            **_candidate_hashes(artifacts), "review": review_file.sha256,
         }),
         _freeze_artifact(inputs),
         _freeze_artifact(case_artifacts),
