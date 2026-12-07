@@ -595,6 +595,53 @@ def test_terminal_less_run_is_projected_without_crash(host):
         False, None, 0.0, "host run failed: lease_expired")
 
 
+def test_prepare_blocked_reason_survives_empty_supervisor_stderr_eof(host, monkeypatch):
+    h = host(name="blocked-stderr-eof")
+    operation = h.authority.next_run(h.authority.create_run_layout())
+    h.authority._deployment.approval_path = "/synthetic/approval"
+    h.authority._deployment.approval_sha256 = "a" * 64
+    h.authority._deployment.implementation_version = "impl"
+    monkeypatch.setattr(
+        host_boundary, "_fixed_supervisor_argv",
+        lambda _deployment: ("/synthetic/python", "-I", "-S", "-B",
+                             "/synthetic/host_supervisor.py"),
+    )
+    context = _context(operation)
+    supervisor = P.ProtocolSession(P.SUPERVISOR)
+    supervisor.receive(_frame(context, 0, "hello", {
+        "expected_implementation_version": "impl",
+    }))
+    wire = supervisor.send({
+        "protocol": P.PROTOCOL, "run_id": context["run_id"], "nonce": context["nonce"],
+        "seq": 0, "event": "blocked",
+        "payload": {
+            "request_sha256": None, "phase": "handshake", "reason_code": "lease_expired",
+        },
+    })
+    process = FakeSupervisor(wire)
+    monkeypatch.setattr(
+        host_boundary.subprocess, "Popen", lambda *_args, **_kwargs: process,
+    )
+    monkeypatch.setattr(
+        h.transport, "prepare",
+        host_boundary.HostSupervisorTransport.prepare.__get__(
+            h.transport, host_boundary.HostSupervisorTransport,
+        ),
+    )
+
+    result = h.runner.run_host(operation)
+    sealed = h.runner.host_result(operation)
+
+    assert (sealed.source, sealed.fatal, sealed.reason_code) == (
+        "supervisor_blocked", True, "lease_expired",
+    )
+    assert sealed.blocked["reason_code"] == "lease_expired"
+    assert result.agent_error == "host run failed: lease_expired"
+    with pytest.raises(P.ProtocolError):
+        h.authority._latch.require_open()
+
+
+
 def test_index_failure_after_terminal_keeps_projection_and_memory_in_agreement(host):
     h = host()
     run = h.authority.next_run(h.authority.create_run_layout())

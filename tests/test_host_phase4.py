@@ -315,6 +315,51 @@ def test_cleanup_failure_stops_engine_and_preserves_sealed_result(
         assert metrics["elapsed_seconds_available_count"] == 0
     database.close()
 
+def test_cleanup_failure_in_final_reflex_run_invalidates_report_and_stats(
+        host_fixture, tmp_path, monkeypatch):
+    def fail_control_check(context, request):
+        if (request.operation == "check" and context["condition"] == "CONTROL"
+                and request.check_id == "unit"):
+            return _script(context, request, "check_failed")
+        return _script(context, request)
+
+    h = host_fixture(script=fail_control_check, name="phase4-final-reflex-cleanup-failure")
+    database = _database(tmp_path, h.authority)
+    cleanup_calls = []
+    original_cleanup = OwnedDirectory.cleanup
+
+    def fail_final_reflex_cleanup(owned):
+        cleanup_calls.append(owned)
+        operation = next(item for item in h.authority._operations.values()
+                         if item.owned is owned)
+        if (operation.context["condition"] == "REFLEX" and
+                operation.context["run_number"] == h.authority._case.runs):
+            return "synthetic final cleanup failure"
+        return original_cleanup(owned)
+
+    monkeypatch.setattr(OwnedDirectory, "cleanup", fail_final_reflex_cleanup)
+    report = ReplayEngine(h.runner, database, {}).execute(
+        h.authority._case, h.authority._lesson)
+
+    assert report.status == "INVALID_COMPARISON"
+    assert [(run.condition, run.run_number) for run in report.runs] == [
+        ("CONTROL", 1), ("CONTROL", 2), ("REFLEX", 1), ("REFLEX", 2),
+    ]
+    assert report.runs[-1].statuses == ["INVALID_COMPARISON", "CLEANUP_WARNING"]
+    assert report.runs[-1].result.cleanup_error == "host cleanup quarantined"
+    assert len(h.supervisors) == 12
+    assert len(cleanup_calls) == 4
+
+    save_evaluation(database, report, evaluate(report))
+    stats = collect_stats(database)
+    assert (stats["valid_comparisons"], stats["invalid_comparisons"]) == (0, 1)
+    for metrics in stats["arms"].values():
+        assert metrics["run_count"] == metrics["success_count"] == 0
+        assert metrics["median_elapsed_seconds"] is None
+        assert metrics["elapsed_seconds_available_count"] == 0
+    database.close()
+
+
 def test_failed_final_report_promotion_keeps_database_status_invalid(
         host_fixture, tmp_path):
     import sqlite3

@@ -4147,15 +4147,22 @@ class HostSupervisorTransport:
                     def receive(deadline):
                         stdout, stderr = process.stdout.fileno(), process.stderr.fileno()
                         line = bytearray()
+                        readers = [stdout, stderr]
                         while True:
                             remaining = (deadline - time.monotonic_ns()) / 1_000_000_000
                             if remaining <= 0:
                                 raise ProtocolError("supervisor response timed out", "prepare_timeout")
-                            ready = select.select([stdout, stderr], [], [], remaining)[0]
+                            ready = select.select(readers, [], [], remaining)[0]
                             if not ready:
                                 raise ProtocolError("supervisor response timed out", "prepare_timeout")
                             if stderr in ready:
-                                raise ProtocolError("supervisor stderr is not empty", "protocol_invalid")
+                                if os.read(stderr, 4096):
+                                    raise ProtocolError("supervisor stderr is not empty",
+                                                        "protocol_invalid")
+                                ready.remove(stderr)
+                                readers.remove(stderr)
+                            if stdout not in ready:
+                                continue
                             chunk = os.read(stdout, 1)
                             if not chunk:
                                 raise ProtocolError("supervisor pipe closed", "controller_eof")
