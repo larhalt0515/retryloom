@@ -6,8 +6,8 @@ Phase 2〜4 は未完了。実装・受入・Phase単位commitは行わず、追
 
 ## 停止根拠
 
-- 現在の `PROBE_CHILD_PROGRAM_V1` を UTF-8 で実測した結果は **25,702 bytes**。上限 **24,576 bytes** を **1,126 bytes超過**する。追補4の禁止事項に従い、圧縮loader、別script、追加FDで迂回しない。
-- `tests/test_host_probe.py` の最新実行は **122 passed, 14 failed**。固定PROGRAM上限違反と合成ordinary/network入力の事前検証失敗が残る。対象外を含む全suiteは実行していないため、実装後全suiteの結果は未確定。
+- 現在の `PROBE_CHILD_PROGRAM_V1` を UTF-8 で実測した結果は **25,799 bytes**。上限 **24,576 bytes** を **1,223 bytes超過**する。追補4の禁止事項に従い、圧縮loader、別script、追加FDで迂回しない。
+- `tests/test_host_probe.py` の最新実行は **134 passed, 2 failed**。残る2件はいずれも固定PROGRAM上限違反（argv構築・source-bound検査）。ordinary/networkの合成fixtureは通過したが、Phase 2〜4全体や全suiteの受入を示すものではない。
 - 実行前の対象テスト基準値は **323 passed**。実装後の全suiteは実行していない。impl6の1333 passedは今回の検証結果として扱わない。
 - Phase 2のSupervisor/Transport接続、Phase 3・4の合成受入は未完了。native ACL/xattrおよびOS/socket実物qualificationを行っていない。
 
