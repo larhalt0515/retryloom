@@ -55,7 +55,7 @@ hashを自動再計算して期待値に昇格せず、approvalファイル・lo
 - 実装コードとtestは変更なし。既存のproduction fail-closed条件を取り除くと、未適格のartifactを実行権限へ昇格させるため。
 - 対象テスト: `tests/test_host_deployment_pin.py`, `tests/test_host_policy.py`, `tests/test_host_probe.py`, `tests/test_host_boundary.py`, `tests/test_host_supervisor_ipc.py` → **278 passed**。
 - 全suite: `./.venv/bin/python -m pytest -q` → **1479 passed in 82.64s**。
-- Phase commit: qualificationはBLOCKEDのため実装Phase commitなし。報告書はqualification停止判断の記録commitへ含める。
+- 実装Phase commitなし（qualification blocked）。報告commit: `32729a9319b0254c0f1427a18489fa18d5ed946d`。この後のcommitは報告hash記録のみ。
 - `replay --execute` / `--host-auth`、provider dispatch、認証値参照・転送、課金、push、既存データ削除は0。
 
 ## 残件
