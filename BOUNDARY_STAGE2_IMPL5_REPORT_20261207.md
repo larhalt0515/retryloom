@@ -14,7 +14,7 @@
 
 ### Phase 2 — 未完了
 
-`src/retryloom/replay/host_probe.py` に固定ACL/xattr契約のnative ABI、ACL recipe、xattr名・値、失敗分類、`NativeMetadataRecord`／`MetadataRecord` の検証・解決ヘルパーを追加した。`tests/test_host_probe.py` に偽native関数を使う合成テストを追加した。実物のACL/xattr APIは呼び出していない。
+`src/retryloom/replay/host_probe.py` に固定ACL/xattr契約のnative ABI、ACL recipe、xattr名・値、失敗分類、`NativeMetadataRecord`／`MetadataRecord` の検証・解決ヘルパーを追加した。`acl_create_entry`後に更新されたACL handleをflag操作とfreeに使う。`tests/test_host_probe.py` に偽native関数を使う合成テストを追加した。実物のACL/xattr APIは呼び出していない。
 
 ただし、固定 `PROBE_CHILD_PROGRAM_V1`、固定invocation/target catalog、C/S側のfixture・escrow・完全tuple照合、probeの起動・結果の証拠保存には接続していない。実行経路は未成立である。`host_supervisor.py:494-501` の `run_supervisor` は `contract_unsupported` で停止し、`host_boundary.py:566-605` のtransportもprepare/executeを同じ理由で拒否する。
 
@@ -30,9 +30,10 @@ host transport・Runner・Engineを結ぶ一方向共有fatal latch、dispatch�
 
 ## 検証
 
-- `./.venv/bin/python -m pytest tests/test_host_probe.py` → **60 passed in 0.16s**。
-- `./.venv/bin/python -m pytest` → **1264 passed in 142.38s**。
+- `./.venv/bin/python -m pytest tests/test_host_probe.py` → **60 passed in 0.11s**。
+- `./.venv/bin/python -m pytest` → **1264 passed in 143.04s**。
 - `lsp diagnostics` → `host_probe.py` はエラー0件。`tests/test_host_probe.py` には今回編集していない行52、96〜97にPyrightエラー4件が残る。
+- FakeAPIがACL handleを`0x1111`から`0x1234`へ差し替える。回帰テストはACL/entryのflag操作と`acl_free`が更新後handleを使い、旧handleをfreeしないことを確認する。
 - 最初の対象テスト実行は `host_probe.py:418-421` の `xattrs_sha256` 内で `IndentationError` を検出した。条件本体の欠落を修正し、対象テストと全suiteを最終コード変更後に再実行して上記結果を得た。
 - テストは合成fixtureと偽native関数を使う。macOSのACL/xattr enforcement、OS資格、実配備資格を示さない。native APIの実物実行、canary作成、metadata変更、escrow移動、dispatch、live replay、provider実走はしていない。
 
