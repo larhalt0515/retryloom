@@ -47,3 +47,9 @@ host transport・Runner・Engineを結ぶ一方向共有fatal latch、dispatch�
 ## 推奨する次手
 
 まず固定probe childとC/S側のcatalog・fixture・証拠照合を接続し、Phase 2のsynthetic end-to-end受入を成立させる。その後、`HostOperationResult`からRunner・Engineの共有latch、cleanup/quarantine、部分reportまでを段階的に接続する。現状のヘルパーテストだけを根拠にPhase 2〜4を受入済みとは扱わない。
+
+## 独立レビューの扱い
+
+レビュー担当は `REVIEW_ADDENDUM3_ACL_XATTR.md` と `REVIEW_SUMMARY.md` を作成したと報告した。これらは本実装・報告へ採用せず、変更・削除せず、自分のcommitにも含めていない。
+
+レビューの「ACL外部buffer境界テスト不足」と「1-bit ACL差分テスト不足」は既存テストと矛盾する。`tests/test_host_probe.py:196-203` はACL buffer長0/4096/4097を検査し、`:326-333` は1-bit差分を拒否する。ACL pointer更新後のflag操作とfreeも`:256-326` で検査する。レビューが挙げたgetterのnative error経路の追加カバレッジは未確認であり、Phase 2受入済みの根拠にはしていない。
