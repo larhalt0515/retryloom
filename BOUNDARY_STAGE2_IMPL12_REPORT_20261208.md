@@ -4,23 +4,23 @@
 開始HEAD: `81ba9bc80feb6de78e5c0d419fba70a239881726`  
 impl11報告 SHA-256: `c0327d1e491d4bb8906a72227c98cf907a504a46fe98148159fd706a18b06c64` — 指定値と一致  
 追補6 SHA-256: `74dc137c029aee2a5c6de76b891b75d419f612dd143610cba6b332422aba7286` — 指定値と一致  
-impl12 code phase commits: `6054e358d55a7f6d9377f456064b3b17d227c1e9`, `d92dcb5caeaca37d9a4fa082f29ec7d8ab59c1ce`
+impl12 code phase commits: `6054e358d55a7f6d9377f456064b3b17d227c1e9`, `d92dcb5caeaca37d9a4fa082f29ec7d8ab59c1ce`, `a5bcf5b16d3464d285202a59eb2f1755014cf452`
 
 ## 結論
 
-**impl12は部分実装であり、コード受入・mode qualification・deployment採用はBLOCKED。** 3種類のsnapshot leaf evidence validatorと、C側snapshot auxiliary producerが未実装のqualification phaseをspawn前に拒否するguardを追加した。reference registry/preflightへの完全統合と§9.1の後続実装は未達であり、全機能完成とは扱わない。`ready=false`、production gate閉鎖を維持した。
+**impl12は部分実装であり、コード受入・mode qualification・deployment採用はBLOCKED。** 3種類のsnapshot leaf evidence validatorと、C snapshot auxiliary interface未実装時のqualification invocation guardを追加した。lower-level guardはfixture setup/P spawn前に拒否するが、その入口はaggregate S起動後である。現行catalogは既存のcatalog preflightでaggregate起動前に拒否される。reference registry/preflightへの完全統合と§9.1の後続実装は未達であり、全機能完成とは扱わない。`ready=false`、production gate閉鎖を維持した。
 
 ## 実装・commit範囲
 
-`host_probe.py`に`DirectoryEntriesEvidence v1`、`SnapshotContentEvidence v1`、`StopSnapshotEvidence v1`の厳格validatorを追加した。directory名のcanonical base64・昇順・重複・禁止名、metadata digest/target/position/kind、非秘密fixture原本と最大256-byteのexact content、BlobRef、StopのPID順・PGID・`Hobj([members])`を照合する。native metadataでは追補6が許可するsupervisor/cleanupの組合せを受け入れ、position validationは維持した。通常Stop snapshotはsupervisor actor、予約`observer-control`はcontroller actorに限定する。
+`host_probe.py`に`DirectoryEntriesEvidence v1`、`SnapshotContentEvidence v1`、`StopSnapshotEvidence v1`の厳格validatorを追加した。directory名のcanonical base64・昇順・重複・禁止名、metadata digest/target/position/kind、非秘密fixture原本と最大256-byteのexact content、BlobRefを照合する。StopではmembersのPID昇順/一意性、receipt分類PIDの相互非重複・membersへの包含、record/receipt PGID、`Hobj([members])`を照合する。escaped memberはreceipt PGIDと異なるPGIDでも受け入れる。native metadataでは追補6が許可するsupervisor/cleanupの組合せを受け入れ、position validationは維持した。通常Stop snapshotはsupervisor actor、予約`observer-control`はcontroller actorに限定する。
 
-`tests/test_host_probe.py`に正常・不正version/bool・予約ID・directory名・metadata/content不一致・Stop actor/PID不一致の合成validator試験を追加した。合成fixtureはvalidatorの反例試験だけであり、native qualificationや実物positive controlの証拠ではない。
+`tests/test_host_probe.py`に正常・不正version/bool・予約ID・directory名・metadata/content不一致・Stop actor・escaped member・分類subset・snapshot hash tamperの合成validator試験を追加した。hash tamper試験では分類PIDをtampered PIDへ合わせ、subset guardを通したうえでhash不一致を確認する。合成fixtureはvalidatorの反例試験だけであり、native qualificationや実物positive controlの証拠ではない。
 
-commit `6054e358d55a7f6d9377f456064b3b17d227c1e9`は`host_probe.py`と`tests/test_host_probe.py`だけ、commit `d92dcb5caeaca37d9a4fa082f29ec7d8ab59c1ce`は`host_boundary.py`と`tests/test_host_boundary.py`だけを含む。後者はC snapshot auxiliary interfaceが未実装の間、qualificationを`contract_unsupported`でsetup前に拒否する。`host_supervisor.py`、`tests/test_host_supervisor_ipc.py`、未追跡`tests/test_host_operation_issuance.py`はcommitに含めず編集していない。開始時からのsupervisor WIPとIPC test WIPは対象テスト計画に残した。issuance testは未追跡のまま保全した。後者2つのsha256はそれぞれ`1687dfda6fa16200ebb3ec3c7608917d43cc4d663975863e37dd5fb11e81b1e7`、`199a289fe382c47918a9ccef74666e83a50b09569e2d8e10afcf4a96bbac894a`。`host_supervisor.py`の検証時sha256は`edc8041d542e8f171a8adf6ac401f30e140c0592d3a5623e6083c6166f9b2b6e`。追補4〜6、その他の未追跡・`.bak`/`.orig`等は変更・削除・移動・commit収録していない。
+commit `6054e358d55a7f6d9377f456064b3b17d227c1e9`は`host_probe.py`と`tests/test_host_probe.py`だけ、commit `d92dcb5caeaca37d9a4fa082f29ec7d8ab59c1ce`は`host_boundary.py`と`tests/test_host_boundary.py`だけを含む。後者のinvocation guardはfixture setup/P spawn前に拒否するが、呼出元ではaggregate Sが既に起動済みである。現行catalogは既存catalog preflightでaggregate起動前に拒否される。commit `a5bcf5b16d3464d285202a59eb2f1755014cf452`は`host_probe.py`と`tests/test_host_probe.py`のStop receipt membership/hash修正だけを含む。`host_supervisor.py`、`tests/test_host_supervisor_ipc.py`、未追跡`tests/test_host_operation_issuance.py`はcommitに含めず編集していない。開始時からのsupervisor WIPとIPC test WIPは対象テスト計画に残した。issuance testは未追跡のまま保全した。後者2つのsha256はそれぞれ`1687dfda6fa16200ebb3ec3c7608917d43cc4d663975863e37dd5fb11e81b1e7`、`199a289fe382c47918a9ccef74666e83a50b09569e2d8e10afcf4a96bbac894a`。`host_supervisor.py`の検証時sha256は`edc8041d542e8f171a8adf6ac401f30e140c0592d3a5623e6083c6166f9b2b6e`。追補4〜6、その他の未追跡・`.bak`/`.orig`等は変更・削除・移動・commit収録していない。
 
 ## 未実装・fail-closed境界
 
-§9.1 phase 1も未完了である。leaf validatorは独立関数であり、全schema/type別reference registry、snapshot auxiliary producer/validatorによる完全な参照閉包、recipe preflightとの全catalog接続はない。phase 2ではC leaf producer未実装を理由にqualificationを`contract_unsupported`でfixture setup前に拒否するguardのみ追加した。後続の次の必須作業も未実装である。
+§9.1 phase 1も未完了である。leaf validatorは独立関数であり、全schema/type別reference registry、snapshot auxiliary producer/validatorによる完全な参照閉包、recipe preflightとの全catalog接続はない。phase 2ではC leaf producer未実装を理由にqualification invocationをfixture setup/P spawn前に`contract_unsupported`で拒否するguardのみ追加した。このguard呼出元はaggregate S起動後だが、現行catalogは上流preflightでaggregate起動前に拒否される。後続の次の必須作業も未実装である。
 
 - C/S native/process/raw/socket/cleanup producersと全spawn audit、S-invocation v2 / S-cleanup v2 / C QualificationInvocationRecord v2、raw input保存とshared stop/drain budget。
 - fixed helper literal・固定argv・3 trial、group_v1残差分と`group_ready_sha256` closure。
@@ -55,19 +55,28 @@ phase guard後の直接影響test:
 66 passed in 3.65s; exit 0
 ```
 
-追補6 §9.2の対象14ファイルと未追跡issuance testを最終candidateで実行した:
+追補6 §9.2の対象14ファイルと未追跡issuance testをStopSnapshot correction後のcode candidate（commit `a5bcf5b16d3464d285202a59eb2f1755014cf452`）で実行した:
 
 ```text
 ./.venv/bin/python -m pytest -q tests/test_host_qualification.py tests/test_host_probe.py tests/test_host_boundary.py tests/test_host_policy.py tests/test_host_protocol.py tests/test_host_artifacts.py tests/test_host_supervisor_ipc.py tests/test_host_supervisor_macos.py tests/test_host_deployment_pin.py tests/test_host_phase3_runner.py tests/test_host_phase4.py tests/test_host_auth_environment.py tests/test_host_operation_issuance.py tests/test_cli.py
-666 passed in 15.15s; exit 0
+666 passed in 15.19s; exit 0
 ```
 
-commit後、コードを変更せず全suiteを1回実行した:
+StopSnapshot leaf test file単独:
+
+```text
+./.venv/bin/python -m pytest -q tests/test_host_probe.py
+174 passed in 7.45s; exit 0
+```
+
+最終candidateの全suiteを1回実行した:
 
 ```text
 ./.venv/bin/python -m pytest -q
-1596 passed in 165.34s (0:02:45); exit 0
+1 failed, 1595 passed in 154.13s; exit 1
 ```
+
+唯一の失敗は`tests/test_guest_runtime.py::test_fake_descendant_terminated_on_timeout_or_leader_exit[False]`で、0.3秒timeout時に`stdout`が空だった。全suite後に同じtest IDを単独実行すると`1 passed in 2.76s`だった。suite全体の失敗は残したまま報告し、skip/xfail化や期待値変更はしていない。
 
 また`./.venv/bin/retryloom --help`は実entryからCLI helpを表示して終了した。wheel build/entry、qualification source entry、native runtimeは未検証。impl11の過去成績はimpl12の結果として再利用していない。
 
@@ -75,7 +84,7 @@ commit後、コードを変更せず全suiteを1回実行した:
 
 | 判定 | 状態 | 根拠 |
 |---|---|---|
-| impl11/impl12コード受入 | **BLOCKED** | Addendum6で定義されたqualification preflight拒否guardとleaf validators、対象/全suiteは緑だが、全reference registry/producers、§9.1 phase 2–5、全diff/両包装/迂回路reviewが未達 |
+| impl11/impl12コード受入 | **BLOCKED** | leaf validatorsとinvocation-level fail-closed guardまで。14-file targetは緑だが全suiteは1件失敗。全reference registry/producers、§9.1 phase 2–5、全diff/両包装/迂回路reviewも未達 |
 | mode qualification | **BLOCKED** | U1–U7未解決・未確認、適格private layout未確認、native/helper実測とcomplete closureなし |
 | deployment採用 | **BLOCKED** | mode PASSと独立export verifier/実物registrationなし。pin/trust manifest/approvalは作成・採用せず、所在・hash照合は該当なし |
 | live・段1受入・Step 5・release | **未実施 / BLOCKED** | 採用後の別工程。実施なし |
@@ -84,4 +93,4 @@ provider dispatch、live replay（`replay --execute`/`--host-auth`）、認証�
 
 ## 次ラン推奨
 
-**実装継続を推奨する。** まずC snapshot auxiliaryのupper-record参照fieldとexpected fixture/native inputsを閉じたschemaで実装し、leaf producer/reference registry/preflightを統合する。その後S/C v2 producerとspawn audit、fixed helper/group closure、独立export verifier・publication guard、writer/entry reviewを順番に進める。Luna / highを推奨する。U1–U5/U7は確定recipe・OS根拠・owner値が揃った場合だけ設計追補へ戻し、U6は所有者が選んだ実在private layoutの適格性が確認できるまでBLOCKEDを維持する。pin/adoptionは全条件が独立検証された後だけ行う。
+**実装継続を推奨する。** 次ランは§9.1順を守り、まず§4.3–4.5に確定記載されたschema/type別reference registryとstrict validatorを実装し、spawn-zero recipe preflightへ接続する。producerが未実装の記録はrequired能力として`contract_unsupported`のまま拒否し、合成試験だけで実物成功扱いにしない。その後にC/S v2 producers・spawn audit、fixed helper/group closure、Invocation→Detail→aggregate verifier/publication guard、writer/source/wheel reviewを順に進める。Luna / highを推奨する。U1–U5/U7はrecipe・OS根拠・owner値を確定する設計追補が必要な場合だけそこで止める。U6は所有者が選ぶ実在private layoutの適格性確認までBLOCKEDを維持し、pin/adoptionは全条件が独立検証された後だけ行う。
