@@ -1226,12 +1226,25 @@ def validate_qualification_snapshot_chain(
     TargetSnapshot metadata edges belong to this writer; `auxiliary_source` is
     the parsed record holding that writer's snapshot_auxiliary_sha256.
     """
-    actor = {"controller": "C", "supervisor": "S"}.get(observer)
+    actor = ({"controller": "C", "supervisor": "S"}.get(observer)
+             if type(observer) is str else None)
     if (actor is None or type(snapshot_sources) is not list or not snapshot_sources or
             type(auxiliary_source) is not tuple or len(auxiliary_source) != 2 or
+            type(auxiliary_source[0]) is not str or
             type(metadata_hfiles) is not dict or type(native_hfiles) is not dict or
             type(auxiliary_hfiles) is not dict):
         _fail("invalid qualification snapshot chain")
+    _session({"run_id": run_id, "nonce": nonce, "request_sha256": request_sha256}, {})
+    _invocation_id(invocation_id, {})
+    allowed_sources = {
+        "QualificationInvocationRecord": {"FixturesRecord", "ControllerObservation",
+                                           "CleanupObservation"},
+        "SupervisorInvocationEvidence": {"SupervisorInvocationEvidence"},
+        "SupervisorCleanupEvidence": {"SupervisorCleanupEvidence"},
+    }
+    source_types = allowed_sources.get(auxiliary_source[0])
+    if source_types is None:
+        _fail("invalid snapshot auxiliary source")
     auxiliary_name = f"{auxiliary_source[0]}.snapshot_auxiliary_sha256"
     auxiliary_edge = _EDGES_BY_NAME.get(auxiliary_name)
     if auxiliary_edge is None or auxiliary_edge.actor != actor:
@@ -1244,6 +1257,10 @@ def validate_qualification_snapshot_chain(
         if type(item) is not tuple or len(item) != 2:
             _fail("invalid qualification snapshot source")
         source, value = item
+        if type(source) is not str or source not in source_types:
+            _fail("snapshot source does not belong to auxiliary writer")
+        if source == auxiliary_source[0] and value != auxiliary_source[1]:
+            _fail("snapshot source and auxiliary source differ")
         edges = [edge for edge in _EDGES_BY_SOURCE.get(source, ())
                  if edge.path[-1] == "metadata_sha256"]
         if not edges:

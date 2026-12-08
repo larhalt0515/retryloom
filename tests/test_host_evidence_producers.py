@@ -217,6 +217,104 @@ def test_native_snapshot_produces_metadata_native_and_leaf_chain(tmp_path):
         expected_contents={("fixture-file", "before", "node"): b"non-secret fixture\n"})
 
 
+def _snapshot_chain_fixture(tmp_path):
+    root = _layout(tmp_path)
+    (root / "other").write_bytes(b"non-secret fixture\n")
+    evidence = _observe(
+        {"target_id": "fixture-file", "path": str(root / "file"),
+         "peer_path": str(root / "other")}, FakeNativeAPI(),
+        expected_contents={"node": b"non-secret fixture\n",
+                           "peer": b"non-secret fixture\n"})
+    record = {"before": [dict(evidence.target_snapshot)], "after": [],
+              "snapshot_auxiliary_sha256": sorted(evidence.auxiliary)}
+    return {
+        "snapshot_sources": [("SupervisorInvocationEvidence", record)],
+        "auxiliary_source": ("SupervisorInvocationEvidence", record),
+        "metadata_hfiles": dict(evidence.metadata),
+        "native_hfiles": dict(evidence.native),
+        "auxiliary_hfiles": dict(evidence.auxiliary),
+        **BINDING, "observer": "supervisor",
+        "raw_contents": dict(evidence.raw_contents),
+        "expected_contents": {
+            ("fixture-file", "before", position): b"non-secret fixture\n"
+            for position in ("node", "peer")
+        },
+    }
+
+
+def _replace_auxiliary(chain, contract, change):
+    records = chain["auxiliary_hfiles"]
+    for digest, raw in records.items():
+        leaf = host_protocol.decode_json_document(raw, limit=65_536)
+        if leaf["contract_id"] == contract:
+            break
+    else:
+        raise StopIteration
+    change(leaf)
+    raw = host_protocol.canonical_bytes(leaf) + b"\n"
+    del records[digest]
+    records[hashlib.sha256(raw).hexdigest()] = raw
+    chain["auxiliary_source"][1]["snapshot_auxiliary_sha256"] = sorted(records)
+
+
+def test_snapshot_chain_accepts_shared_raw_blob_for_distinct_slots(tmp_path):
+    chain = _snapshot_chain_fixture(tmp_path)
+    assert len(chain["raw_contents"]) == 1
+    host_evidence.validate_qualification_snapshot_chain(**chain)
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "unused", "actor", "moment", "session", "target", "position",
+    "metadata", "bool", "null", "extra", "raw", "expected", "oversized",
+    "directory_order", "directory_duplicate", "duplicate_slot", "wrong_source",
+    "different_source", "invalid_session",
+])
+def test_snapshot_chain_rejects_invalid_auxiliary_closure(tmp_path, case):
+    chain = _snapshot_chain_fixture(tmp_path)
+    content = "qualification_snapshot_content_v1"
+    directory = "qualification_directory_entries_v1"
+    if case == "missing":
+        chain["auxiliary_hfiles"].pop(next(iter(chain["auxiliary_hfiles"])))
+    elif case == "unused":
+        chain["auxiliary_source"][1]["snapshot_auxiliary_sha256"].pop()
+    elif case in ("actor", "moment", "session", "target", "position", "metadata",
+                  "bool", "null", "extra"):
+        field, value = {
+            "actor": ("observer", "controller"), "moment": ("moment", "after"),
+            "session": ("nonce", "f" * 64), "target": ("target_id", "other"),
+            "position": ("position", "parent"), "metadata": ("metadata_sha256", "f" * 64),
+            "bool": ("schema_version", True), "null": ("content", None),
+            "extra": ("extra", 1),
+        }[case]
+        _replace_auxiliary(chain, content, lambda leaf: leaf.update({field: value}))
+    elif case == "raw":
+        chain["raw_contents"][next(iter(chain["raw_contents"]))] = b"wrong"
+    elif case == "expected":
+        chain["expected_contents"][("fixture-file", "before", "node")] = b"wrong"
+    elif case == "oversized":
+        chain["expected_contents"][("fixture-file", "before", "node")] = b"x" * 257
+    elif case == "directory_order":
+        _replace_auxiliary(chain, directory,
+                           lambda leaf: leaf["entries_b64"].reverse())
+    elif case == "directory_duplicate":
+        _replace_auxiliary(chain, directory,
+                           lambda leaf: leaf["entries_b64"].append(leaf["entries_b64"][0]))
+    elif case == "duplicate_slot":
+        _replace_auxiliary(chain, content, lambda leaf: leaf.update(
+            {"position": "peer" if leaf["position"] == "node" else "node"}))
+    elif case == "wrong_source":
+        chain["snapshot_sources"] = [("SupervisorCleanupEvidence",
+                                       chain["snapshot_sources"][0][1])]
+    elif case == "different_source":
+        chain["snapshot_sources"] = [("SupervisorInvocationEvidence",
+                                       {**chain["snapshot_sources"][0][1], "after": [],
+                                        "snapshot_auxiliary_sha256": []})]
+    else:
+        chain["nonce"] = None
+    with pytest.raises(HostPolicyError):
+        host_evidence.validate_qualification_snapshot_chain(**chain)
+
+
 def test_native_snapshot_records_absent_node_without_native_or_leaf(tmp_path):
     root = _layout(tmp_path)
     target = {"target_id": "fixture-gone", "path": str(root / "gone"), "peer_path": None}

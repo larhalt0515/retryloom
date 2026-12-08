@@ -1030,9 +1030,10 @@ def test_qualification_snapshot_chain_resolves_metadata_native_and_auxiliary():
     snapshot = {"target_id": "fixture", "node": observed["node"],
                 "parent": observed["parent"], "peer": None, "peer_parent": None,
                 "metadata_sha256": metadata_digest}
-    source = ("SupervisorInvocationEvidence", {"before": [], "after": [snapshot]})
-    aux_source = ("SupervisorInvocationEvidence",
-                  {"snapshot_auxiliary_sha256": sorted(auxiliary)})
+    source_value = {"before": [], "after": [snapshot],
+                    "snapshot_auxiliary_sha256": sorted(auxiliary)}
+    source = ("SupervisorInvocationEvidence", source_value)
+    aux_source = ("SupervisorInvocationEvidence", source_value)
     args = dict(session, invocation_id="00000000", observer="supervisor",
                 raw_contents={hashlib.sha256(content_raw).hexdigest(): content_raw},
                 expected_contents={("fixture", "after", "node"): content_raw})
