@@ -2,66 +2,73 @@
 
 日付: 2026-12-08  
 開始HEAD: `035dc59a3f6d107d724c1006f6d01001dd4d1e71`  
-追補6 SHA-256: `74dc137c029aee2a5c6de76b891b75d419f612dd143610cba6b332422aba7286` — 指定値と一致
+追補6 SHA-256: `74dc137c029aee2a5c6de76b891b75d419f612dd143610cba6b332422aba7286` — 指定値と一致  
+impl11ソースphase commit: `87944e4f1d49e3219ec24f2b5ca1928f42f1e208`
 
 ## 結論
 
-**impl11の実装・コード受入は未達。4段階判定すべてBLOCKEDであり、完了報告ではない。** 本ランではソースコードの編集・pin/trust manifest/approvalの作成・採用・実物qualificationを行っていない。`ready=false`、production gate閉鎖を維持する。
+**impl11は部分実装で、コード受入・mode qualification・deployment採用はBLOCKED。** 全suiteは最終作業ツリーで緑だが、追補6の必須producer・reference closure・fixed helper・独立export verifier等が未実装であり、テスト成功を全機能完成へ読み替えない。`ready=false`、production gate閉鎖を維持した。
 
-## 適用文書・現状確認
+## 状態・出自
 
-追補6 §0の適用順を確認し、canonical設計、追補1〜5、impl10報告およびcanonical archiveのINDEX/README/STATUS/DECISIONSを参照した。追補6のSHA-256は一致した。I10のSHA-256は`26afe7eaea91c95876acc40f316a41c29cef925c10955e8078764ce0147cd1d4`。追補5の指定SHA-256も一致する。
+- 追補6 §0の適用順、canonical設計、追補1〜5、impl10報告およびcanonical archiveを参照した。impl10報告SHA-256は`26afe7eaea91c95876acc40f316a41c29cef925c10955e8078764ce0147cd1d4`。
+- 開始時からのWIP: `src/retryloom/replay/host_supervisor.py` SHA-256 `d88718797891bb344d710f927b06b527392690e95f92110ef1f01e098d99244c`、`tests/test_host_supervisor_ipc.py` SHA-256 `1687dfda6fa16200ebb3ec3c7608917d43cc4d663975863e37dd5fb11e81b1e7`。後者は未編集。前者はWIPとimpl11変更が同一ファイルに混在するため、commitには選択したimpl11 hunksだけを含め、混在hunkを残した。
+- `tests/test_host_operation_issuance.py` は開始時から未追跡、SHA-256 `199a289fe382c47918a9ccef74666e83a50b09569e2d8e10afcf4a96bbac894a`。変更・削除せず対象テストとして実行した。
+- 追補4〜6、その他の未追跡文書、`.bak`/`.orig`、ローカル設定、別ツリーは変更・削除・移動・commit収録していない。`git checkout/reset/clean`は実行していない。
 
-HEADは指定値と一致した。開始時からある追跡対象WIPの内容は編集していない。
+## 実装した範囲
 
-| path | 本ランで確認したSHA-256 | 出自・扱い |
-|---|---|---|
-| `src/retryloom/replay/host_supervisor.py` | `d88718797891bb344d710f927b06b527392690e95f92110ef1f01e098d99244c` | 開始時WIP。impl11差分へ取り込まず、維持 |
-| `tests/test_host_supervisor_ipc.py` | `1687dfda6fa16200ebb3ec3c7608917d43cc4d663975863e37dd5fb11e81b1e7` | 開始時WIP。impl11差分へ取り込まず、維持 |
-| `tests/test_host_operation_issuance.py` | `199a289fe382c47918a9ccef74666e83a50b09569e2d8e10afcf4a96bbac894a` | 開始時未追跡。維持し、対象テストとして実行 |
+1. `host_probe.py`にObserverControlEvidence v2 / ObserverControlTrial v1の閉じたschema検証と、sample Hfile/raw stdout・stderr、StopSnapshot Hfile、socket Hfile、session/context/tool hashを照合するvalidatorを追加した。合成fixtureで欠落・重複・順序違い・型違い・session違い・fault・digest改竄を検査した。固定helperのspawn・3 trial実走はない。
+2. group-ready S recordの作成/C側検証と、全PGID memberを列挙しPID identityの変化を拒否するsnapshot関数を追加した。Cはcomplete-group snapshotをgroup-ready recordと比較する。S-invocation v2の`group_ready_sha256` closureは未実装。混在WIPのため、Sのcancel時再snapshot変更はソースphase commitから除外され、作業ツリー差分に残る。
+3. AF_UNIX `SO_ACCEPTCONN`相当の`OSError(42, "Protocol not available")`を注入するテストで、実際のpartial SocketEvidenceRecord Hfileにerrno 42が保存され、complete recordとしては拒否されることを確認した。これはnative getsockopt実測ではない。
+4. `QualificationOutcome.passed`は`false`のまま。成功Completion/receipt、pin/trust manifest/approvalを作成・採用していない。
 
-開始時からあるその他の未追跡仕様・`.bak`/`.orig`・ローカル設定・benchmark・別ツリーは変更、削除、移動していない。`git checkout/reset/clean`は実行していない。追補4〜6も変更・削除・移動・commit収録していない。
+## 未実装・拒否境界
 
-## 実装状況と拒否境界
+次の定義済み必須実装が残るため、impl11コード受入はBLOCKED:
 
-現行コードには、資格確認の全catalogを走行前に検査し、`alias_denial`/`runtime_access`/`ipc_minimum`を`probe_failed`・private reason `recipe_unversioned`で拒否し、`leader_exit`/`pipe_hold`を`contract_unsupported`で拒否する経路がある。`QualificationOutcome.passed`は常にfalseで、集約receiptがない状態を成功扱いしない。これらは本ランの新規実装ではなく、開始時コードの状態である。既存テストにも当該拒否ケースがある。
+- schema/type別の全reference registry、`DirectoryEntriesEvidence`・`SnapshotContentEvidence`・`StopSnapshotEvidence`とsnapshot auxiliaryのproducer/validator、S native/process/raw/socket/cleanup producer、raw inputの保存。
+- S-invocation v2 / S-cleanup v2 / C `QualificationInvocationRecord` v2、Invocation→Detail→aggregateの閉包、独立export verifier、Completion/receipt公開guard。
+- 固定helper literal、固定argv、observer capability-controlの3 trial実行と実spawn/FD/runtime pin binding。
+- source/wheel各entryの実起動、fixed writer/non-adoption経路、全入口・全差分review。
 
-一方、追補6で追加・改版されたschema/type別reference closure、observer-control v2のfixed helper/3 trial、group-ready証拠、S native/process/raw/cleanup producer、cleanup後Detail、Completion v2、独立export verifier、source/wheel entry包装・全入口reviewは本ランで実装していない。U1〜U7は解決した扱いにせず、該当能力をPASSへ昇格させていない。特に適格private layoutは確認しておらず、native qualificationは開始していない。Darwinの`SO_ACCEPTCONN` error 42を省略してPASSにする処理も追加していない。
-
-したがって、拒否経路の一部が既に存在することやテストが緑であることをimpl11受入・全機能完成とは扱わない。コード差分を作っていないため、本ランの実装commitはない。現在HEAD `035dc59a3f6d107d724c1006f6d01001dd4d1e71`は開始点であり、本ラン成果commitではない。
+Addendum6 §10の未決U1〜U7も解決していない: U1 alias recipe、U2 runtime_access完全recipe、U3 IPC per-service recipe、U4 leader_exit/pipe_hold同期、U5 locator OS recipe/owner値、U6 適格private layout、U7 Unix listener strategy。対応能力はunsupported/未確認のまま。U1〜U5/U7を埋める新しい正解を推測せず、U6の不在からnative mode qualificationを開始しなかった。
 
 ## 検証
 
 Python `3.14.6`、Retryloom `0.1.0`、pytest `8.4.2`。
 
-対象テストは§9.2に列挙された全ファイルと未追跡issuance testを実行した。
+追補6 §9.2の対象14ファイルと開始時未追跡issuance testを、最後のコード編集後に実行した:
 
 ```text
 ./.venv/bin/python -m pytest -q tests/test_host_qualification.py tests/test_host_probe.py tests/test_host_boundary.py tests/test_host_policy.py tests/test_host_protocol.py tests/test_host_artifacts.py tests/test_host_supervisor_ipc.py tests/test_host_supervisor_macos.py tests/test_host_deployment_pin.py tests/test_host_phase3_runner.py tests/test_host_phase4.py tests/test_host_auth_environment.py tests/test_host_operation_issuance.py tests/test_cli.py
-632 passed in 18.96s; exit 0
 ```
 
-全suiteは最終コード状態で一度実行した。
+結果: **658 passed, 2 failed in 20.75s; exit 1**。
+
+- `tests/test_host_boundary.py::test_synthetic_prepare_runs_fixed_provider_suite_end_to_end`: invocation `00000007`のlaunch/running record待ちが失敗。これは開始前の全suiteでも同一testが失敗していた。最終全suiteでは通過した。
+- `tests/test_host_phase4.py::test_cleanup_failure_stops_engine_and_preserves_sealed_result[cleanup_returns_error]`: この対象実行ではsupervisor数が1、期待値3。単独実行は`1 passed in 0.27s`、最終全suiteでも通過した。対象実行時の順序依存要因は特定できていない。
+
+ユーザー指定どおり、最終作業ツリーで全suiteを一度実行した:
 
 ```text
 ./.venv/bin/python -m pytest -q
+pytest: 1590 passed in 176.67s (0:02:56); exit 0
 ```
 
-結果: **1 failed, 1561 passed in 152.22s; exit 1**。失敗は`tests/test_host_boundary.py::test_synthetic_prepare_runs_fixed_provider_suite_end_to_end`。`00000007.launch.json`を期限内に読み取れず、`probe record wait timed out`となった（`local://1.log`）。対象テスト群では同じtest fileを含め632件が通ったが、全suite失敗を解消したとは主張しない。同じ全suiteを再実行しておらず、原因は未確定である。再実行による修正確認も未実施。
-
-`git diff --check`はexit 0。プロダクトコードの最終差分は本ランにない。差分検証で確認した開始時WIP以外の変更は、この報告書のみ。
+全suiteは緑だが、上記の対象実行失敗を隠さず記録する。最終全suiteはソースphase commit前の完全作業ツリーで実行しており、commitから除外した混在supervisor hunksを含む。native qualification、実private layout、source/wheel entryの実起動・独立reviewは未検証。
 
 ## 4段階判定
 
 | 判定 | 状態 | 根拠 |
 |---|---|---|
-| impl10/impl11コード受入 | **BLOCKED** | impl11必須差分を実装しておらず、source/wheel両entryの実起動・全入口reviewも未実施。対象testsは緑だが全suiteは1件失敗 |
-| mode qualification | **BLOCKED** | U1〜U7、raw/reference closure、Completion・独立verifier、適格private layoutが未確認。qualification実走なし |
-| deployment採用 | **BLOCKED** | 新たなpin/trust manifest/approvalは作成・採用していない。採用可能なmode qualification証拠・locator実測なし |
+| impl10/impl11コード受入 | **BLOCKED** | §9必須producer・reference closure・helper・独立verifier・entry review未達。対象test実行に2 failureあり |
+| mode qualification | **BLOCKED** | U1〜U7未決/未確認、eligible private layoutなし、native/helper実走なし |
+| deployment採用 | **BLOCKED** | qualification/export閉包なし。pin/trust manifest/approvalは作成・採用せず、所在/hashは該当なし |
 | live・段1受入・Step 5・release | **未実施 / BLOCKED** | 採用後の別工程。実施なし |
 
-Pin/trust manifest/approvalの所在・hashは、本ランで新規作成・採用していないため該当なし。既存物を作成済み・採用済みと主張しない。provider dispatch、live replay（`replay --execute`/`--host-auth`）、認証情報参照・転送、課金、push、削除、原本上書き、公開、absence観測契約変更は行っていない。
+provider dispatch、live replay（`replay --execute`/`--host-auth`）、認証情報参照・転送、課金・契約、保存リセ消費、push、削除・原本上書き、公開・個人情報開示、absence観測契約変更は行っていない。
 
 ## 次ラン推奨
 
-**設計追補を先行する。** U1〜U5/U7の未決、group/native能力の実物要件、source/wheel qualificationを埋めるための必要資料・ownerが選ぶ実物locatorが揃っていない状態で実装者が補完値を選べない。まず選択肢と不足する解除証拠を追補として確定し、その後Luna highで§9.1順に実装する。実装ランでは実データに触れず、U6のabsence変更も採用しない。未追跡WIP・backup類はcandidateへ含めず、変更の由来を分離してから最終候補を固定する。
+**実装ランを続ける。** 追補6で閉じているS/C v2 record、leaf evidence producer/reference registry、fixed helperとspawn binding、independent export verifierをLuna highで実装し、unsupported guardとpassed=falseを維持する。U1〜U5/U7は正解資料・owner値が揃った場合にのみ設計追補へ戻し、U6は適格な実在private layoutが確認できるまでBLOCKEDとする。pin/adoptionは全条件成立後だけ行う。
