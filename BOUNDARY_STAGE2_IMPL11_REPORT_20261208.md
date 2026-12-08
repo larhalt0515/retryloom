@@ -3,7 +3,7 @@
 日付: 2026-12-08  
 開始HEAD: `035dc59a3f6d107d724c1006f6d01001dd4d1e71`  
 追補6 SHA-256: `74dc137c029aee2a5c6de76b891b75d419f612dd143610cba6b332422aba7286` — 指定値と一致  
-impl11ソースphase commit: `87944e4f1d49e3219ec24f2b5ca1928f42f1e208`
+impl11ソースphase commits: `87944e4f1d49e3219ec24f2b5ca1928f42f1e208`, `c7e3d4fdd1843afd18c651e18a95970c98fefff6`
 
 ## 結論
 
@@ -19,7 +19,7 @@ impl11ソースphase commit: `87944e4f1d49e3219ec24f2b5ca1928f42f1e208`
 ## 実装した範囲
 
 1. `host_probe.py`にObserverControlEvidence v2 / ObserverControlTrial v1の閉じたschema検証と、sample Hfile/raw stdout・stderr、StopSnapshot Hfile、socket Hfile、session/context/tool hashを照合するvalidatorを追加した。合成fixtureで欠落・重複・順序違い・型違い・session違い・fault・digest改竄を検査した。固定helperのspawn・3 trial実走はない。
-2. group-ready S recordの作成/C側検証と、全PGID memberを列挙しPID identityの変化を拒否するsnapshot関数を追加した。Cはcomplete-group snapshotをgroup-ready recordと比較する。S-invocation v2の`group_ready_sha256` closureは未実装。混在WIPのため、Sのcancel時再snapshot変更はソースphase commitから除外され、作業ツリー差分に残る。
+2. group-ready S recordの作成/C側検証、全PGID memberを列挙するsnapshot関数、および同一invocation deadline内で不完全・一時変化snapshotを再試行する処理を追加した。3 identityの固定chainがそろうまでrecordをpublishしない。Cはcomplete-group snapshotを照合する。S-invocation v2の`group_ready_sha256` closureは未実装。cancel時再snapshotは作業ツリーにあるが、混在WIPのため未commit。
 3. AF_UNIX `SO_ACCEPTCONN`相当の`OSError(42, "Protocol not available")`を注入するテストで、実際のpartial SocketEvidenceRecord Hfileにerrno 42が保存され、complete recordとしては拒否されることを確認した。これはnative getsockopt実測ではない。
 4. `QualificationOutcome.passed`は`false`のまま。成功Completion/receipt、pin/trust manifest/approvalを作成・採用していない。
 
@@ -44,19 +44,18 @@ Python `3.14.6`、Retryloom `0.1.0`、pytest `8.4.2`。
 ./.venv/bin/python -m pytest -q tests/test_host_qualification.py tests/test_host_probe.py tests/test_host_boundary.py tests/test_host_policy.py tests/test_host_protocol.py tests/test_host_artifacts.py tests/test_host_supervisor_ipc.py tests/test_host_supervisor_macos.py tests/test_host_deployment_pin.py tests/test_host_phase3_runner.py tests/test_host_phase4.py tests/test_host_auth_environment.py tests/test_host_operation_issuance.py tests/test_cli.py
 ```
 
-結果: **658 passed, 2 failed in 20.75s; exit 1**。
+最終コード編集後の対象14ファイル実行結果: **661 passed in 14.52s; exit 0**。追加した`tests/test_host_qualification.py::test_group_ready_waits_for_complete_three_process_snapshot`は、snapshot churn後に1→2→3 identityへ揃う経路を確認する。
 
-- `tests/test_host_boundary.py::test_synthetic_prepare_runs_fixed_provider_suite_end_to_end`: invocation `00000007`のlaunch/running record待ちが失敗。これは開始前の全suiteでも同一testが失敗していた。最終全suiteでは通過した。
-- `tests/test_host_phase4.py::test_cleanup_failure_stops_engine_and_preserves_sealed_result[cleanup_returns_error]`: この対象実行ではsupervisor数が1、期待値3。単独実行は`1 passed in 0.27s`、最終全suiteでも通過した。対象実行時の順序依存要因は特定できていない。
+参考: retry追加前の対象実行では2件失敗したが、最終対象実行と最終全suiteでは再現しなかった。単独実行したPhase4の失敗testも1 passed。失敗履歴は当時の観測であり、最終候補の判定には下記最終結果を用いる。
 
 ユーザー指定どおり、最終作業ツリーで全suiteを一度実行した:
 
 ```text
 ./.venv/bin/python -m pytest -q
-pytest: 1590 passed in 176.67s (0:02:56); exit 0
+pytest: 1591 passed in 159.81s (0:02:39); exit 0
 ```
 
-全suiteは緑だが、上記の対象実行失敗を隠さず記録する。最終全suiteはソースphase commit前の完全作業ツリーで実行しており、commitから除外した混在supervisor hunksを含む。native qualification、実private layout、source/wheel entryの実起動・独立reviewは未検証。
+全suiteは最終コード編集後の作業ツリーで実行した。ソースphase commitsはこの検証後に作成し、混在supervisor hunksを除外したため、テスト対象作業ツリーとcommit treeは完全一致しない。native qualification、実private layout、source/wheel entryの実起動・独立reviewは未検証。
 
 ## 4段階判定
 
