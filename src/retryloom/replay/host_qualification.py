@@ -98,14 +98,16 @@ def _unsupported_catalog_reason(catalog: tuple) -> tuple[str, str | None] | None
 
 def _require_supported_catalog(registry) -> None:
     reason = _unsupported_catalog_reason(registry.catalog)
-    if reason is not None:
-        wire_code, private_reason = reason
-        error = ProtocolError(
-            "qualification catalog contains unsupported recipes", wire_code,
-        )
-        if private_reason is not None:
-            error.private_reason = private_reason
-        raise error
+    if reason is None:
+        raise ProtocolError("qualification evidence contract unavailable",
+                            "contract_unsupported")
+    wire_code, private_reason = reason
+    error = ProtocolError(
+        "qualification catalog contains unsupported recipes", wire_code,
+    )
+    if private_reason is not None:
+        error.private_reason = private_reason
+    raise error
 
 
 def invocation_deadline_ns(suite_deadline_ns: int, spawn_started_ns: int) -> int:

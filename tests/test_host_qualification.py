@@ -638,7 +638,8 @@ def test_complete_catalog_fails_before_probe_root_or_supervisor(candidate, monke
     assert outcome.completed_invocation_ids == ()
 
 
-def test_fault_scenarios_fail_closed_without_independent_supervisor(harness):
+def test_fault_scenarios_fail_closed_without_independent_supervisor(harness, monkeypatch):
+    monkeypatch.setattr(hq, "_require_supported_catalog", lambda _registry: None)
     run, launches = harness
     registry, outcome = run(lambda item: item[2] == "cancel")
     assert (outcome.passed, outcome.failure_code) == (False, "probe_failed")
@@ -675,13 +676,29 @@ def test_recipeless_qualification_test_fails_before_supervisor_spawn(harness, te
     assert error.value.code == "probe_failed"
     assert error.value.private_reason == "recipe_unversioned"
 
-def test_probe_root_failure_latches_qualification(candidate, monkeypatch):
-    monkeypatch.setattr(hq, "qualification_catalog", lambda _mode: ())
+def test_unavailable_evidence_contract_fails_before_probe_root(candidate, monkeypatch):
+    monkeypatch.setattr(hq, "_unsupported_catalog_reason", lambda _catalog: None)
     registry = _registry(candidate)
+    assert registry.catalog
+    opened = []
+    monkeypatch.setattr(host_boundary, "_controller_open_probe_root",
+                        lambda *_args: opened.append(True))
+    outcome = hq.run_qualification_suite(registry, control_session="/missing")
+    assert (outcome.passed, outcome.failure_code) == (False, "contract_unsupported")
+    assert opened == []
+    with pytest.raises(ProtocolError):
+        registry.latch.require_open()
+
+
+def test_probe_root_failure_latches_qualification(candidate, monkeypatch):
+    registry = _registry(candidate)
+    monkeypatch.setattr(hq, "_require_supported_catalog", lambda _registry: None)
+
     def fail(*_args):
         raise ProtocolError("unavailable", "layout_invalid")
+
     monkeypatch.setattr(host_boundary, "_controller_open_probe_root", fail)
-    outcome = hq.run_qualification_suite(registry, control_session="/missing")
+    outcome = hq.run_qualification_suite(registry, control_session="/unused")
     assert not outcome.passed and outcome.failure_code == "layout_invalid"
     with pytest.raises(ProtocolError):
         registry.latch.require_open()
