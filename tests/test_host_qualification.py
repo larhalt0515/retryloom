@@ -594,25 +594,32 @@ def test_fault_scenarios_fail_closed_without_independent_supervisor(harness):
         registry.latch.require_open()
 
 
-def test_uncontracted_pgid_trigger_fails_before_spawn(harness):
+def test_uncontracted_pgid_trigger_fails_before_any_spawn(harness, monkeypatch):
     run, launches = harness
+    root_opened = []
+    monkeypatch.setattr(
+        host_boundary, "_controller_open_probe_root",
+        lambda *_args: root_opened.append(True),
+    )
     registry, outcome = run(lambda item: item[2] == "group")
     assert (outcome.passed, outcome.failure_code) == (False, "contract_unsupported")
-    assert launches == [None] and outcome.completed_invocation_ids == ()
+    assert launches == [] and root_opened == []
+    assert outcome.completed_invocation_ids == ()
     with pytest.raises(ProtocolError):
         registry.latch.require_open()
 
 
 @pytest.mark.parametrize("test_id", ["alias_denial", "runtime_access", "ipc_minimum"])
-def test_recipeless_qualification_test_fails_closed_and_stops_suite(harness, test_id):
+def test_recipeless_qualification_test_fails_before_supervisor_spawn(harness, test_id):
     run, launches = harness
     _, outcome = run(lambda item: item[1] == test_id)
     assert (outcome.passed, outcome.failure_code) == (False, "probe_failed")
     assert outcome.completed_invocation_ids == ()
-    assert launches == [None]
+    assert launches == []
 
 
 def test_probe_root_failure_latches_qualification(candidate, monkeypatch):
+    monkeypatch.setattr(hq, "qualification_catalog", lambda _mode: ())
     registry = _registry(candidate)
     def fail(*_args):
         raise ProtocolError("unavailable", "layout_invalid")

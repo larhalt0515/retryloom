@@ -83,6 +83,22 @@ def qualification_catalog(mode: str) -> tuple[tuple[str, str, str, int], ...]:
     if len(expected) > 128 or invocations != tuple(expected):
         raise ProtocolError("fixed qualification matrix mismatch", "probe_failed")
     return invocations
+def _unsupported_catalog_reason(catalog: tuple) -> str | None:
+    """Reject incomplete recipes before creating fixtures or starting S."""
+    for invocation in catalog:
+        _, test_id, variant, _ = invocation
+        if test_id in _RECIPELESS_TESTS:
+            return "probe_failed"
+        if (test_id in host_probe.QUALIFICATION_FAULT_TESTS and
+                (test_id, variant) not in _EXPECTED_FAULT_CAUSE):
+            return "contract_unsupported"
+    return None
+
+
+def _require_supported_catalog(registry) -> None:
+    reason = _unsupported_catalog_reason(registry.catalog)
+    if reason is not None:
+        raise ProtocolError("qualification catalog contains unsupported recipes", reason)
 
 
 def invocation_deadline_ns(suite_deadline_ns: int, spawn_started_ns: int) -> int:
@@ -1108,6 +1124,7 @@ def run_qualification_suite(registry: QualificationRegistry, *,
     current = None
     scenario_hashes = ()
     try:
+        _require_supported_catalog(registry)
         fixtures, probe_fd, probe_path = host_boundary._controller_open_probe_root(
             control_session, request)
         qualification_fd = _open_qualification_directory(control_session)
@@ -1121,9 +1138,6 @@ def run_qualification_suite(registry: QualificationRegistry, *,
             current = invocation[0]
             with registry._lock:
                 registry._require_live()
-            if invocation[1] in _RECIPELESS_TESTS:
-                # A2 §4.5: no versioned recipe/resource inventory means unverified.
-                raise ProtocolError("qualification recipe is not versioned", "probe_failed")
             if invocation[1] in host_probe.QUALIFICATION_FAULT_TESTS:
                 if fixtures is not None:
                     fixtures.close()
@@ -1175,7 +1189,8 @@ def run_qualification_suite(registry: QualificationRegistry, *,
             try:
                 aggregate.abort()
             except ProtocolError as error:
-                code = error.code
+                if code is None:
+                    code = error.code
         if fixtures is not None:
             fixtures.close()
         if escrow_holder["value"] is not None:
