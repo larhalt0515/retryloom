@@ -1859,19 +1859,19 @@ def test_socket_evidence_rejects_unsupported_or_unhashable_recipe_keys():
             host_probe._socket_recipe(*args)
 
 
-def test_socket_evidence_closed_schema_rejects_observer_control_and_bad_values():
+def test_socket_evidence_rejects_unbound_observer_control_socket_record():
+    record = _synthetic_socket_record(
+        target_id="net4-loopback-connect", invocation_id="observer-control",
+        endpoint={"family": "inet4", "address": "127.0.0.1", "port": 12345},
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(record, require_complete=True)
+
+def test_socket_evidence_closed_schema_rejects_bad_values():
     endpoint = {"family": "inet4", "address": "127.0.0.1", "port": 0}
     record = _synthetic_socket_record(
         target_id="net4-loopback-connect", endpoint=endpoint,
     )
-    assert host_probe.validate_socket_evidence_record(
-        record, require_complete=True,
-    ) is record
-
-    observer_control = copy.deepcopy(record)
-    observer_control["invocation_id"] = "observer-control"
-    with pytest.raises(host_policy.HostPolicyError):
-        host_probe.validate_socket_evidence_record(observer_control)
 
     bad_setup_endpoint = copy.deepcopy(record)
     bad_setup_endpoint["endpoint"]["port"] = 1234
@@ -1897,6 +1897,455 @@ def test_socket_evidence_closed_schema_rejects_observer_control_and_bad_values()
         mutate(malformed)
         with pytest.raises(host_policy.HostPolicyError):
             host_probe.validate_socket_evidence_record(malformed)
+
+
+def _synthetic_observer_control_trial(trial, ordinal):
+    import hashlib
+
+    def digest(seed):
+        return f"{seed:064x}"
+
+    base = ordinal * 1000
+    pid = 100 + ordinal
+    leader = {
+        "pid": pid, "ppid": 1, "pgid": pid, "started_at": [ordinal + 1, 0],
+    }
+
+    def snapshot(at, members):
+        return {
+            "observed_at_ns": base + at, "members": copy.deepcopy(members),
+            "complete": True,
+        }
+
+    entries = []
+    for index, at in enumerate((27, 47)):
+        observer_pid = 200 + ordinal * 10 + index
+        entries.append({
+            "ordinal": index, "role": "observer", "attempted_at_ns": base + at,
+            "result": "spawned",
+            "identity": {
+                "pid": observer_pid, "ppid": 1, "pgid": 300 + ordinal,
+                "started_at": [ordinal + 10, index],
+            },
+            "argv_sha256": digest(40 + ordinal),
+        })
+    return {
+        "schema_version": 1,
+        "contract_id": host_probe.OBSERVER_CONTROL_CONTRACT_ID,
+        "qualification_context_sha256": "1" * 64,
+        "trial": trial,
+        "fixture_id": f"{ordinal + 1:032x}",
+        "helper_program_sha256": digest(2),
+        "helper_argv_sha256": digest(3),
+        "inherited_fds": [] if trial == "clear" else [3],
+        "input": {"sha256": digest(4), "bytes": 100},
+        "ready": {"sha256": digest(5), "bytes": 80},
+        "stderr": {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0},
+        "fixture_leader": leader,
+        "launch_attempt_at_ns": base + 10,
+        "ready_received_at_ns": base + 20,
+        "stop_started_at_ns": base + 70,
+        "stop_finished_at_ns": base + 80,
+        "drain_finished_at_ns": base + 90,
+        "helper_returncode": -9,
+        "socket_records": [] if trial == "clear" else [
+            digest(10 + ordinal * 4 + index) for index in range(4)
+        ],
+        "samples": [digest(30 + ordinal * 2), digest(31 + ordinal * 2)],
+        "process_snapshots": [
+            snapshot(at, [leader]) for at in (25, 35, 45, 55)
+        ],
+        "before_stop": snapshot(60, [leader]),
+        "after_stop": snapshot(81, []),
+        "stop": {
+            "pgid": pid, "stopped_pids": [pid], "escaped_pids": [],
+            "surviving_group_pids": [], "pgid_stopped": True,
+            "leader_reaped": True, "failure_code": None,
+            "snapshot_sha256": digest(6), "sweep_complete": True,
+            "evidence_complete": True, "termination_scope": "process_group",
+            "all_descendants_termination_verified": False,
+        },
+        "stop_snapshot_sha256": digest(7),
+        "launch_audit": {
+            "entries": entries, "fault_at_ns": None, "sealed_at_ns": base + 90,
+        },
+    }
+
+
+def _synthetic_observer_control_evidence(trials):
+    import hashlib
+
+    digests = [
+        hashlib.sha256(
+            host_probe.host_protocol.canonical_bytes(trial) + b"\n",
+        ).hexdigest()
+        for trial in trials
+    ]
+    return {
+        "schema_version": 2,
+        "contract_id": host_probe.OBSERVER_CONTROL_CONTRACT_ID,
+        "qualification_context_sha256": "1" * 64,
+        "runtime_inventory_sha256": "2" * 64,
+        "tool_sha256": "3" * 64,
+        "trials": digests,
+    }
+
+
+def _synthetic_observer_control_socket_hfiles(trials):
+    import hashlib
+
+    hfiles_by_trial = [[]]
+    for trial in trials[1:]:
+        family = trial["trial"]
+        address = "127.0.0.1" if family == "inet4" else "::1"
+        endpoint = {"family": family, "address": address, "port": 12345}
+        hfiles = []
+        for moment in host_probe._OBSERVER_CONTROL_SOCKET_MOMENTS:
+            record = _synthetic_socket_record(
+                target_id=host_probe._OBSERVER_CONTROL_SOCKET_TARGETS[family],
+                moment=moment, invocation_id="observer-control", endpoint=endpoint,
+            )
+            record.update(
+                run_id="a" * 32, nonce="b" * 64, request_sha256="c" * 64,
+                fixture_id=trial["fixture_id"],
+            )
+            hfiles.append(
+                host_probe.host_protocol.canonical_bytes(record) + b"\n",
+            )
+        trial["socket_records"] = [
+            hashlib.sha256(raw).hexdigest() for raw in hfiles
+        ]
+        hfiles_by_trial.append(hfiles)
+    return hfiles_by_trial
+
+
+def _synthetic_observer_control_sample_hfiles(trials):
+    import hashlib
+
+    sample_hfiles = []
+    raw_blobs = {}
+    for trial_index, trial in enumerate(trials):
+        helper = trial["fixture_leader"]
+        for slot in range(2):
+            entry = trial["launch_audit"]["entries"][slot]
+            stdout = (b"" if trial["trial"] == "clear" else
+                      str(helper["pid"]).encode("ascii") + b"\n")
+            stderr = b""
+            stdout_sha256 = hashlib.sha256(stdout).hexdigest()
+            stderr_sha256 = hashlib.sha256(stderr).hexdigest()
+            raw_blobs[stdout_sha256] = stdout
+            raw_blobs[stderr_sha256] = stderr
+            started_at_ns = entry["attempted_at_ns"] + 1
+            record = {
+                "schema_version": 1,
+                "contract_id": "lsof_pgid_tcp_sampling_v1",
+                "run_id": "a" * 32,
+                "nonce": "b" * 64,
+                "request_sha256": "c" * 64,
+                "invocation_id": "observer-control",
+                "sample_index": trial_index * 2 + slot,
+                "tool_sha256": "3" * 64,
+                "argv_sha256": entry["argv_sha256"],
+                "observer": copy.deepcopy(entry["identity"]),
+                "target_snapshot": copy.deepcopy(
+                    trial["process_snapshots"][slot * 2],
+                ),
+                "sample": {
+                    "started_at_ns": started_at_ns,
+                    "finished_at_ns": started_at_ns + 2,
+                    "pgid": helper["pgid"],
+                    "returncode": 1 if trial["trial"] == "clear" else 0,
+                    "pids": [] if trial["trial"] == "clear" else [helper["pid"]],
+                    "status": "clear" if trial["trial"] == "clear" else "detected",
+                },
+                "stdout": {"sha256": stdout_sha256, "bytes": len(stdout)},
+                "stderr": {"sha256": stderr_sha256, "bytes": len(stderr)},
+                "observer_reaped": True,
+                "pipe_drain_complete": True,
+            }
+            raw = host_probe.host_protocol.canonical_bytes(record) + b"\n"
+            trial["samples"][slot] = hashlib.sha256(raw).hexdigest()
+            sample_hfiles.append(raw)
+    return sample_hfiles, raw_blobs
+
+
+def _synthetic_observer_control_stop_snapshot_hfiles(trials):
+    import hashlib
+
+    hfiles = []
+    for trial in trials:
+        members = [copy.deepcopy(trial["fixture_leader"])]
+        trial["stop"]["snapshot_sha256"] = (
+            host_probe.host_protocol.canonical_sha256([members])
+        )
+        record = {
+            "schema_version": 1,
+            "contract_id": "qualification_stop_snapshot_v1",
+            "run_id": "a" * 32,
+            "nonce": "b" * 64,
+            "request_sha256": "c" * 64,
+            "invocation_id": "observer-control",
+            "observer": "controller",
+            "pgid": trial["fixture_leader"]["pgid"],
+            "members": members,
+        }
+        raw = host_probe.host_protocol.canonical_bytes(record) + b"\n"
+        trial["stop_snapshot_sha256"] = hashlib.sha256(raw).hexdigest()
+        hfiles.append(raw)
+    return hfiles
+
+
+def _synthetic_observer_control_closure_case():
+    trials = [
+        _synthetic_observer_control_trial(trial, index)
+        for index, trial in enumerate(("clear", "inet4", "inet6"))
+    ]
+    socket_hfiles = _synthetic_observer_control_socket_hfiles(trials)
+    sample_hfiles, sample_raw_blobs = (
+        _synthetic_observer_control_sample_hfiles(trials)
+    )
+    stop_snapshot_hfiles = _synthetic_observer_control_stop_snapshot_hfiles(trials)
+    evidence = _synthetic_observer_control_evidence(trials)
+    return {
+        "evidence": evidence,
+        "trials": trials,
+        "socket_record_hfiles": socket_hfiles,
+        "observer_sample_hfiles": sample_hfiles,
+        "sample_raw_blobs": sample_raw_blobs,
+        "stop_snapshot_hfiles": stop_snapshot_hfiles,
+        "context": {
+            "run_id": "a" * 32,
+            "nonce": "b" * 64,
+            "request_sha256": "c" * 64,
+            "expected_qualification_context_sha256": "1" * 64,
+            "expected_runtime_inventory_sha256": "2" * 64,
+            "expected_tool_sha256": "3" * 64,
+        },
+    }
+
+
+def _validate_synthetic_observer_control_closure(case):
+    return host_probe.validate_observer_control_closure(
+        case["evidence"], case["trials"], case["socket_record_hfiles"],
+        case["observer_sample_hfiles"], case["sample_raw_blobs"],
+        case["stop_snapshot_hfiles"], **case["context"],
+    )
+
+
+def _rewrite_observer_control_sample(case, index, mutate):
+    import hashlib
+
+    sample = host_probe.host_protocol.decode_json_document(
+        case["observer_sample_hfiles"][index], limit=65_536,
+    )
+    mutate(sample)
+    raw = host_probe.host_protocol.canonical_bytes(sample) + b"\n"
+    case["observer_sample_hfiles"][index] = raw
+    trial_index, slot = divmod(index, 2)
+    case["trials"][trial_index]["samples"][slot] = hashlib.sha256(raw).hexdigest()
+    case["evidence"] = _synthetic_observer_control_evidence(case["trials"])
+
+
+def test_observer_control_closure_binds_ordered_socket_sample_stop_and_session():
+    import hashlib
+
+    case = _synthetic_observer_control_closure_case()
+    assert _validate_synthetic_observer_control_closure(case) is case["evidence"]
+
+    missing_expected = copy.deepcopy(case)
+    missing_expected["context"]["expected_tool_sha256"] = None
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(missing_expected)
+    wrong_expected = copy.deepcopy(case)
+    wrong_expected["context"]["expected_tool_sha256"] = "4" * 64
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(wrong_expected)
+
+    wrong_session = copy.deepcopy(case)
+    wrong_session["context"]["run_id"] = "d" * 32
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(wrong_session)
+
+    for field in ("observer_sample_hfiles", "stop_snapshot_hfiles"):
+        for mutation in ("missing", "duplicate", "reorder"):
+            malformed = copy.deepcopy(case)
+            hfiles = malformed[field]
+            if mutation == "missing":
+                hfiles.pop()
+            elif mutation == "duplicate":
+                hfiles[1] = hfiles[0]
+            else:
+                hfiles[0], hfiles[1] = hfiles[1], hfiles[0]
+            with pytest.raises(host_policy.HostPolicyError):
+                _validate_synthetic_observer_control_closure(malformed)
+
+    missing_raw = copy.deepcopy(case)
+    missing_raw["sample_raw_blobs"].pop(next(iter(missing_raw["sample_raw_blobs"])))
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(missing_raw)
+    tampered_raw = copy.deepcopy(case)
+    digest = next(
+        key for key, raw in tampered_raw["sample_raw_blobs"].items() if raw
+    )
+    tampered_raw["sample_raw_blobs"][digest] += b"x"
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(tampered_raw)
+
+    duplicate_socket = copy.deepcopy(case)
+    duplicate_socket["trials"][1]["socket_records"][1] = (
+        duplicate_socket["trials"][1]["socket_records"][0]
+    )
+    duplicate_socket["evidence"] = _synthetic_observer_control_evidence(
+        duplicate_socket["trials"],
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(duplicate_socket)
+
+    wrong_actor = copy.deepcopy(case)
+    record = host_probe.host_protocol.decode_json_document(
+        wrong_actor["socket_record_hfiles"][1][0], limit=65_536,
+    )
+    record["observer"] = "supervisor"
+    wrong_actor["socket_record_hfiles"][1][0] = (
+        host_probe.host_protocol.canonical_bytes(record) + b"\n"
+    )
+    wrong_actor["trials"][1]["socket_records"][0] = hashlib.sha256(
+        wrong_actor["socket_record_hfiles"][1][0],
+    ).hexdigest()
+    wrong_actor["evidence"] = _synthetic_observer_control_evidence(
+        wrong_actor["trials"],
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(wrong_actor)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda sample: sample.update(observer_reaped=1),
+    lambda sample: sample.update(pipe_drain_complete=False),
+    lambda sample: sample["sample"].update(started_at_ns=True),
+    lambda sample: sample.update(run_id="d" * 32),
+    lambda sample: sample["sample"].update(returncode=0),
+])
+def test_observer_control_closure_rejects_bad_sample_type_session_and_result(mutate):
+    case = _synthetic_observer_control_closure_case()
+    _rewrite_observer_control_sample(case, 0, mutate)
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(case)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda sample: sample["observer"].update(pid=999),
+    lambda sample: sample.update(argv_sha256="f" * 64),
+    lambda sample: sample["sample"].update(started_at_ns=26),
+])
+def test_observer_control_closure_binds_sample_to_launch_audit(mutate):
+    case = _synthetic_observer_control_closure_case()
+    _rewrite_observer_control_sample(case, 0, mutate)
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(case)
+
+
+def test_observer_control_closure_binds_stop_snapshot_hfile_and_hobj_hash():
+    import hashlib
+
+    case = _synthetic_observer_control_closure_case()
+    stop_record = host_probe.host_protocol.decode_json_document(
+        case["stop_snapshot_hfiles"][0], limit=65_536,
+    )
+    case["trials"][0]["stop"]["snapshot_sha256"] = hashlib.sha256(
+        case["stop_snapshot_hfiles"][0],
+    ).hexdigest()
+    case["evidence"] = _synthetic_observer_control_evidence(case["trials"])
+    assert stop_record["members"]
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(case)
+
+
+def test_observer_control_closure_rejects_stop_fault_and_wrong_session():
+    import hashlib
+
+    wrong_fault = _synthetic_observer_control_closure_case()
+    wrong_fault["trials"][0]["stop"]["failure_code"] = "probe_failed"
+    wrong_fault["evidence"] = _synthetic_observer_control_evidence(
+        wrong_fault["trials"],
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(wrong_fault)
+
+    wrong_session = _synthetic_observer_control_closure_case()
+    stop_record = host_probe.host_protocol.decode_json_document(
+        wrong_session["stop_snapshot_hfiles"][0], limit=65_536,
+    )
+    stop_record["run_id"] = "d" * 32
+    raw = host_probe.host_protocol.canonical_bytes(stop_record) + b"\n"
+    wrong_session["stop_snapshot_hfiles"][0] = raw
+    wrong_session["trials"][0]["stop_snapshot_sha256"] = hashlib.sha256(raw).hexdigest()
+    wrong_session["evidence"] = _synthetic_observer_control_evidence(
+        wrong_session["trials"],
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(wrong_session)
+
+def test_observer_control_evidence_and_trial_closed_schemas_and_cross_bindings():
+    trials = [
+        _synthetic_observer_control_trial(trial, index)
+        for index, trial in enumerate(("clear", "inet4", "inet6"))
+    ]
+    evidence = _synthetic_observer_control_evidence(trials)
+
+    assert all(host_probe.validate_observer_control_trial(trial) is trial for trial in trials)
+    assert host_probe.validate_observer_control_evidence(
+        evidence, trial_records=trials,
+    ) is evidence
+
+    for mutate in (
+        lambda value: value.update(schema_version=True),
+        lambda value: value.update(schema_version=3),
+        lambda value: value.update(contract_id="candidate_c_observer_capability_v1"),
+        lambda value: value.update(extra=None),
+        lambda value: value.pop("tool_sha256"),
+        lambda value: value["trials"].__setitem__(1, value["trials"][0]),
+    ):
+        malformed = copy.deepcopy(evidence)
+        mutate(malformed)
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.validate_observer_control_evidence(malformed)
+
+    for mutate in (
+        lambda value: value.update(schema_version=True),
+        lambda value: value.update(schema_version=2),
+        lambda value: value.update(contract_id="candidate_c_observer_capability_v1"),
+        lambda value: value.update(extra=None),
+        lambda value: value.pop("launch_audit"),
+        lambda value: value.update(ready_received_at_ns=None),
+        lambda value: value["input"].update(bytes=True),
+        lambda value: value["process_snapshots"][0].update(complete=1),
+        lambda value: value.update(helper_returncode=False),
+        lambda value: value["samples"].__setitem__(1, value["samples"][0]),
+    ):
+        malformed = copy.deepcopy(trials[1])
+        mutate(malformed)
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.validate_observer_control_trial(malformed)
+
+    malformed = copy.deepcopy(trials)
+    malformed[1]["fixture_id"] = malformed[0]["fixture_id"]
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_observer_control_evidence(
+            _synthetic_observer_control_evidence(malformed), trial_records=malformed,
+        )
+    malformed = copy.deepcopy(trials)
+    malformed[1]["qualification_context_sha256"] = "9" * 64
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_observer_control_evidence(
+            _synthetic_observer_control_evidence(malformed), trial_records=malformed,
+        )
+    malformed = copy.deepcopy(trials)
+    malformed[0], malformed[1] = malformed[1], malformed[0]
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_observer_control_evidence(
+            _synthetic_observer_control_evidence(malformed), trial_records=malformed,
+        )
 
 
 @pytest.mark.parametrize("mutate", [
@@ -2102,3 +2551,78 @@ def test_socket_evidence_recorder_preserves_native_error_and_stops():
     assert not invoked
     with pytest.raises(host_policy.HostPolicyError):
         recorder.finish()
+
+
+def test_unix_acceptconn_error_42_is_preserved_and_fails_closed(tmp_path):
+    import hashlib
+    import os
+    import socket
+    import stat
+
+    from retryloom.replay import host_boundary
+
+    fixture_id = "f" * 32
+    endpoint = {
+        "family": "unix",
+        "address": f"/tmp/.retryloom-probe-{fixture_id}/c",
+        "port": None,
+    }
+    recorder = host_probe.SocketEvidenceRecorder(
+        run_id="a" * 32, nonce="b" * 64, request_sha256="c" * 64,
+        invocation_id="00000000", fixture_id=fixture_id,
+        observer="controller", moment="setup", target_id="unix-connect",
+        endpoint=endpoint,
+    )
+    directory = SimpleNamespace(
+        st_dev=1, st_ino=2, st_mode=stat.S_IFDIR | 0o700, st_uid=501,
+        st_gid=20, st_nlink=1, st_size=0, st_mtime_ns=3,
+        st_ctime_ns=4, st_flags=0,
+    )
+    socket_stat = SimpleNamespace(
+        st_dev=1, st_ino=3, st_mode=stat.S_IFSOCK | 0o600, st_uid=501,
+        st_gid=20, st_nlink=1, st_size=0, st_mtime_ns=3,
+        st_ctime_ns=4, st_flags=0,
+    )
+    handle = SimpleNamespace(fileno=lambda: 44)
+    recorder.call("scratch", "stat_parent", lambda: directory)
+
+    def absent():
+        raise FileNotFoundError(errno.ENOENT, "absent")
+
+    with pytest.raises(FileNotFoundError):
+        recorder.call("endpoint", "lstat_leaf", absent)
+    recorder.call("handle", "socket", lambda: handle)
+    recorder.call("handle", "bind", lambda: None)
+    recorder.call("handle", "listen", lambda: None)
+    recorder.call("handle", "getsockname", lambda: endpoint["address"])
+    recorder.call("handle", "get_type", lambda: int(socket.SOCK_STREAM))
+    error = OSError(42, "Protocol not available")
+
+    probe_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError) as caught:
+            host_boundary._controller_socket_call(
+                recorder, probe_fd, "handle", "get_acceptconn",
+                lambda: (_ for _ in ()).throw(error),
+            )
+    finally:
+        os.close(probe_fd)
+
+    assert caught.value is error
+    assert recorder.value["calls"][-1]["errno"] == 42
+    assert recorder.value["calls"][-1]["result"] == "error"
+
+    records = list((tmp_path / "details").iterdir())
+    assert len(records) == 1
+    raw = records[0].read_bytes()
+    record = host_probe.host_protocol.decode_json_document(raw, limit=65_536)
+    assert host_probe.host_protocol.canonical_bytes(record) + b"\n" == raw
+    assert hashlib.sha256(raw).hexdigest() == records[0].name
+    assert record["calls"][-1]["errno"] == 42
+    assert host_probe.validate_socket_evidence_record(
+        recorder.finish(require_complete=False),
+    ) is recorder.value
+    with pytest.raises(host_policy.HostPolicyError):
+        recorder.finish()
+    with pytest.raises(host_policy.HostPolicyError):
+        recorder.call("handle", "fstat_handle", lambda: socket_stat)

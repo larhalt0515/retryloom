@@ -304,7 +304,8 @@ def _probe_record_name(name: str) -> bool:
         return True
     suffixes = (
         ".fixtures.json", ".launch.json", ".observer-ready.json",
-        ".running.json", ".stopped.json", ".controller.json", ".cleanup.json",
+        ".running.json", ".stopped.json", ".controller.json",
+        ".cleanup.json", ".group-ready.json",
     )
     return (any(name == name[:8] + suffix for suffix in suffixes) and
             len(name) > 8 and
@@ -3247,6 +3248,7 @@ def _run_qualification_fault(
         pass_fds=(), start_new_session=True, umask=0o077, text=False, bufsize=0,
     )
     identities = {}
+    group_ready_identities = None
 
     def known():
         return tuple(identities[pid] for pid in sorted(identities))
@@ -3339,12 +3341,49 @@ def _run_qualification_fault(
                         begin["payload"] != {"input_sha256": input_sha256}):
                     raise ValueError("probe begin/input binding mismatch")
                 running_at = time.monotonic_ns()
-                _write_probe_record(probe_fd, f"{invocation_id}.running.json", {
-                    "schema_version": 1, **binding, "payload": {
-                        "launch_sha256": launch_sha, "input_sha256": input_sha256,
-                        "begin_received_at_ns": running_at,
-                    },
-                })
+                running_sha = _write_probe_record(
+                    probe_fd, f"{invocation_id}.running.json", {
+                        "schema_version": 1, **binding, "payload": {
+                            "launch_sha256": launch_sha, "input_sha256": input_sha256,
+                            "begin_received_at_ns": running_at,
+                        },
+                    })
+                if variant == "group":
+                    if process.poll() is not None or time.monotonic_ns() >= deadline_ns:
+                        raise TimeoutError("group-ready snapshot deadline expired")
+                    group_snapshot = snapshot_process_group(process.pid)
+                    observed_at_ns = time.monotonic_ns()
+                    group_map = {item.pid: item for item in group_snapshot}
+                    if (observed_at_ns >= deadline_ns or process.poll() is not None or
+                            len(group_snapshot) != 3 or len(group_map) != 3 or
+                            tuple(item.pid for item in group_snapshot) !=
+                            tuple(sorted(group_map)) or
+                            any(item.pgid != process.pid for item in group_snapshot) or
+                            not _has_fixed_group_chain(group_map, process.pid) or
+                            group_map.get(process.pid) != leader or
+                            any(item.pid in identities and
+                                identities[item.pid].started_at != item.started_at
+                                for item in group_snapshot)):
+                        raise ValueError("group-ready process snapshot is incomplete")
+                    identities.update(group_map)
+                    group_ready_identities = group_snapshot
+                    _write_probe_record(probe_fd, f"{invocation_id}.group-ready.json", {
+                        "schema_version": 1,
+                        "contract_id": "candidate_c_pgid_group_v1",
+                        **binding,
+                        "launch_sha256": launch_sha,
+                        "running_sha256": running_sha,
+                        "snapshot": {
+                            "observed_at_ns": observed_at_ns,
+                            "members": [{
+                                "pid": item.pid, "ppid": item.ppid, "pgid": item.pgid,
+                                "started_at": list(item.started_at),
+                            } for item in group_snapshot],
+                            "complete": True,
+                        },
+                    })
+                    if time.monotonic_ns() >= deadline_ns:
+                        raise TimeoutError("group-ready record deadline expired")
                 if variant == "deadline":
                     fixture_deadline = min(
                         deadline_ns, running_at + _QUALIFICATION_DEADLINE_FIXTURE_NS)
@@ -3746,6 +3785,26 @@ def snapshot_process_tree(root_pid: int) -> tuple[ProcessIdentity, ...]:
                 pending.append(child)
     return tuple(found[pid] for pid in sorted(found))
 
+def snapshot_process_group(pgid: int) -> tuple[ProcessIdentity, ...]:
+    """Capture every currently listed member of a PGID with stable identities."""
+    if type(pgid) is not int or not 1 <= pgid <= 2_147_483_647:
+        raise ValueError("invalid process group")
+    lib = _libproc()
+    pids = _pid_list(lib.proc_listpgrppids, pgid)
+    if len(pids) > 1024:
+        raise RuntimeError("process group exceeds the snapshot bound")
+    identities = []
+    for pid in pids:
+        identity = _process_info(lib, pid)
+        if identity is None or identity.pgid != pgid:
+            raise RuntimeError("process group changed during snapshot")
+        identities.append(identity)
+    if _pid_list(lib.proc_listpgrppids, pgid) != pids:
+        raise RuntimeError("process group changed during snapshot")
+    for expected in identities:
+        if _process_info(lib, expected.pid) != expected:
+            raise RuntimeError("process identity changed during snapshot")
+    return tuple(identities)
 
 def _group_members(lib, pgid: int) -> tuple[int, ...]:
     pids = _pid_list(lib.proc_listpgrppids, pgid)

@@ -9,7 +9,7 @@ import time
 import pytest
 
 from retryloom.replay.host_supervisor import (
-    StopReceipt, snapshot_process_tree, stop_process_group,
+    StopReceipt, snapshot_process_group, snapshot_process_tree, stop_process_group,
 )
 
 
@@ -167,3 +167,12 @@ def test_detached_setsid_process_is_reported_not_claimed_stopped():
         if process.poll() is None:
             process.wait(timeout=3)
         assert _wait_absent(known)
+
+
+def test_snapshot_process_group_includes_non_descendant_members():
+    pgid = os.getpgrp()
+    snapshots = snapshot_process_group(pgid)
+
+    assert snapshots == tuple(sorted(snapshots, key=lambda item: item.pid))
+    assert os.getpid() in {item.pid for item in snapshots}
+    assert all(item.pgid == pgid for item in snapshots)

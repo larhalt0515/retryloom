@@ -59,6 +59,12 @@ _EXPECTED_FAULT_CAUSE = MappingProxyType({
     ("pgid_stop", "escape"): "escaped_process_observed",
 })
 
+_GROUP_READY_CONTRACT_ID = "candidate_c_pgid_group_v1"
+_GROUP_READY_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "launch_sha256", "running_sha256", "snapshot",
+})
+
 
 def qualification_catalog(mode: str) -> tuple[tuple[str, str, str, int], ...]:
     """The fixed qualification matrix, independently re-derived and compared."""
@@ -766,15 +772,15 @@ class _QualificationSupervisor:
         if self.finish(deadline_ns) != 0:
             raise ProtocolError("aggregate supervisor exited abnormally", "probe_failed")
 
-    def abort(self) -> None:
+    def abort(self, *, send_cancel_on_failure: bool = True) -> None:
         """Stop S and independently verify any possibly launched probe group."""
         process = self.process
         unverified = False
         try:
             if process.poll() is None:
                 try:
-                    if (self._request_sha256 is not None and not self.session.latched and
-                            not self.session.ended):
+                    if (send_cancel_on_failure and self._request_sha256 is not None and
+                            not self.session.latched and not self.session.ended):
                         self.cancel("caller_cancelled", time.monotonic_ns() + 500_000_000)
                 except (ProtocolError, OSError):
                     pass
@@ -824,8 +830,10 @@ class _QualificationSupervisor:
 
 # --- shared observation helpers -----------------------------------------------
 
-def _sample(candidate, control_session, pgid):
-    snapshot, members = host_boundary._controller_process_snapshot(pgid)
+def _sample(candidate, control_session, pgid, *, complete_group=False):
+    snapshot, members = host_boundary._controller_process_snapshot(
+        pgid, complete_group=complete_group,
+    )
     sample = host_boundary._run_controller_observer_sample(
         candidate, control_session, pgid, members)
     if sample["status"] != "clear":
@@ -847,6 +855,69 @@ def _has_fixed_group_chain(members: list[dict], pgid: int) -> bool:
         return False
     grandchild = [item for item in group if item["ppid"] == children[0]["pid"]]
     return len(grandchild) == 1
+
+
+def _validate_group_ready(
+    value, *, run_id, nonce, request_sha256, invocation_id,
+    launch_sha256, running_sha256, pgid, running_at_ns, deadline_ns, leader,
+):
+    """Strictly validate the private GroupReadyEvidence v1 record from S."""
+    if (type(value) is not dict or value.keys() != _GROUP_READY_FIELDS or
+            type(value.get("schema_version")) is not int or
+            value["schema_version"] != 1 or
+            value.get("contract_id") != _GROUP_READY_CONTRACT_ID):
+        raise ProtocolError("group-ready record schema mismatch", "protocol_invalid")
+    for key, expected, size in (
+        ("run_id", run_id, 32), ("nonce", nonce, 64),
+        ("request_sha256", request_sha256, 64), ("invocation_id", invocation_id, 8),
+    ):
+        actual = value[key]
+        if (type(actual) is not str or len(actual) != size or
+                any(char not in "0123456789abcdef" for char in actual) or
+                actual != expected):
+            raise ProtocolError("group-ready session binding mismatch",
+                                "input_binding_mismatch")
+    digest = lambda item: (
+        type(item) is str and len(item) == 64 and
+        all(char in "0123456789abcdef" for char in item)
+    )
+    if (not digest(value["launch_sha256"]) or
+            value["launch_sha256"] != launch_sha256 or
+            not digest(value["running_sha256"]) or
+            value["running_sha256"] != running_sha256):
+        raise ProtocolError("group-ready launch/running binding mismatch",
+                            "input_binding_mismatch")
+    if (type(pgid) is not int or not 1 <= pgid <= host_protocol.MAX_PID or
+            type(running_at_ns) is not int or
+            not 0 <= running_at_ns <= host_protocol.MAX_U64 or
+            type(deadline_ns) is not int or
+            not running_at_ns < deadline_ns <= host_protocol.MAX_U64):
+        raise ProtocolError("group-ready invocation bounds are invalid", "probe_failed")
+    snapshot = value["snapshot"]
+    if (type(snapshot) is not dict or snapshot.keys() != {
+            "observed_at_ns", "members", "complete",
+        } or type(snapshot["observed_at_ns"]) is not int or
+            not running_at_ns <= snapshot["observed_at_ns"] < deadline_ns or
+            type(snapshot["complete"]) is not bool or not snapshot["complete"] or
+            type(snapshot["members"]) is not list or len(snapshot["members"]) != 3):
+        raise ProtocolError("group-ready process snapshot is incomplete", "probe_failed")
+    try:
+        identities = tuple(
+            host_protocol._decode_process_identity(item) for item in snapshot["members"]
+        )
+        expected_leader = host_protocol._decode_process_identity(leader)
+    except (ProtocolError, TypeError, ValueError):
+        raise ProtocolError("group-ready process identity is invalid",
+                            "identity_mismatch") from None
+    if (tuple(item.pid for item in identities) !=
+            tuple(sorted({item.pid for item in identities})) or
+            any(item.pgid != pgid for item in identities) or
+            not _has_fixed_group_chain(snapshot["members"], pgid) or
+            next((item for item in identities if item.pid == pgid), None) !=
+            expected_leader):
+        raise ProtocolError("group-ready process identities differ from launch",
+                            "identity_mismatch")
+    return snapshot
 
 
 
@@ -938,7 +1009,8 @@ def _run_fault(registry, invocation, *, control_session, qualification_fd, probe
         _drive_fault(registry, scenario, supervisor, control_session=control_session,
                      probe_fd=probe_fd)
     finally:
-        supervisor.abort()
+        supervisor.abort(send_cancel_on_failure=not (
+            invocation[1] == "pgid_stop" and invocation[2] == "group"))
 
 
 def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
@@ -988,8 +1060,9 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
             "first_sample_ns": sample["started_at_ns"],
         })
     input_raw = _input_raw(registry, context, invocation, fixtures_raw, [], deadline)
-    _, _, running = host_boundary._controller_read_bound_record(
+    _, running_raw, running = host_boundary._controller_read_bound_record(
         probe_fd, f"{invocation_id}.running.json", **binding, deadline_ns=deadline)
+    running_sha = hashlib.sha256(running_raw).hexdigest()
     begin_at = running["begin_received_at_ns"]
     if (running["launch_sha256"] != launch_sha or
             running["input_sha256"] != hashlib.sha256(input_raw).hexdigest() or
@@ -1009,6 +1082,61 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
     before_fault = False
     group_identities = None
     next_sample_ns = 0
+    if variant == "group":
+        if time.monotonic_ns() >= deadline:
+            raise ProtocolError("group-ready wait reached the invocation deadline",
+                                "probe_failed")
+        group_ready_value, _ = host_supervisor._wait_probe_record(
+            probe_fd, f"{invocation_id}.group-ready.json", None, deadline)
+        if time.monotonic_ns() >= deadline:
+            raise ProtocolError("group-ready wait reached the invocation deadline",
+                                "probe_failed")
+        group_ready_snapshot = _validate_group_ready(
+            group_ready_value, run_id=scenario.run_id, nonce=scenario.nonce,
+            request_sha256=scenario.request_sha256, invocation_id=invocation_id,
+            launch_sha256=launch_sha, running_sha256=running_sha, pgid=pgid,
+            running_at_ns=begin_at, deadline_ns=deadline, leader=launch["leader"])
+        if time.monotonic_ns() + 500_000_000 >= deadline:
+            raise ProtocolError("insufficient invocation time for clear sample",
+                                "probe_failed")
+        clear_snapshot, clear_sample = _sample(
+            candidate, control_session, pgid, complete_group=True,
+        )
+        if (clear_snapshot["complete"] is not True or
+                clear_snapshot["members"] != group_ready_snapshot["members"] or
+                clear_snapshot["observed_at_ns"] < group_ready_snapshot["observed_at_ns"] or
+                clear_sample["status"] != "clear" or
+                clear_sample["started_at_ns"] < begin_at or
+                clear_sample["started_at_ns"] < clear_snapshot["observed_at_ns"] or
+                clear_sample["finished_at_ns"] < clear_sample["started_at_ns"] or
+                clear_sample["finished_at_ns"] > deadline):
+            raise ProtocolError("C group snapshot or clear sample differs from S",
+                                "identity_mismatch")
+        after_sample_snapshot, _ = host_boundary._controller_process_snapshot(
+            pgid, complete_group=True,
+        )
+        if (after_sample_snapshot["complete"] is not True or
+                after_sample_snapshot["members"] != group_ready_snapshot["members"] or
+                after_sample_snapshot["observed_at_ns"] <
+                clear_sample["finished_at_ns"] or
+                time.monotonic_ns() >= deadline):
+            raise ProtocolError("group leader did not remain alive through clear sample",
+                                "identity_mismatch")
+        samples.append(clear_sample)
+        snapshots.extend((clear_snapshot, after_sample_snapshot))
+        group_identities = {
+            item["pid"]: tuple(item["started_at"])
+            for item in group_ready_snapshot["members"]
+        }
+        if time.monotonic_ns() >= deadline:
+            raise ProtocolError("group-ready validation reached the invocation deadline",
+                                "probe_failed")
+        supervisor.cancel("caller_cancelled", deadline)
+        triggered_at = time.monotonic_ns()
+        if triggered_at >= deadline:
+            raise ProtocolError("group cancel reached the invocation deadline",
+                                "probe_failed")
+        before_fault = True
     while True:
         try:
             stopped_record, stopped_raw = host_boundary._read_probe_record(
@@ -1020,7 +1148,8 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         now = time.monotonic_ns()
         if now >= deadline + QUALIFICATION_STOP_DRAIN_NS:
             raise ProtocolError("fault scenario stop was not reported", "probe_failed")
-        if now >= next_sample_ns and len(samples) < 1024:
+        if (not (variant == "group" and triggered_at is not None) and
+                now >= next_sample_ns and len(samples) < 1024):
             snapshot, sample = _sample(candidate, control_session, pgid)
             samples.append(sample)
             if len(snapshots) < 128:

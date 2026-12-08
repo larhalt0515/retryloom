@@ -200,19 +200,23 @@ def _validate_observer_sample(returncode, stdout, stderr, pgid, members):
         raise ProtocolError("observer PID set is invalid", "probe_failed")
     return tuple(sorted(pids))
 
-def _controller_process_snapshot(pgid):
+def _controller_process_snapshot(pgid, *, complete_group=False):
     from . import host_supervisor
 
-    if type(pgid) is not int or not 1 <= pgid <= host_protocol.MAX_PID:
+    if (type(pgid) is not int or not 1 <= pgid <= host_protocol.MAX_PID or
+            type(complete_group) is not bool):
         raise ProtocolError("controller process group is invalid", "probe_failed")
     try:
-        identities = host_supervisor.snapshot_process_tree(pgid)
+        identities = (
+            host_supervisor.snapshot_process_group(pgid) if complete_group else
+            host_supervisor.snapshot_process_tree(pgid)
+        )
     except (OSError, RuntimeError, ValueError):
         raise ProtocolError("controller process observation is unavailable",
                             "probe_failed") from None
-    if (type(identities) is not tuple or
-            len(identities) > 128 or
-            len({item.pid for item in identities}) != len(identities)):
+    if (type(identities) is not tuple or len(identities) > 1024 or
+            len({item.pid for item in identities}) != len(identities) or
+            (complete_group and any(item.pgid != pgid for item in identities))):
         raise ProtocolError("controller process snapshot is incomplete", "probe_failed")
     rows = []
     members = {}

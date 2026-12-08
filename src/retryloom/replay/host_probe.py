@@ -9,6 +9,7 @@ import base64
 import binascii
 import errno
 import hashlib
+import signal
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -162,7 +163,8 @@ def _socket_address_value(value: object, family: str) -> dict:
 
 
 def _validate_socket_endpoint(
-    endpoint: object, target_id: str, fixture_id: str, moment: str,
+    endpoint: object, target_id: str, fixture_id: str, moment: str, *,
+    observer_control: bool = False,
 ) -> str:
     def fail():
         raise host_policy.HostPolicyError("invalid socket evidence endpoint")
@@ -180,7 +182,10 @@ def _validate_socket_endpoint(
             fail()
         if expected_port is None:
             if moment == "setup":
-                if port != 0:
+                if observer_control:
+                    if not 1 <= port <= 65535:
+                        fail()
+                elif port != 0:
                     fail()
             elif not 1 <= port <= 65535:
                 fail()
@@ -225,7 +230,9 @@ def _validate_socket_address(value: object, *, family: str, endpoint: dict) -> N
         raise host_policy.HostPolicyError("invalid IPv6 socket address")
 
 
-def _validate_socket_record_header(value: object):
+def _validate_socket_record_header(
+    value: object, *, allow_observer_control: bool = False,
+):
     def fail():
         raise host_policy.HostPolicyError("invalid socket evidence record")
 
@@ -240,8 +247,13 @@ def _validate_socket_record_header(value: object):
                 any(char not in "0123456789abcdef" for char in token)):
             fail()
     invocation_id = value["invocation_id"]
-    if (type(invocation_id) is not str or len(invocation_id) != 8 or
-            any(char not in "0123456789abcdef" for char in invocation_id)):
+    observer_control = invocation_id == "observer-control"
+    if (type(invocation_id) is not str or
+            (observer_control and not allow_observer_control) or
+            (not observer_control and (
+                len(invocation_id) != 8 or
+                any(char not in "0123456789abcdef" for char in invocation_id)
+            ))):
         fail()
     target_id = value["target_id"]
     if type(target_id) is not str or target_id not in _SOCKET_TARGETS:
@@ -252,14 +264,23 @@ def _validate_socket_record_header(value: object):
                 "setup", "before_input", "after_stop", "cleanup",
             )):
         fail()
+    if observer_control and (
+            observer != "controller" or target_id not in (
+                "net4-loopback-connect", "net6-loopback-connect",
+            )):
+        fail()
     family = _validate_socket_endpoint(
         value["endpoint"], target_id, value["fixture_id"], moment,
+        observer_control=observer_control,
     )
     recipe, absent_indices = _socket_recipe(observer, moment, target_id)
     return recipe, absent_indices, family, value["endpoint"]
 
 
-def validate_socket_evidence_record(value: object, *, require_complete: bool = False) -> dict:
+def _validate_socket_evidence_record(
+    value: object, *, require_complete: bool = False,
+    allow_observer_control: bool = False,
+) -> dict:
     """Validate a closed SocketEvidenceRecord v1 and its finite socket recipe."""
     import socket
     import stat
@@ -269,7 +290,9 @@ def validate_socket_evidence_record(value: object, *, require_complete: bool = F
 
     if type(require_complete) is not bool:
         fail()
-    recipe, absent_indices, family, endpoint = _validate_socket_record_header(value)
+    recipe, absent_indices, family, endpoint = _validate_socket_record_header(
+        value, allow_observer_control=allow_observer_control,
+    )
     target_id = value["target_id"]
     calls = value["calls"]
     if (type(calls) is not list or len(calls) > 32 or len(calls) > len(recipe) or
@@ -346,6 +369,15 @@ def validate_socket_evidence_record(value: object, *, require_complete: bool = F
     return value
 
 
+def validate_socket_evidence_record(
+    value: object, *, require_complete: bool = False,
+) -> dict:
+    """Validate a standalone SocketEvidenceRecord; reserved IDs require closure."""
+    return _validate_socket_evidence_record(
+        value, require_complete=require_complete, allow_observer_control=False,
+    )
+
+
 def serialize_socket_evidence_record(
     value: object, *, require_complete: bool = False,
 ) -> tuple[bytes, str]:
@@ -354,6 +386,562 @@ def serialize_socket_evidence_record(
     if len(raw) > 65_536:
         raise host_policy.HostPolicyError("socket evidence record exceeds its bound")
     return raw, hashlib.sha256(raw).hexdigest()
+
+
+OBSERVER_CONTROL_CONTRACT_ID = "candidate_c_observer_capability_v2"
+_OBSERVER_CONTROL_EVIDENCE_FIELDS = frozenset({
+    "schema_version", "contract_id", "qualification_context_sha256",
+    "runtime_inventory_sha256", "tool_sha256", "trials",
+})
+_OBSERVER_CONTROL_TRIAL_FIELDS = frozenset({
+    "schema_version", "contract_id", "qualification_context_sha256", "trial",
+    "fixture_id", "helper_program_sha256", "helper_argv_sha256", "inherited_fds",
+    "input", "ready", "stderr", "fixture_leader", "launch_attempt_at_ns",
+    "ready_received_at_ns", "stop_started_at_ns", "stop_finished_at_ns",
+    "drain_finished_at_ns", "helper_returncode", "socket_records", "samples",
+    "process_snapshots", "before_stop", "after_stop", "stop",
+    "stop_snapshot_sha256", "launch_audit",
+})
+_OBSERVER_CONTROL_TRIALS = ("clear", "inet4", "inet6")
+_OBSERVER_CONTROL_SOCKET_TARGETS = {
+    "inet4": "net4-loopback-connect", "inet6": "net6-loopback-connect",
+}
+_OBSERVER_CONTROL_SOCKET_MOMENTS = ("setup", "before_input", "after_stop", "cleanup")
+_OBSERVER_CONTROL_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_PROCESS_IDENTITY_FIELDS = frozenset({"pid", "ppid", "pgid", "started_at"})
+_PROCESS_SNAPSHOT_FIELDS = frozenset({"observed_at_ns", "members", "complete"})
+_BLOB_REF_FIELDS = frozenset({"sha256", "bytes"})
+_LAUNCH_AUDIT_FIELDS = frozenset({"entries", "fault_at_ns", "sealed_at_ns"})
+_LAUNCH_ENTRY_FIELDS = frozenset({
+    "ordinal", "role", "attempted_at_ns", "result", "identity", "argv_sha256",
+})
+
+
+def _observer_control_fail() -> None:
+    raise host_policy.HostPolicyError("invalid observer-control evidence")
+
+
+def _observer_control_identity(value: object) -> tuple[int, int, int, int, int]:
+    if type(value) is not dict or value.keys() != _PROCESS_IDENTITY_FIELDS:
+        _observer_control_fail()
+    pid, ppid, pgid, started = (
+        value["pid"], value["ppid"], value["pgid"], value["started_at"],
+    )
+    if (type(pid) is not int or not 1 <= pid <= host_protocol.MAX_PID or
+            type(ppid) is not int or not 0 <= ppid <= host_protocol.MAX_PID or
+            type(pgid) is not int or not 1 <= pgid <= host_protocol.MAX_PID or
+            type(started) is not list or len(started) != 2 or
+            not _socket_u64(started[0]) or type(started[1]) is not int or
+            not 0 <= started[1] <= 999_999):
+        _observer_control_fail()
+    return pid, ppid, pgid, started[0], started[1]
+
+
+def _observer_control_snapshot(
+    value: object,
+) -> tuple[int, tuple[tuple[int, int, int, int, int], ...]]:
+    if type(value) is not dict or value.keys() != _PROCESS_SNAPSHOT_FIELDS:
+        _observer_control_fail()
+    observed_at_ns, members = value["observed_at_ns"], value["members"]
+    if (not _socket_u64(observed_at_ns) or value["complete"] is not True or
+            type(members) is not list or len(members) > 1024):
+        _observer_control_fail()
+    identities = tuple(_observer_control_identity(member) for member in members)
+    if len({identity[0] for identity in identities}) != len(identities):
+        _observer_control_fail()
+    return observed_at_ns, identities
+
+
+def _observer_control_blob_ref(value: object, *, nonempty: bool = False) -> dict:
+    if (type(value) is not dict or value.keys() != _BLOB_REF_FIELDS or
+            not _valid_digest(value["sha256"]) or
+            not _socket_u64(value["bytes"]) or
+            value["bytes"] > 65_536 or (nonempty and value["bytes"] == 0)):
+        _observer_control_fail()
+    return value
+
+
+def _observer_control_launch_audit(
+    value: object, *, helper_identity: tuple[int, int, int, int, int],
+    ready_received_at_ns: int, stop_started_at_ns: int,
+    drain_finished_at_ns: int,
+) -> None:
+    if (type(value) is not dict or value.keys() != _LAUNCH_AUDIT_FIELDS or
+            value["fault_at_ns"] is not None or
+            not _socket_u64(value["sealed_at_ns"]) or
+            value["sealed_at_ns"] < drain_finished_at_ns or
+            type(value["entries"]) is not list or len(value["entries"]) != 2):
+        _observer_control_fail()
+    identities = []
+    previous_attempt = ready_received_at_ns
+    for ordinal, entry in enumerate(value["entries"]):
+        if (type(entry) is not dict or entry.keys() != _LAUNCH_ENTRY_FIELDS or
+                type(entry["ordinal"]) is not int or entry["ordinal"] != ordinal or
+                type(entry["role"]) is not str or entry["role"] != "observer" or
+                type(entry["result"]) is not str or entry["result"] != "spawned" or
+                not _socket_u64(entry["attempted_at_ns"]) or
+                not ready_received_at_ns <= entry["attempted_at_ns"] < stop_started_at_ns or
+                entry["attempted_at_ns"] < previous_attempt or
+                not _valid_digest(entry["argv_sha256"]) or entry["identity"] is None):
+            _observer_control_fail()
+        previous_attempt = entry["attempted_at_ns"]
+        identity = _observer_control_identity(entry["identity"])
+        if identity[0] == helper_identity[0] or identity[2] == helper_identity[2]:
+            _observer_control_fail()
+        identities.append((identity[0], identity[3], identity[4]))
+    if len(set(identities)) != len(identities):
+        _observer_control_fail()
+
+
+def validate_observer_control_trial(value: object) -> dict:
+    """Validate a closed ObserverControlTrial v1 and its local bindings."""
+    if (type(value) is not dict or value.keys() != _OBSERVER_CONTROL_TRIAL_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            type(value["contract_id"]) is not str or
+            value["contract_id"] != OBSERVER_CONTROL_CONTRACT_ID or
+            not _valid_digest(value["qualification_context_sha256"]) or
+            type(value["trial"]) is not str or
+            value["trial"] not in _OBSERVER_CONTROL_TRIALS or
+            type(value["fixture_id"]) is not str or len(value["fixture_id"]) != 32 or
+            any(char not in "0123456789abcdef" for char in value["fixture_id"]) or
+            not _valid_digest(value["helper_program_sha256"]) or
+            not _valid_digest(value["helper_argv_sha256"])):
+        _observer_control_fail()
+
+    trial = value["trial"]
+    inherited_fds = value["inherited_fds"]
+    expected_fd_count = 0 if trial == "clear" else 1
+    if (type(inherited_fds) is not list or len(inherited_fds) != expected_fd_count or
+            any(not _socket_u64(fd) for fd in inherited_fds) or
+            (inherited_fds and inherited_fds[0] < 3)):
+        _observer_control_fail()
+    _observer_control_blob_ref(value["input"], nonempty=True)
+    _observer_control_blob_ref(value["ready"], nonempty=True)
+    stderr_ref = _observer_control_blob_ref(value["stderr"])
+    if (stderr_ref["bytes"] != 0 or
+            stderr_ref["sha256"] != _OBSERVER_CONTROL_EMPTY_SHA256):
+        _observer_control_fail()
+
+    helper_identity = _observer_control_identity(value["fixture_leader"])
+    if helper_identity[0] != helper_identity[2]:
+        _observer_control_fail()
+    timestamps = tuple(value[name] for name in (
+        "launch_attempt_at_ns", "ready_received_at_ns", "stop_started_at_ns",
+        "stop_finished_at_ns", "drain_finished_at_ns",
+    ))
+    if (any(not _socket_u64(timestamp) for timestamp in timestamps) or
+            tuple(sorted(timestamps)) != timestamps):
+        _observer_control_fail()
+    _, ready_received_at_ns, stop_started_at_ns, \
+        stop_finished_at_ns, drain_finished_at_ns = timestamps
+    if (type(value["helper_returncode"]) is not int or
+            value["helper_returncode"] != -signal.SIGKILL or
+            not _valid_digest(value["stop_snapshot_sha256"])):
+        _observer_control_fail()
+
+    expected_socket_count = 0 if trial == "clear" else 4
+    socket_records, samples = value["socket_records"], value["samples"]
+    if (type(socket_records) is not list or len(socket_records) != expected_socket_count or
+            any(not _valid_digest(digest) for digest in socket_records) or
+            len(set(socket_records)) != len(socket_records) or
+            type(samples) is not list or len(samples) != 2 or
+            any(not _valid_digest(digest) for digest in samples) or
+            len(set(samples)) != len(samples)):
+        _observer_control_fail()
+
+    process_snapshots = value["process_snapshots"]
+    if type(process_snapshots) is not list or len(process_snapshots) != 4:
+        _observer_control_fail()
+    snapshot_rows = tuple(
+        _observer_control_snapshot(snapshot) for snapshot in process_snapshots
+    )
+    previous_snapshot_at = ready_received_at_ns
+    for observed_at_ns, members in snapshot_rows:
+        if (not previous_snapshot_at <= observed_at_ns < stop_started_at_ns or
+                helper_identity not in members):
+            _observer_control_fail()
+        previous_snapshot_at = observed_at_ns
+    before_stop_at, before_stop_members = _observer_control_snapshot(value["before_stop"])
+    after_stop_at, after_stop_members = _observer_control_snapshot(value["after_stop"])
+    if (not previous_snapshot_at <= before_stop_at < stop_started_at_ns or
+            helper_identity not in before_stop_members or
+            after_stop_at < stop_finished_at_ns or
+            helper_identity in after_stop_members):
+        _observer_control_fail()
+
+    try:
+        stop = host_protocol.validate_stop(value["stop"])
+    except host_protocol.ProtocolError:
+        _observer_control_fail()
+    if (stop.pgid != helper_identity[2] or
+            helper_identity[0] not in stop.stopped_pids or
+            stop.escaped_pids or stop.surviving_group_pids or
+            not stop.pgid_stopped or not stop.leader_reaped or
+            stop.failure_code is not None or not stop.sweep_complete or
+            not stop.evidence_complete or stop.snapshot_sha256 is None):
+        _observer_control_fail()
+    _observer_control_launch_audit(
+        value["launch_audit"], helper_identity=helper_identity,
+        ready_received_at_ns=ready_received_at_ns,
+        stop_started_at_ns=stop_started_at_ns,
+        drain_finished_at_ns=drain_finished_at_ns,
+    )
+    try:
+        raw = host_protocol.canonical_bytes(value) + b"\n"
+    except host_protocol.ProtocolError:
+        _observer_control_fail()
+    if len(raw) > 65_536:
+        _observer_control_fail()
+    return value
+
+
+def validate_observer_control_evidence(
+    value: object, *, trial_records: Sequence[object] | None = None,
+) -> dict:
+    """Validate ObserverControlEvidence v2 and optionally its ordered trial Hfiles."""
+    if (type(value) is not dict or value.keys() != _OBSERVER_CONTROL_EVIDENCE_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 2 or
+            type(value["contract_id"]) is not str or
+            value["contract_id"] != OBSERVER_CONTROL_CONTRACT_ID or
+            not _valid_digest(value["qualification_context_sha256"]) or
+            not _valid_digest(value["runtime_inventory_sha256"]) or
+            not _valid_digest(value["tool_sha256"]) or
+            type(value["trials"]) is not list or len(value["trials"]) != 3 or
+            any(not _valid_digest(digest) for digest in value["trials"]) or
+            len(set(value["trials"])) != 3):
+        _observer_control_fail()
+    try:
+        raw = host_protocol.canonical_bytes(value) + b"\n"
+    except host_protocol.ProtocolError:
+        _observer_control_fail()
+    if len(raw) > 65_536:
+        _observer_control_fail()
+    if trial_records is None:
+        return value
+    if type(trial_records) not in (list, tuple) or len(trial_records) != 3:
+        _observer_control_fail()
+    fixture_ids, helper_identities = set(), set()
+    for index, trial_record in enumerate(trial_records):
+        trial = validate_observer_control_trial(trial_record)
+        if (trial["trial"] != _OBSERVER_CONTROL_TRIALS[index] or
+                trial["qualification_context_sha256"] !=
+                value["qualification_context_sha256"] or
+                trial["fixture_id"] in fixture_ids):
+            _observer_control_fail()
+        helper_identity = _observer_control_identity(trial["fixture_leader"])
+        identity_key = (helper_identity[0], helper_identity[3], helper_identity[4])
+        if identity_key in helper_identities:
+            _observer_control_fail()
+        fixture_ids.add(trial["fixture_id"])
+        helper_identities.add(identity_key)
+        try:
+            trial_raw = host_protocol.canonical_bytes(trial) + b"\n"
+        except host_protocol.ProtocolError:
+            _observer_control_fail()
+        if (len(trial_raw) > 65_536 or
+                hashlib.sha256(trial_raw).hexdigest() != value["trials"][index]):
+            _observer_control_fail()
+    return value
+
+
+_OBSERVER_SAMPLE_CONTRACT_ID = "lsof_pgid_tcp_sampling_v1"
+_OBSERVER_SAMPLE_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "sample_index", "tool_sha256", "argv_sha256", "observer",
+    "target_snapshot", "sample", "stdout", "stderr", "observer_reaped",
+    "pipe_drain_complete",
+})
+_SOCKET_SAMPLE_FIELDS = frozenset({
+    "started_at_ns", "finished_at_ns", "pgid", "returncode", "pids", "status",
+})
+_STOP_SNAPSHOT_CONTRACT_ID = "qualification_stop_snapshot_v1"
+_STOP_SNAPSHOT_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "observer", "pgid", "members",
+})
+
+
+def _observer_control_hfile(raw: object, digest: object) -> dict:
+    if (type(raw) is not bytes or not 0 < len(raw) <= 65_536 or
+            not raw.endswith(b"\n") or not _valid_digest(digest) or
+            hashlib.sha256(raw).hexdigest() != digest):
+        _observer_control_fail()
+    try:
+        record = host_protocol.decode_json_document(raw, limit=65_536)
+        canonical = host_protocol.canonical_bytes(record) + b"\n"
+    except host_protocol.ProtocolError:
+        _observer_control_fail()
+    if canonical != raw:
+        _observer_control_fail()
+    return record
+
+
+def _observer_control_sample_value(
+    value: object,
+) -> tuple[int, int, int, int, tuple[int, ...], str]:
+    if type(value) is not dict or value.keys() != _SOCKET_SAMPLE_FIELDS:
+        _observer_control_fail()
+    started_at_ns, finished_at_ns = value["started_at_ns"], value["finished_at_ns"]
+    pgid, returncode, pids, status = (
+        value["pgid"], value["returncode"], value["pids"], value["status"],
+    )
+    if (not _socket_u64(started_at_ns) or not _socket_u64(finished_at_ns) or
+            not _socket_u64(pgid) or pgid > host_protocol.MAX_PID or
+            type(returncode) is not int or type(pids) is not list or
+            len(pids) > 1024 or
+            any(type(pid) is not int or not 1 <= pid <= host_protocol.MAX_PID
+                for pid in pids) or len(set(pids)) != len(pids) or
+            type(status) is not str or status not in ("clear", "detected", "unknown")):
+        _observer_control_fail()
+    return started_at_ns, finished_at_ns, pgid, returncode, tuple(pids), status
+
+
+def _observer_control_add_sample_blob(
+    value: object, requirements: dict[str, int],
+) -> dict:
+    ref = _observer_control_blob_ref(value)
+    if ref["bytes"] >= 65_536:
+        _observer_control_fail()
+    previous = requirements.get(ref["sha256"])
+    if previous is not None and previous != ref["bytes"]:
+        _observer_control_fail()
+    requirements[ref["sha256"]] = ref["bytes"]
+    return ref
+
+
+def _observer_control_sample_raw_blobs(
+    value: object, requirements: dict[str, int],
+) -> dict[str, bytes]:
+    if (type(value) is not dict or
+            any(not _valid_digest(digest) for digest in value) or
+            set(value) != set(requirements)):
+        _observer_control_fail()
+    for digest, byte_count in requirements.items():
+        raw = value[digest]
+        if (type(raw) is not bytes or len(raw) != byte_count or
+                hashlib.sha256(raw).hexdigest() != digest):
+            _observer_control_fail()
+    return value
+
+
+def _observer_control_stop_snapshot(
+    value: object, *, trial: dict, run_id: str, nonce: str, request_sha256: str,
+) -> None:
+    if (type(value) is not dict or value.keys() != _STOP_SNAPSHOT_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            type(value["contract_id"]) is not str or
+            value["contract_id"] != _STOP_SNAPSHOT_CONTRACT_ID or
+            value["run_id"] != run_id or value["nonce"] != nonce or
+            value["request_sha256"] != request_sha256 or
+            type(value["invocation_id"]) is not str or
+            value["invocation_id"] != "observer-control" or
+            type(value["observer"]) is not str or value["observer"] != "controller" or
+            not _socket_u64(value["pgid"]) or
+            value["pgid"] > host_protocol.MAX_PID or
+            type(value["members"]) is not list or
+            not 1 <= len(value["members"]) <= 1024):
+        _observer_control_fail()
+    members = tuple(_observer_control_identity(member) for member in value["members"])
+    member_pids = tuple(identity[0] for identity in members)
+    helper_identity = _observer_control_identity(trial["fixture_leader"])
+    try:
+        stop = host_protocol.validate_stop(trial["stop"])
+    except host_protocol.ProtocolError:
+        _observer_control_fail()
+    if (value["pgid"] != helper_identity[2] or stop.pgid != value["pgid"] or
+            member_pids != stop.stopped_pids or len(set(member_pids)) != len(member_pids) or
+            any(identity[2] != value["pgid"] for identity in members) or
+            helper_identity not in members or
+            stop.snapshot_sha256 != host_protocol.canonical_sha256([value["members"]])):
+        _observer_control_fail()
+
+
+def validate_observer_control_closure(
+    evidence: object, trial_records: Sequence[object],
+    socket_record_hfiles: Sequence[Sequence[bytes]],
+    observer_sample_hfiles: Sequence[bytes],
+    sample_raw_blobs: Mapping[str, bytes],
+    stop_snapshot_hfiles: Sequence[bytes], *,
+    run_id: str, nonce: str, request_sha256: str,
+    expected_qualification_context_sha256: str | None = None,
+    expected_runtime_inventory_sha256: str | None = None,
+    expected_tool_sha256: str | None = None,
+) -> dict:
+    """Validate observer-control trials, samples, raw outputs, and stop snapshots."""
+    if type(trial_records) not in (list, tuple) or len(trial_records) != 3:
+        _observer_control_fail()
+    trials = tuple(trial_records)
+    evidence = validate_observer_control_evidence(evidence, trial_records=trials)
+    if (not _valid_digest(expected_qualification_context_sha256) or
+            not _valid_digest(expected_runtime_inventory_sha256) or
+            not _valid_digest(expected_tool_sha256) or
+            evidence["qualification_context_sha256"] !=
+            expected_qualification_context_sha256 or
+            evidence["runtime_inventory_sha256"] != expected_runtime_inventory_sha256 or
+            evidence["tool_sha256"] != expected_tool_sha256):
+        _observer_control_fail()
+    if (type(run_id) is not str or len(run_id) != 32 or
+            any(char not in "0123456789abcdef" for char in run_id) or
+            type(nonce) is not str or len(nonce) != 64 or
+            any(char not in "0123456789abcdef" for char in nonce) or
+            not _valid_digest(request_sha256) or
+            type(socket_record_hfiles) not in (list, tuple) or
+            len(socket_record_hfiles) != 3 or
+            type(observer_sample_hfiles) not in (list, tuple) or
+            len(observer_sample_hfiles) != 6 or
+            type(stop_snapshot_hfiles) not in (list, tuple) or
+            len(stop_snapshot_hfiles) != 3):
+        _observer_control_fail()
+
+    sample_digests = set()
+    raw_requirements: dict[str, int] = {}
+    expected_outputs = []
+    for trial_index, trial in enumerate(trials):
+        helper_identity = _observer_control_identity(trial["fixture_leader"])
+        previous_finished_at_ns = None
+        for slot in range(2):
+            sample_index = trial_index * 2 + slot
+            sample_digest = trial["samples"][slot]
+            if sample_digest in sample_digests:
+                _observer_control_fail()
+            sample_digests.add(sample_digest)
+            sample = _observer_control_hfile(
+                observer_sample_hfiles[sample_index], sample_digest,
+            )
+            if (sample.keys() != _OBSERVER_SAMPLE_FIELDS or
+                    type(sample["schema_version"]) is not int or
+                    sample["schema_version"] != 1 or
+                    type(sample["contract_id"]) is not str or
+                    sample["contract_id"] != _OBSERVER_SAMPLE_CONTRACT_ID or
+                    sample["run_id"] != run_id or sample["nonce"] != nonce or
+                    sample["request_sha256"] != request_sha256 or
+                    type(sample["invocation_id"]) is not str or
+                    sample["invocation_id"] != "observer-control" or
+                    not _socket_u32(sample["sample_index"]) or
+                    sample["sample_index"] != sample_index or
+                    not _valid_digest(sample["tool_sha256"]) or
+                    sample["tool_sha256"] != expected_tool_sha256 or
+                    not _valid_digest(sample["argv_sha256"]) or
+                    sample["observer_reaped"] is not True or
+                    sample["pipe_drain_complete"] is not True):
+                _observer_control_fail()
+
+            observer_identity = _observer_control_identity(sample["observer"])
+            audit_entry = trial["launch_audit"]["entries"][slot]
+            if (observer_identity != _observer_control_identity(audit_entry["identity"]) or
+                    observer_identity == helper_identity or
+                    sample["argv_sha256"] != audit_entry["argv_sha256"]):
+                _observer_control_fail()
+
+            started_at_ns, finished_at_ns, pgid, returncode, pids, status = (
+                _observer_control_sample_value(sample["sample"])
+            )
+            snapshot_index = slot * 2
+            before_snapshot = trial["process_snapshots"][snapshot_index]
+            after_snapshot = trial["process_snapshots"][snapshot_index + 1]
+            before_at_ns, before_members = _observer_control_snapshot(before_snapshot)
+            after_at_ns, after_members = _observer_control_snapshot(after_snapshot)
+            target_at_ns, target_members = _observer_control_snapshot(sample["target_snapshot"])
+            if (sample["target_snapshot"] != before_snapshot or
+                    target_at_ns != before_at_ns or target_members != before_members or
+                    helper_identity not in before_members or helper_identity not in after_members or
+                    not _socket_u64(audit_entry["attempted_at_ns"]) or
+                    not before_at_ns <= audit_entry["attempted_at_ns"] <= started_at_ns or
+                    not trial["ready_received_at_ns"] <= started_at_ns <= finished_at_ns or
+                    not finished_at_ns <= after_at_ns < trial["stop_started_at_ns"] or
+                    started_at_ns < trial["ready_received_at_ns"] or
+                    (previous_finished_at_ns is not None and
+                     started_at_ns < previous_finished_at_ns) or
+                    pgid != helper_identity[2]):
+                _observer_control_fail()
+            previous_finished_at_ns = finished_at_ns
+
+            stdout_ref = _observer_control_add_sample_blob(sample["stdout"], raw_requirements)
+            stderr_ref = _observer_control_add_sample_blob(sample["stderr"], raw_requirements)
+            if trial["trial"] == "clear":
+                expected_returncode, expected_status, expected_pids = 1, "clear", ()
+                expected_stdout = b""
+            else:
+                expected_returncode, expected_status = 0, "detected"
+                expected_pids = (helper_identity[0],)
+                expected_stdout = str(helper_identity[0]).encode("ascii") + b"\n"
+            expected_stderr = b""
+            if (returncode != expected_returncode or status != expected_status or
+                    pids != expected_pids or
+                    stdout_ref["bytes"] != len(expected_stdout) or
+                    stdout_ref["sha256"] != hashlib.sha256(expected_stdout).hexdigest() or
+                    stderr_ref["bytes"] != 0 or
+                    stderr_ref["sha256"] != _OBSERVER_CONTROL_EMPTY_SHA256):
+                _observer_control_fail()
+            expected_outputs.append((stdout_ref["sha256"], expected_stdout,
+                                     stderr_ref["sha256"], expected_stderr))
+
+    raw_blobs = _observer_control_sample_raw_blobs(sample_raw_blobs, raw_requirements)
+    for stdout_digest, stdout, stderr_digest, stderr in expected_outputs:
+        if raw_blobs[stdout_digest] != stdout or raw_blobs[stderr_digest] != stderr:
+            _observer_control_fail()
+
+    seen_stop_digests = set()
+    for trial, raw in zip(trials, stop_snapshot_hfiles):
+        stop_digest = trial["stop_snapshot_sha256"]
+        if stop_digest in seen_stop_digests:
+            _observer_control_fail()
+        seen_stop_digests.add(stop_digest)
+        stop_snapshot = _observer_control_hfile(raw, stop_digest)
+        if (stop_snapshot.keys() != _STOP_SNAPSHOT_FIELDS or
+                type(stop_snapshot.get("run_id")) is not str or
+                type(stop_snapshot.get("nonce")) is not str or
+                type(stop_snapshot.get("request_sha256")) is not str):
+            _observer_control_fail()
+        _observer_control_stop_snapshot(
+            stop_snapshot, trial=trial, run_id=run_id, nonce=nonce,
+            request_sha256=request_sha256,
+        )
+
+    seen_socket_digests = set()
+    for trial_index, (trial, hfiles) in enumerate(zip(trials, socket_record_hfiles)):
+        if type(hfiles) not in (list, tuple):
+            _observer_control_fail()
+        if trial_index == 0:
+            if hfiles:
+                _observer_control_fail()
+            continue
+        if len(hfiles) != 4:
+            _observer_control_fail()
+        expected_target = _OBSERVER_CONTROL_SOCKET_TARGETS[trial["trial"]]
+        expected_family = "inet4" if trial["trial"] == "inet4" else "inet6"
+        endpoint = None
+        for slot, raw in enumerate(hfiles):
+            if type(raw) is not bytes or not 0 < len(raw) <= 65_536:
+                _observer_control_fail()
+            digest = hashlib.sha256(raw).hexdigest()
+            if (digest != trial["socket_records"][slot] or digest in seen_socket_digests or
+                    not raw.endswith(b"\n")):
+                _observer_control_fail()
+            seen_socket_digests.add(digest)
+            try:
+                record = host_protocol.decode_json_document(raw, limit=65_536)
+                if host_protocol.canonical_bytes(record) + b"\n" != raw:
+                    _observer_control_fail()
+            except host_protocol.ProtocolError:
+                _observer_control_fail()
+            validated = _validate_socket_evidence_record(
+                record, require_complete=True, allow_observer_control=True,
+            )
+            if (record["run_id"] != run_id or record["nonce"] != nonce or
+                    record["request_sha256"] != request_sha256 or
+                    record["invocation_id"] != "observer-control" or
+                    record["fixture_id"] != trial["fixture_id"] or
+                    record["observer"] != "controller" or
+                    record["target_id"] != expected_target or
+                    record["moment"] != _OBSERVER_CONTROL_SOCKET_MOMENTS[slot] or
+                    record["endpoint"]["family"] != expected_family):
+                _observer_control_fail()
+            if endpoint is None:
+                endpoint = validated["endpoint"]
+            elif validated["endpoint"] != endpoint:
+                _observer_control_fail()
+    return evidence
 
 
 class SocketEvidenceRecorder:

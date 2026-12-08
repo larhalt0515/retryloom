@@ -771,3 +771,157 @@ def test_qualification_supervisor_exchanges_real_framed_shutdown(candidate, tmp_
     assert results == [0]
 
 
+def _group_ready_evidence():
+    return {
+        "schema_version": 1, "contract_id": hq._GROUP_READY_CONTRACT_ID,
+        "run_id": "a" * 32, "nonce": "b" * 64, "request_sha256": "c" * 64,
+        "invocation_id": "00000001", "launch_sha256": "d" * 64,
+        "running_sha256": "e" * 64,
+        "snapshot": {
+            "observed_at_ns": 20,
+            "members": [
+                {"pid": 100, "ppid": 10, "pgid": 100, "started_at": [1, 0]},
+                {"pid": 101, "ppid": 100, "pgid": 100, "started_at": [2, 0]},
+                {"pid": 102, "ppid": 101, "pgid": 100, "started_at": [3, 0]},
+            ],
+            "complete": True,
+        },
+    }
+
+
+def _validate_group_ready_evidence(value):
+    return hq._validate_group_ready(
+        value, run_id="a" * 32, nonce="b" * 64,
+        request_sha256="c" * 64, invocation_id="00000001",
+        launch_sha256="d" * 64, running_sha256="e" * 64, pgid=100,
+        running_at_ns=10, deadline_ns=100,
+        leader={"pid": 100, "ppid": 10, "pgid": 100, "started_at": [1, 0]},
+    )
+
+
+def test_group_ready_evidence_is_strictly_bound_and_complete():
+    evidence = _group_ready_evidence()
+    assert _validate_group_ready_evidence(evidence) == evidence["snapshot"]
+
+
+@pytest.mark.parametrize(("mutation", "code"), [
+    ("extra", "protocol_invalid"),
+    ("session", "input_binding_mismatch"),
+    ("launch", "input_binding_mismatch"),
+    ("running", "input_binding_mismatch"),
+    ("incomplete", "probe_failed"),
+    ("early", "probe_failed"),
+    ("chain", "identity_mismatch"),
+    ("extra_member", "probe_failed"),
+])
+def test_group_ready_evidence_rejects_malformed_or_unbound_records(mutation, code):
+    evidence = _group_ready_evidence()
+    if mutation == "extra":
+        evidence["extra"] = True
+    elif mutation == "session":
+        evidence["nonce"] = "f" * 64
+    elif mutation == "launch":
+        evidence["launch_sha256"] = "f" * 64
+    elif mutation == "running":
+        evidence["running_sha256"] = "f" * 64
+    elif mutation == "incomplete":
+        evidence["snapshot"]["complete"] = False
+    elif mutation == "early":
+        evidence["snapshot"]["observed_at_ns"] = 9
+    elif mutation == "chain":
+        evidence["snapshot"]["members"][2]["ppid"] = 100
+    else:
+        evidence["snapshot"]["members"].append({
+            "pid": 103, "ppid": 102, "pgid": 100, "started_at": [4, 0],
+        })
+    with pytest.raises(ProtocolError) as error:
+        _validate_group_ready_evidence(evidence)
+    assert error.value.code == code
+
+
+def test_group_ready_publication_uses_existing_exclusive_record_marker(tmp_path):
+    probe_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    name = "00000001.group-ready.json"
+    evidence = _group_ready_evidence()
+    try:
+        digest = host_supervisor._write_probe_record(probe_fd, name, evidence)
+        loaded, raw = host_supervisor.read_probe_record(probe_fd, name, None)
+        assert loaded == evidence
+        assert digest == hashlib.sha256(raw).hexdigest()
+        assert (tmp_path / f"{name}.ready").stat().st_size == 0
+        with pytest.raises(ValueError):
+            host_supervisor._write_probe_record(probe_fd, name, evidence)
+    finally:
+        os.close(probe_fd)
+
+
+def test_snapshot_process_group_includes_non_descendant_members(monkeypatch):
+    members = {
+        100: host_supervisor.ProcessIdentity(100, 10, 100, (1, 0)),
+        101: host_supervisor.ProcessIdentity(101, 100, 100, (2, 0)),
+        102: host_supervisor.ProcessIdentity(102, 101, 100, (3, 0)),
+        103: host_supervisor.ProcessIdentity(103, 10, 100, (4, 0)),
+    }
+    monkeypatch.setattr(
+        host_supervisor, "_libproc",
+        lambda: SimpleNamespace(proc_listpgrppids=object()),
+    )
+    monkeypatch.setattr(
+        host_supervisor, "_pid_list",
+        lambda _function, pgid: (100, 101, 102, 103) if pgid == 100 else (),
+    )
+    monkeypatch.setattr(
+        host_supervisor, "_process_info",
+        lambda _lib, pid: members.get(pid),
+    )
+
+    snapshots = host_supervisor.snapshot_process_group(100)
+
+    assert tuple(item.pid for item in snapshots) == (100, 101, 102, 103)
+    assert snapshots[-1].ppid not in {item.pid for item in snapshots}
+
+
+def test_snapshot_process_group_rejects_membership_change(monkeypatch):
+    pids = [(100, 101), (100,)]
+    members = {
+        100: host_supervisor.ProcessIdentity(100, 10, 100, (1, 0)),
+        101: host_supervisor.ProcessIdentity(101, 100, 100, (2, 0)),
+    }
+    monkeypatch.setattr(
+        host_supervisor, "_libproc",
+        lambda: SimpleNamespace(proc_listpgrppids=object()),
+    )
+    monkeypatch.setattr(
+        host_supervisor, "_pid_list",
+        lambda _function, _pgid: pids.pop(0),
+    )
+    monkeypatch.setattr(
+        host_supervisor, "_process_info",
+        lambda _lib, pid: members.get(pid),
+    )
+
+    with pytest.raises(RuntimeError, match="group changed"):
+        host_supervisor.snapshot_process_group(100)
+
+
+def test_controller_process_snapshot_can_require_complete_pgid(monkeypatch):
+    group = (
+        host_supervisor.ProcessIdentity(100, 10, 100, (1, 0)),
+        host_supervisor.ProcessIdentity(101, 100, 100, (2, 0)),
+        host_supervisor.ProcessIdentity(103, 10, 100, (4, 0)),
+    )
+    monkeypatch.setattr(
+        host_supervisor, "snapshot_process_group",
+        lambda pgid: group if pgid == 100 else (),
+    )
+    monkeypatch.setattr(
+        host_supervisor, "snapshot_process_tree",
+        lambda _pgid: pytest.fail("descendant-only snapshot selected"),
+    )
+
+    snapshot, members = host_boundary._controller_process_snapshot(
+        100, complete_group=True,
+    )
+
+    assert [item["pid"] for item in snapshot["members"]] == [100, 101, 103]
+    assert members == {100: 100, 101: 100, 103: 100}
