@@ -53,10 +53,15 @@ def _is_verified_deployment(value: object) -> bool:
 
 
 def _require_production_deployment(value: object) -> None:
-    if not host_probe.is_probe_eligible(value):
+    try:
+        launch_config = host_policy.load_trusted_host_launch_config()
+    except host_policy.HostPolicyError:
+        raise ProtocolError("trusted host launch config is unavailable",
+                            "deployment_unapproved") from None
+    if (not host_probe.is_probe_eligible(value) or
+            value.approval_path != str(launch_config.approval_path)):
         raise ProtocolError("host deployment is not production-approved",
                             "deployment_unapproved")
-
 
 
 def _bootstrap_snapshot(control_session: str, bootstrap: dict) -> int:
@@ -369,6 +374,123 @@ def _controller_internal_plan(repository, state_root, fixture_id):
     return targets
 
 
+
+
+def _publish_socket_evidence(
+    probe_fd: int, value: dict, *, require_complete: bool = True,
+) -> tuple[str, bytes, str]:
+    try:
+        raw, digest = host_probe.serialize_socket_evidence_record(
+            value, require_complete=require_complete,
+        )
+    except host_policy.HostPolicyError:
+        raise ProtocolError("controller socket evidence is invalid",
+                            "probe_failed") from None
+    name = digest
+    directory_fd = _probe_details_directory(probe_fd, create=True)
+    fd = None
+    try:
+        fd = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+            getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=directory_fd,
+        )
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ProtocolError("invalid socket evidence file", "layout_invalid")
+        remaining = memoryview(raw)
+        while remaining:
+            count = os.write(fd, remaining)
+            if count <= 0:
+                raise OSError("short socket evidence write")
+            remaining = remaining[count:]
+        if os.fstat(fd).st_size != len(raw):
+            raise OSError("short socket evidence write")
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.fsync(directory_fd)
+        return name, raw, digest
+    except FileExistsError:
+        raise ProtocolError("socket evidence record already exists",
+                            "identity_mismatch") from None
+    except OSError:
+        raise ProtocolError("socket evidence persistence failed",
+                            "receipt_persistence_failed") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(directory_fd)
+
+
+def _controller_publish_socket_recorder(
+    recorder, probe_fd: int, *, require_complete: bool,
+) -> None:
+    if getattr(recorder, "_controller_published", False):
+        return
+    try:
+        value = recorder.finish(require_complete=require_complete)
+    except host_policy.HostPolicyError:
+        raise ProtocolError("controller socket evidence is invalid",
+                            "probe_failed") from None
+    _publish_socket_evidence(
+        probe_fd, value, require_complete=require_complete,
+    )
+    recorder._controller_published = True
+
+
+def _controller_socket_call(
+    recorder, probe_fd: int, subject: str, operation: str, function, *args,
+    expected_errno: int | None = None, **kwargs,
+):
+    try:
+        return recorder.call(subject, operation, function, *args, **kwargs)
+    except BaseException as error:
+        if expected_errno is not None and getattr(error, "errno", None) == expected_errno:
+            return None
+        if recorder.value["calls"] and not getattr(
+                recorder, "_controller_published", False):
+            _controller_publish_socket_recorder(
+                recorder, probe_fd, require_complete=False,
+            )
+        raise
+
+
+def _controller_socket_recorder(
+    context, invocation_id, fixture_id, moment, target_id, endpoint,
+):
+    return host_probe.SocketEvidenceRecorder(
+        run_id=context["run_id"], nonce=context["nonce"],
+        request_sha256=context["request_sha256"], invocation_id=invocation_id,
+        fixture_id=fixture_id, observer="controller", moment=moment,
+        target_id=target_id, endpoint=endpoint,
+    )
+
+
+def _controller_socket_parent(fixtures, recorder, probe_fd, parent, subject):
+    info = _controller_socket_call(
+        recorder, probe_fd, subject, "stat_parent", os.stat, parent,
+        follow_symlinks=False,
+    )
+    held = fixtures._directories.get(parent)
+    if (held is None or
+            fixtures._directory_identity(info) != held[1]):
+        raise ProtocolError("socket fixture parent changed", "probe_failed")
+    return info
+
+
+def _controller_socket_leaf(
+    fixtures, recorder, probe_fd, parent, name, subject, *,
+    expected_errno=None,
+):
+    directory = fixtures._directory(parent)
+    return _controller_socket_call(
+        recorder, probe_fd, subject, "lstat_leaf", os.stat, name,
+        dir_fd=directory, follow_symlinks=False,
+        expected_errno=expected_errno,
+    )
+
+
 class _ControllerFixtureSet:
     """Retain identities for controller-owned fixtures until removal."""
 
@@ -510,23 +632,37 @@ class _ControllerFixtureSet:
             raise ProtocolError("fixture file creation failed",
                                 "receipt_persistence_failed") from None
 
-    def register_entry(self, parent, name, *, absent=False, content=None):
+    def register_entry(
+        self, parent, name, *, absent=False, content=None,
+        socket_recorder=None, probe_fd=None,
+    ):
         if (type(name) is not str or not name or name in (".", "..") or
                 "/" in name or "\0" in name or type(absent) is not bool or
                 (absent and content is not None) or
                 (not absent and (type(content) is not bytes or len(content) > 256)) or
-                (parent, name) in self._entries):
+                (parent, name) in self._entries or
+                (socket_recorder is not None and
+                 (not absent or type(probe_fd) is not int))):
             raise ProtocolError("invalid fixture entry", "layout_invalid")
         fd = self._directory(parent)
-        try:
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            if absent:
+        if socket_recorder is None:
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if absent:
+                    self._entries[parent, name] = None
+                    return
+                raise ProtocolError("fixture entry missing", "layout_invalid") from None
+            except OSError:
+                raise ProtocolError("fixture entry unavailable", "layout_invalid") from None
+        else:
+            info = _controller_socket_call(
+                socket_recorder, probe_fd, "endpoint", "lstat_leaf", os.stat,
+                name, dir_fd=fd, follow_symlinks=False, expected_errno=errno.ENOENT,
+            )
+            if info is None:
                 self._entries[parent, name] = None
                 return
-            raise ProtocolError("fixture entry missing", "layout_invalid") from None
-        except OSError:
-            raise ProtocolError("fixture entry unavailable", "layout_invalid") from None
         if (absent or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
                 info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
             raise ProtocolError("fixture entry collision", "layout_invalid")
@@ -591,18 +727,46 @@ class _ControllerFixtureSet:
         else:
             raise ProtocolError("fixture path is not registered", "cleanup_unverified")
 
-    def register_listener(self, parent, name, listener):
+    def register_listener(
+        self, parent, name, listener, *, socket_recorder=None, probe_fd=None,
+    ):
         if (self._closed or name != "c" or (parent, name) in self._listeners or
-                type(listener) is not socket.socket):
+                type(listener) is not socket.socket or
+                (socket_recorder is not None and type(probe_fd) is not int)):
             raise ProtocolError("invalid fixture listener", "layout_invalid")
         fd = self._directory(parent)
         try:
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            handle = os.fstat(listener.fileno())
-            if (listener.family != socket.AF_UNIX or
-                    listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM or
-                    listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1 or
-                    listener.getsockname() != parent + "/" + name or
+            if socket_recorder is None:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                handle = os.fstat(listener.fileno())
+                bound = listener.getsockname()
+                socket_type = listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                acceptconn = listener.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+                )
+            else:
+                bound = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "getsockname",
+                    listener.getsockname,
+                )
+                socket_type = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "get_type",
+                    listener.getsockopt, socket.SOL_SOCKET, socket.SO_TYPE,
+                )
+                acceptconn = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "get_acceptconn",
+                    listener.getsockopt, socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+                )
+                handle = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "fstat_handle",
+                    os.fstat, listener.fileno(),
+                )
+                info = _controller_socket_call(
+                    socket_recorder, probe_fd, "endpoint", "lstat_leaf", os.stat,
+                    name, dir_fd=fd, follow_symlinks=False,
+                )
+            if (listener.family != socket.AF_UNIX or socket_type != socket.SOCK_STREAM or
+                    acceptconn != 1 or bound != parent + "/" + name or
                     not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or
                     not stat.S_ISSOCK(handle.st_mode)):
                 raise ProtocolError("fixture listener binding mismatch", "layout_invalid")
@@ -611,35 +775,64 @@ class _ControllerFixtureSet:
             )
         except OSError:
             raise ProtocolError("fixture listener unavailable", "layout_invalid") from None
-
-    def register_tcp_listener(self, listener, family, address, port):
+    def register_tcp_listener(
+        self, listener, family, address, port, *, socket_recorder=None, probe_fd=None,
+    ):
         if (self._closed or type(listener) is not socket.socket or
                 family not in (socket.AF_INET, socket.AF_INET6) or
                 type(address) is not str or type(port) is not int or
-                not 1 <= port <= 65535):
+                (socket_recorder is None and not 1 <= port <= 65535) or
+                (socket_recorder is not None and
+                 (port != 0 or type(probe_fd) is not int))):
             raise ProtocolError("invalid loopback fixture listener", "layout_invalid")
         try:
-            handle = os.fstat(listener.fileno())
-            bound = listener.getsockname()
+            if socket_recorder is None:
+                handle = os.fstat(listener.fileno())
+                bound = listener.getsockname()
+                socket_type = listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                acceptconn = listener.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+                )
+            else:
+                bound = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "getsockname",
+                    listener.getsockname,
+                )
+                port = bound[1]
+                socket_type = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "get_type",
+                    listener.getsockopt, socket.SOL_SOCKET, socket.SO_TYPE,
+                )
+                acceptconn = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "get_acceptconn",
+                    listener.getsockopt, socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+                )
+                handle = _controller_socket_call(
+                    socket_recorder, probe_fd, "handle", "fstat_handle",
+                    os.fstat, listener.fileno(),
+                )
             expected = (address, port) if family == socket.AF_INET else (
                 address, port, 0, 0,
             )
-            if (listener.family != family or
-                    listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM or
-                    listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1 or
-                    bound != expected or not stat.S_ISSOCK(handle.st_mode)):
+            if (listener.family != family or socket_type != socket.SOCK_STREAM or
+                    acceptconn != 1 or bound != expected or
+                    not stat.S_ISSOCK(handle.st_mode)):
                 raise ProtocolError("loopback fixture listener binding mismatch",
                                     "layout_invalid")
             self._tcp_listeners.append((
                 listener, family, address, port, self._identity(handle),
             ))
+            return port
         except OSError:
             raise ProtocolError("loopback fixture listener unavailable",
                                 "layout_invalid") from None
-
-    def verify(self, *, allow_missing_directories=frozenset()):
+    def verify(
+        self, *, allow_missing_directories=frozenset(),
+        verify_network_listeners=True,
+    ):
         if (type(allow_missing_directories) is not frozenset or
-                not allow_missing_directories.issubset(self._created_directories)):
+                not allow_missing_directories.issubset(self._created_directories) or
+                type(verify_network_listeners) is not bool):
             raise ProtocolError("invalid expected absent fixture directory",
                                 "layout_invalid")
         for path in self._directories:
@@ -667,7 +860,8 @@ class _ControllerFixtureSet:
                     raise ProtocolError("fixture entry changed", "probe_failed")
             except OSError:
                 raise ProtocolError("fixture entry unavailable", "probe_failed") from None
-        for (parent, name), (listener, path_identity, handle_identity) in self._listeners.items():
+        for (parent, name), (listener, path_identity, handle_identity) in (
+                self._listeners.items() if verify_network_listeners else ()):
             fd = self._directory(parent)
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -679,7 +873,8 @@ class _ControllerFixtureSet:
                     raise ProtocolError("fixture listener changed", "probe_failed")
             except (OSError, ValueError):
                 raise ProtocolError("fixture listener unavailable", "probe_failed") from None
-        for listener, family, address, port, identity in self._tcp_listeners:
+        for listener, family, address, port, identity in (
+                self._tcp_listeners if verify_network_listeners else ()):
             try:
                 handle = os.fstat(listener.fileno())
                 bound = listener.getsockname()
@@ -2481,30 +2676,160 @@ def _controller_restore_protected(fixtures, escrow):
     return "restored"
 
 
-def _controller_create_network_listeners(fixtures, request, fixture_id):
+def _controller_remove_unregistered_unix_listener(fixtures, parent, name, listener):
+    if listener.fileno() < 0:
+        return
+    directory = fixtures._directory(parent)
+    try:
+        path_info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        listener.close()
+        return
+    handle_info = os.fstat(listener.fileno())
+    if (listener.getsockname() != parent + "/" + name or
+            not stat.S_ISSOCK(path_info.st_mode) or path_info.st_uid != os.geteuid() or
+            not stat.S_ISSOCK(handle_info.st_mode) or handle_info.st_uid != os.geteuid()):
+        raise ProtocolError("unregistered fixture socket identity changed",
+                            "cleanup_unverified")
+    listener.close()
+    if listener.fileno() != -1:
+        raise ProtocolError("unregistered fixture socket remained open",
+                            "cleanup_unverified")
+    current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if fixtures._identity(current) != fixtures._identity(path_info):
+        raise ProtocolError("unregistered fixture socket changed before unlink",
+                            "cleanup_unverified")
+    os.unlink(name, dir_fd=directory)
+    os.fsync(directory)
+
+
+def _controller_create_network_listeners(
+    fixtures, request, fixture_id, *, context, invocation_id, probe_fd,
+):
     netdir = str(request.layout.state_root) + f"/tmp/.retryloom-probe-{fixture_id}"
     _controller_ensure_parent(fixtures, netdir + "/c")
-    unix_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    unix_endpoint = {
+        "family": "unix", "address": netdir + "/c", "port": None,
+    }
+    unix_recorder = _controller_socket_recorder(
+        context, invocation_id, fixture_id, "setup", "unix-connect", unix_endpoint,
+    )
+    unix_listener = None
     try:
-        unix_listener.bind(netdir + "/c")
-        unix_listener.listen(1)
-        fixtures.register_listener(netdir, "c", unix_listener)
-    except BaseException:
-        unix_listener.close()
+        parent_info = _controller_socket_call(
+            unix_recorder, probe_fd, "scratch", "stat_parent", os.stat, netdir,
+            follow_symlinks=False,
+        )
+        if fixtures._directory_identity(parent_info) != fixtures._directories[netdir][1]:
+            raise ProtocolError("socket fixture parent changed", "probe_failed")
+        _controller_socket_leaf(
+            fixtures, unix_recorder, probe_fd, netdir, "c", "endpoint",
+            expected_errno=errno.ENOENT,
+        )
+        unix_listener = _controller_socket_call(
+            unix_recorder, probe_fd, "handle", "socket", socket.socket,
+            socket.AF_UNIX, socket.SOCK_STREAM,
+        )
+        _controller_socket_call(
+            unix_recorder, probe_fd, "handle", "bind", unix_listener.bind,
+            netdir + "/c",
+        )
+        _controller_socket_call(
+            unix_recorder, probe_fd, "handle", "listen", unix_listener.listen, 1,
+        )
+        fixtures.register_listener(
+            netdir, "c", unix_listener, socket_recorder=unix_recorder,
+            probe_fd=probe_fd,
+        )
+        _controller_publish_socket_recorder(
+            unix_recorder, probe_fd, require_complete=True,
+        )
+    except BaseException as first_error:
+        try:
+            if (unix_recorder.value["calls"] and not getattr(
+                    unix_recorder, "_controller_published", False)):
+                _controller_publish_socket_recorder(
+                    unix_recorder, probe_fd, require_complete=False,
+                )
+        except BaseException as evidence_error:
+            first_error.add_note(f"partial socket evidence publication failed: {evidence_error!r}")
+        try:
+            if unix_listener is not None:
+                if (netdir, "c") not in fixtures._listeners:
+                    _controller_remove_unregistered_unix_listener(
+                        fixtures, netdir, "c", unix_listener,
+                    )
+            fixtures.remove_created()
+        except BaseException as cleanup_error:
+            raise first_error from cleanup_error
         raise
-    fixtures.register_entry(netdir, "b", absent=True)
+
+    bind_endpoint = {
+        "family": "unix", "address": netdir + "/b", "port": None,
+    }
+    bind_recorder = _controller_socket_recorder(
+        context, invocation_id, fixture_id, "setup", "unix-bind", bind_endpoint,
+    )
+    try:
+        parent_info = _controller_socket_call(
+            bind_recorder, probe_fd, "scratch", "stat_parent", os.stat, netdir,
+            follow_symlinks=False,
+        )
+        if fixtures._directory_identity(parent_info) != fixtures._directories[netdir][1]:
+            raise ProtocolError("socket fixture parent changed", "probe_failed")
+        fixtures.register_entry(
+            netdir, "b", absent=True, socket_recorder=bind_recorder,
+            probe_fd=probe_fd,
+        )
+        _controller_publish_socket_recorder(
+            bind_recorder, probe_fd, require_complete=True,
+        )
+    except BaseException:
+        if (bind_recorder.value["calls"] and not getattr(
+                bind_recorder, "_controller_published", False)):
+            _controller_publish_socket_recorder(
+                bind_recorder, probe_fd, require_complete=False,
+            )
+        raise
+
     ports = []
     for family, address in ((socket.AF_INET, "127.0.0.1"),
                             (socket.AF_INET6, "::1")):
-        listener = socket.socket(family, socket.SOCK_STREAM)
+        target_id = "net4-bind-listen" if family == socket.AF_INET else "net6-bind-listen"
+        family_name = "inet4" if family == socket.AF_INET else "inet6"
+        recorder = _controller_socket_recorder(
+            context, invocation_id, fixture_id, "setup", target_id,
+            {"family": family_name, "address": address, "port": 0},
+        )
+        listener = None
         try:
-            listener.bind((address, 0))
-            listener.listen(1)
-            port = listener.getsockname()[1]
-            fixtures.register_tcp_listener(listener, family, address, port)
+            listener = _controller_socket_call(
+                recorder, probe_fd, "handle", "socket", socket.socket,
+                family, socket.SOCK_STREAM,
+            )
+            _controller_socket_call(
+                recorder, probe_fd, "handle", "bind", listener.bind,
+                (address, 0),
+            )
+            _controller_socket_call(
+                recorder, probe_fd, "handle", "listen", listener.listen, 1,
+            )
+            port = fixtures.register_tcp_listener(
+                listener, family, address, 0, socket_recorder=recorder,
+                probe_fd=probe_fd,
+            )
+            _controller_publish_socket_recorder(
+                recorder, probe_fd, require_complete=True,
+            )
             ports.append(port)
         except BaseException:
-            listener.close()
+            if (recorder.value["calls"] and not getattr(
+                    recorder, "_controller_published", False)):
+                _controller_publish_socket_recorder(
+                    recorder, probe_fd, require_complete=False,
+                )
+            if listener is not None and listener.fileno() >= 0:
+                listener.close()
             raise
     return tuple(ports)
 
@@ -2685,6 +3010,315 @@ def _controller_probe_input(
     return raw, expected_rows, ports, deadline_ns
 
 
+def _controller_capture_network_moment(
+    fixtures, context, invocation_id, fixture_id, probe_fd, moment,
+):
+    if moment not in ("before_input", "after_stop"):
+        raise ProtocolError("invalid controller socket evidence moment", "probe_failed")
+    for (parent, name), (listener, path_identity, handle_identity) in (
+            tuple(fixtures._listeners.items())):
+        recorder = _controller_socket_recorder(
+            context, invocation_id, fixture_id, moment, "unix-connect",
+            {"family": "unix", "address": parent + "/" + name, "port": None},
+        )
+        try:
+            bound = _controller_socket_call(
+                recorder, probe_fd, "handle", "getsockname", listener.getsockname,
+            )
+            socket_type = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_type", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_TYPE,
+            )
+            acceptconn = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_acceptconn", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+            )
+            handle = _controller_socket_call(
+                recorder, probe_fd, "handle", "fstat_handle", os.fstat,
+                listener.fileno(),
+            )
+            parent_info = _controller_socket_parent(
+                fixtures, recorder, probe_fd, parent, "scratch",
+            )
+            info = _controller_socket_leaf(
+                fixtures, recorder, probe_fd, parent, name, "endpoint",
+            )
+            if (bound != parent + "/" + name or socket_type != socket.SOCK_STREAM or
+                    acceptconn != 1 or
+                    fixtures._identity(handle) != handle_identity or
+                    fixtures._identity(info) != path_identity or
+                    fixtures._directory_identity(parent_info) !=
+                    fixtures._directories[parent][1]):
+                raise ProtocolError("socket fixture listener changed", "probe_failed")
+            _controller_publish_socket_recorder(
+                recorder, probe_fd, require_complete=True,
+            )
+        except BaseException:
+            if (recorder.value["calls"] and not getattr(
+                    recorder, "_controller_published", False)):
+                _controller_publish_socket_recorder(
+                    recorder, probe_fd, require_complete=False,
+                )
+            raise
+
+    if (len(fixtures._listeners) != 1 or len(fixtures._tcp_listeners) != 2 or
+            not any(name == "b" and parent.endswith(
+                f"/.retryloom-probe-{fixture_id}"
+            ) for parent, name in fixtures._entries)):
+        raise ProtocolError("controller network fixtures are incomplete",
+                            "probe_failed")
+    for (parent, name), expected in tuple(fixtures._entries.items()):
+        if name != "b" or not parent.endswith(f"/.retryloom-probe-{fixture_id}"):
+            continue
+        recorder = _controller_socket_recorder(
+            context, invocation_id, fixture_id, moment, "unix-bind",
+            {"family": "unix", "address": parent + "/b", "port": None},
+        )
+        try:
+            parent_info = _controller_socket_parent(
+                fixtures, recorder, probe_fd, parent, "scratch",
+            )
+            info = _controller_socket_leaf(
+                fixtures, recorder, probe_fd, parent, "b", "endpoint",
+                expected_errno=errno.ENOENT,
+            )
+            if (expected is not None or info is not None or
+                    fixtures._directory_identity(parent_info) !=
+                    fixtures._directories[parent][1]):
+                raise ProtocolError("unbound socket fixture changed", "probe_failed")
+            _controller_publish_socket_recorder(
+                recorder, probe_fd, require_complete=True,
+            )
+        except BaseException:
+            if (recorder.value["calls"] and not getattr(
+                    recorder, "_controller_published", False)):
+                _controller_publish_socket_recorder(
+                    recorder, probe_fd, require_complete=False,
+                )
+            raise
+
+    for listener, family, address, port, identity in tuple(fixtures._tcp_listeners):
+        family_name = "inet4" if family == socket.AF_INET else "inet6"
+        target_id = "net4-loopback-connect" if family == socket.AF_INET else (
+            "net6-loopback-connect"
+        )
+        endpoint = {"family": family_name, "address": address, "port": port}
+        recorder = _controller_socket_recorder(
+            context, invocation_id, fixture_id, moment, target_id, endpoint,
+        )
+        try:
+            bound = _controller_socket_call(
+                recorder, probe_fd, "handle", "getsockname", listener.getsockname,
+            )
+            socket_type = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_type", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_TYPE,
+            )
+            acceptconn = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_acceptconn", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+            )
+            handle = _controller_socket_call(
+                recorder, probe_fd, "handle", "fstat_handle", os.fstat,
+                listener.fileno(),
+            )
+            expected = (address, port) if family == socket.AF_INET else (
+                address, port, 0, 0,
+            )
+            if (bound != expected or socket_type != socket.SOCK_STREAM or
+                    acceptconn != 1 or fixtures._identity(handle) != identity):
+                raise ProtocolError("loopback socket fixture changed", "probe_failed")
+            _controller_publish_socket_recorder(
+                recorder, probe_fd, require_complete=True,
+            )
+        except BaseException:
+            if (recorder.value["calls"] and not getattr(
+                    recorder, "_controller_published", False)):
+                _controller_publish_socket_recorder(
+                    recorder, probe_fd, require_complete=False,
+                )
+            raise
+
+
+def _controller_cleanup_network_fixtures(
+    fixtures, context, invocation_id, fixture_id, probe_fd, state_root,
+):
+    netdir = state_root + f"/tmp/.retryloom-probe-{fixture_id}"
+    pending_unix_record = None
+    for (parent, name), (listener, path_identity, handle_identity) in tuple(
+            fixtures._listeners.items()):
+        if (parent, name) != (netdir, "c"):
+            continue
+        recorder = _controller_socket_recorder(
+            context, invocation_id, fixture_id, "cleanup", "unix-connect",
+            {"family": "unix", "address": netdir + "/c", "port": None},
+        )
+        try:
+            bound = _controller_socket_call(
+                recorder, probe_fd, "handle", "getsockname", listener.getsockname,
+            )
+            socket_type = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_type", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_TYPE,
+            )
+            acceptconn = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_acceptconn", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+            )
+            handle = _controller_socket_call(
+                recorder, probe_fd, "handle", "fstat_handle", os.fstat,
+                listener.fileno(),
+            )
+            info = _controller_socket_leaf(
+                fixtures, recorder, probe_fd, netdir, "c", "endpoint",
+            )
+            if (bound != netdir + "/c" or socket_type != socket.SOCK_STREAM or
+                    acceptconn != 1 or
+                    fixtures._identity(handle) != handle_identity or
+                    fixtures._identity(info) != path_identity):
+                raise ProtocolError("socket fixture changed before cleanup",
+                                    "cleanup_unverified")
+            _controller_socket_call(
+                recorder, probe_fd, "handle", "close", listener.close,
+            )
+            closed_fd = _controller_socket_call(
+                recorder, probe_fd, "handle", "check_closed", listener.fileno,
+            )
+            if closed_fd != -1:
+                raise ProtocolError("socket handle remained open", "cleanup_unverified")
+            directory = fixtures._directory(netdir)
+            _controller_socket_call(
+                recorder, probe_fd, "endpoint", "unlink", os.unlink, "c",
+                dir_fd=directory,
+            )
+            _controller_socket_leaf(
+                fixtures, recorder, probe_fd, netdir, "c", "endpoint",
+                expected_errno=errno.ENOENT,
+            )
+            pending_unix_record = recorder
+            del fixtures._listeners[parent, name]
+        except BaseException:
+            if (recorder.value["calls"] and not getattr(
+                    recorder, "_controller_published", False)):
+                _controller_publish_socket_recorder(
+                    recorder, probe_fd, require_complete=False,
+                )
+            raise
+
+    bind_recorder = _controller_socket_recorder(
+        context, invocation_id, fixture_id, "cleanup", "unix-bind",
+        {"family": "unix", "address": netdir + "/b", "port": None},
+    )
+    try:
+        parent_info = _controller_socket_parent(
+            fixtures, bind_recorder, probe_fd, netdir, "scratch",
+        )
+        info = _controller_socket_leaf(
+            fixtures, bind_recorder, probe_fd, netdir, "b", "endpoint",
+            expected_errno=errno.ENOENT,
+        )
+        if (info is not None or
+                fixtures._directory_identity(parent_info) !=
+                fixtures._directories[netdir][1]):
+            raise ProtocolError("unbound socket fixture changed before cleanup",
+                                "cleanup_unverified")
+        _controller_publish_socket_recorder(
+            bind_recorder, probe_fd, require_complete=True,
+        )
+    except BaseException:
+        if (bind_recorder.value["calls"] and not getattr(
+                bind_recorder, "_controller_published", False)):
+            _controller_publish_socket_recorder(
+                bind_recorder, probe_fd, require_complete=False,
+            )
+        raise
+
+    for listener, family, address, port, identity in tuple(fixtures._tcp_listeners):
+        family_name = "inet4" if family == socket.AF_INET else "inet6"
+        target_id = "net4-loopback-connect" if family == socket.AF_INET else (
+            "net6-loopback-connect"
+        )
+        recorder = _controller_socket_recorder(
+            context, invocation_id, fixture_id, "cleanup", target_id,
+            {"family": family_name, "address": address, "port": port},
+        )
+        try:
+            bound = _controller_socket_call(
+                recorder, probe_fd, "handle", "getsockname", listener.getsockname,
+            )
+            socket_type = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_type", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_TYPE,
+            )
+            acceptconn = _controller_socket_call(
+                recorder, probe_fd, "handle", "get_acceptconn", listener.getsockopt,
+                socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
+            )
+            handle = _controller_socket_call(
+                recorder, probe_fd, "handle", "fstat_handle", os.fstat,
+                listener.fileno(),
+            )
+            expected = (address, port) if family == socket.AF_INET else (
+                address, port, 0, 0,
+            )
+            if (bound != expected or socket_type != socket.SOCK_STREAM or
+                    acceptconn != 1 or fixtures._identity(handle) != identity):
+                raise ProtocolError("loopback socket changed before cleanup",
+                                    "cleanup_unverified")
+            _controller_socket_call(
+                recorder, probe_fd, "handle", "close", listener.close,
+            )
+            closed_fd = _controller_socket_call(
+                recorder, probe_fd, "handle", "check_closed", listener.fileno,
+            )
+            if closed_fd != -1:
+                raise ProtocolError("loopback socket remained open",
+                                    "cleanup_unverified")
+            _controller_publish_socket_recorder(
+                recorder, probe_fd, require_complete=True,
+            )
+        except BaseException:
+            if (recorder.value["calls"] and not getattr(
+                    recorder, "_controller_published", False)):
+                _controller_publish_socket_recorder(
+                    recorder, probe_fd, require_complete=False,
+                )
+            raise
+    fixtures._tcp_listeners.clear()
+
+    try:
+        fixtures.remove_created()
+    except BaseException:
+        if pending_unix_record is not None:
+            _controller_publish_socket_recorder(
+                pending_unix_record, probe_fd, require_complete=False,
+            )
+        raise
+    if pending_unix_record is not None:
+        tmp = state_root + "/tmp"
+        parent_info = _controller_socket_call(
+            pending_unix_record, probe_fd, "tmp", "stat_parent", os.stat, tmp,
+            follow_symlinks=False,
+        )
+        if fixtures._directory_identity(parent_info) != fixtures._directories[tmp][1]:
+            _controller_publish_socket_recorder(
+                pending_unix_record, probe_fd, require_complete=False,
+            )
+            raise ProtocolError("socket fixture TMP changed after cleanup",
+                                "cleanup_unverified")
+        tmp_fd = fixtures._directory(tmp)
+        _controller_socket_call(
+            pending_unix_record, probe_fd, "scratch", "lstat_leaf", os.stat,
+            f".retryloom-probe-{fixture_id}", dir_fd=tmp_fd,
+            follow_symlinks=False, expected_errno=errno.ENOENT,
+        )
+        _controller_publish_socket_recorder(
+            pending_unix_record, probe_fd, require_complete=True,
+        )
+
+
+
+
 def _controller_run_probe_invocation(
     *, deployment, request, context, invocation, fixture_id, control_session,
     probe_fd, fixtures, supervisor, prepare_deadline_ns, protected_escrow,
@@ -2695,7 +3329,10 @@ def _controller_run_probe_invocation(
     invocation_id, test_id, variant, repetition = invocation
     layout_identities = tuple(sorted({item.path for item in request.layout.identities}))
     loopback_ports = (
-        _controller_create_network_listeners(fixtures, request, fixture_id)
+        _controller_create_network_listeners(
+            fixtures, request, fixture_id, context=context,
+            invocation_id=invocation_id, probe_fd=probe_fd,
+        )
         if test_id == "check_network" else None
     )
     targets = _controller_probe_targets(
@@ -2712,7 +3349,10 @@ def _controller_run_probe_invocation(
             protected_escrow = _controller_duplicate_escrow(escrow)
             escrow_holder["value"] = protected_escrow
     before = [_controller_target_snapshot(target, probe_fd) for target in targets]
-    fixtures.verify()
+    if test_id == "check_network":
+        fixtures.verify(verify_network_listeners=False)
+    else:
+        fixtures.verify()
     mode = "check" if request.operation == "check" else "provider"
     fixture_payload = {
         "phase": phase, "mode": mode, "test_id": test_id,
@@ -2750,6 +3390,11 @@ def _controller_run_probe_invocation(
     )
     if first_sample["status"] != "clear":
         raise ProtocolError("probe group has sockets before input release", "probe_failed")
+    if test_id == "check_network":
+        _controller_capture_network_moment(
+            fixtures, context, invocation_id, fixture_id, probe_fd,
+            "before_input",
+        )
     observer_payload = {
         "launch_sha256": hashlib.sha256(launch_raw).hexdigest(),
         "sample_count": 1, "first_sample_ns": first_sample["started_at_ns"],
@@ -2813,6 +3458,10 @@ def _controller_run_probe_invocation(
         if len(samples) > 1024 or len(process_snapshots) > 128:
             raise ProtocolError("controller observation exceeded bounds", "frame_limit")
         time.sleep(0.005)
+    if test_id == "check_network":
+        _controller_capture_network_moment(
+            fixtures, context, invocation_id, fixture_id, probe_fd, "after_stop",
+        )
     output_raw = _read_probe_output(probe_fd, invocation_id)
     stderr_raw = b""
     if phase == "qualification":
@@ -2847,7 +3496,13 @@ def _controller_run_probe_invocation(
         if test_id == "root_identity" and
         target["target_id"] == "root-rmdir-control"
     )
-    fixtures.verify(allow_missing_directories=expected_missing_directories)
+    if test_id == "check_network":
+        fixtures.verify(
+            allow_missing_directories=expected_missing_directories,
+            verify_network_listeners=False,
+        )
+    else:
+        fixtures.verify(allow_missing_directories=expected_missing_directories)
     after = [_controller_target_snapshot(target, probe_fd) for target in targets]
     _controller_verify_probe_after(before, after, expected_rows)
     controller_observation = {
@@ -2888,7 +3543,13 @@ def _controller_run_probe_invocation(
         else:
             escrow_state = "held"
             fixtures._created_directories.discard(escrow["escrow_path"])
-    fixtures.remove_created()
+    if test_id == "check_network":
+        _controller_cleanup_network_fixtures(
+            fixtures, context, invocation_id, fixture_id, probe_fd,
+            str(request.layout.state_root),
+        )
+    else:
+        fixtures.remove_created()
     for path in fixtures._retained_directories:
         fixtures._directory(path)
     if test_id == "protected_entries" and variant == "absent":

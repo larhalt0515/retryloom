@@ -1717,3 +1717,372 @@ def test_native_metadata_transition_requires_setter_result_and_independent_state
             record("meta-pos-protected-git-entry-acl", "controller", "after", a0),
             operation="acl", result="allowed", native_errno=None, a0=a0, a1=a1,
         )
+
+
+def _synthetic_socket_record(
+        *, target_id="unix-connect", observer="controller", moment="setup",
+        invocation_id="00000000", endpoint=None):
+    """Build schema-only synthetic data; it is not live capture or qualification evidence."""
+    import socket
+    import stat
+
+    fixture_id = "f" * 32
+    family, address, port = host_probe._SOCKET_TARGETS[target_id]
+    if endpoint is None:
+        if family == "unix":
+            leaf = "c" if target_id == "unix-connect" else "b"
+            address = f"/tmp/.retryloom-probe-{fixture_id}/{leaf}"
+            port = None
+        elif port is None:
+            port = 23456
+        endpoint = {"family": family, "address": address, "port": port}
+    recipe, absent = host_probe._socket_recipe(observer, moment, target_id)
+
+    def stat_value(kind):
+        mode = (stat.S_IFDIR | 0o700) if kind == "directory" else (stat.S_IFSOCK | 0o600)
+        return {
+            "device": 1, "inode": 2, "type_mode": mode, "owner": 501,
+            "group": 20, "nlink": 1, "size": 0, "mtime_ns": 3,
+            "ctime_ns": 4, "flags": 0,
+        }
+
+    calls = []
+    for ordinal, (operation, subject) in enumerate(recipe):
+        started = 100 + ordinal * 3
+        call = {
+            "ordinal": ordinal, "started_at_ns": started,
+            "finished_at_ns": started + 1, "subject": subject,
+            "operation": operation, "result": "returned", "errno": None,
+            "integer": None, "address": None, "stat": None,
+        }
+        if ordinal in absent:
+            call.update(result="error", errno=errno.ENOENT)
+        elif operation == "socket":
+            call["integer"] = 44
+        elif operation == "getsockname":
+            if family == "unix":
+                actual = endpoint["address"]
+                actual_port = None
+                flowinfo = scope_id = None
+            else:
+                actual = endpoint["address"]
+                actual_port = endpoint["port"] or 23456
+                flowinfo, scope_id = ((None, None) if family == "inet4" else (7, 8))
+            call["address"] = {
+                "family": family, "address": actual, "port": actual_port,
+                "flowinfo": flowinfo, "scope_id": scope_id,
+            }
+        elif operation == "get_type":
+            call["integer"] = int(socket.SOCK_STREAM)
+        elif operation == "get_acceptconn":
+            call["integer"] = 1
+        elif operation == "check_closed":
+            call["integer"] = -1
+        elif operation in ("fstat_handle", "stat_parent", "lstat_leaf"):
+            kind = "directory" if operation == "stat_parent" else "socket"
+            call["stat"] = stat_value(kind)
+        calls.append(call)
+    return {
+        "schema_version": 1,
+        "contract_id": host_probe.SOCKET_EVIDENCE_CONTRACT_ID,
+        "run_id": "a" * 32,
+        "nonce": "b" * 64,
+        "request_sha256": "c" * 64,
+        "invocation_id": invocation_id,
+        "fixture_id": fixture_id,
+        "target_id": target_id,
+        "observer": observer,
+        "moment": moment,
+        "endpoint": endpoint.copy(),
+        "calls": calls,
+    }
+
+
+@pytest.mark.parametrize(("observer", "moment", "target_id", "expected", "absent"), [
+    ("controller", "setup", "unix-connect", (
+        ("stat_parent", "scratch"), ("lstat_leaf", "endpoint"),
+        ("socket", "handle"), ("bind", "handle"), ("listen", "handle"),
+        ("getsockname", "handle"), ("get_type", "handle"),
+        ("get_acceptconn", "handle"), ("fstat_handle", "handle"),
+        ("lstat_leaf", "endpoint"),
+    ), {1}),
+    ("controller", "cleanup", "unix-connect", (
+        ("getsockname", "handle"), ("get_type", "handle"),
+        ("get_acceptconn", "handle"), ("fstat_handle", "handle"),
+        ("lstat_leaf", "endpoint"), ("close", "handle"),
+        ("check_closed", "handle"), ("unlink", "endpoint"),
+        ("lstat_leaf", "endpoint"), ("stat_parent", "tmp"),
+        ("lstat_leaf", "scratch"),
+    ), {8, 10}),
+    ("controller", "setup", "net4-bind-listen", (
+        ("socket", "handle"), ("bind", "handle"), ("listen", "handle"),
+        ("getsockname", "handle"), ("get_type", "handle"),
+        ("get_acceptconn", "handle"), ("fstat_handle", "handle"),
+    ), set()),
+    ("controller", "cleanup", "net6-loopback-connect", (
+        ("close", "handle"), ("check_closed", "handle"),
+    ), set()),
+    ("controller", "setup", "unix-bind", (
+        ("stat_parent", "scratch"), ("lstat_leaf", "endpoint"),
+    ), {1}),
+    ("supervisor", "after_stop", "unix-connect", (
+        ("stat_parent", "scratch"), ("lstat_leaf", "endpoint"),
+    ), set()),
+    ("supervisor", "before_input", "unix-bind", (
+        ("stat_parent", "scratch"), ("lstat_leaf", "endpoint"),
+    ), {1}),
+    ("supervisor", "cleanup", "unix-connect", (
+        ("stat_parent", "tmp"), ("lstat_leaf", "scratch"),
+    ), {1}),
+])
+def test_socket_evidence_uses_exact_a5_finite_recipes(
+        observer, moment, target_id, expected, absent):
+    recipe, absent_indices = host_probe._socket_recipe(observer, moment, target_id)
+    assert recipe == expected
+    assert absent_indices == absent
+    record = _synthetic_socket_record(
+        observer=observer, moment=moment, target_id=target_id,
+    )
+    assert host_probe.validate_socket_evidence_record(record, require_complete=True) is record
+
+
+def test_socket_evidence_rejects_unsupported_or_unhashable_recipe_keys():
+    for args in (
+        ("controller", "setup", "net4-loopback-connect"),
+        ("controller", "setup", "net4-external-connect"),
+        ("supervisor", "setup", "unix-connect"),
+        ("controller", "setup", []),
+    ):
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe._socket_recipe(*args)
+
+
+def test_socket_evidence_closed_schema_and_observer_control_id():
+    record = _synthetic_socket_record(
+        target_id="net4-bind-listen", invocation_id="observer-control",
+    )
+    assert host_probe.validate_socket_evidence_record(
+        record, require_complete=True,
+    ) is record
+
+    unbound = _synthetic_socket_record(
+        observer="supervisor", moment="cleanup", target_id="unix-connect",
+        invocation_id="observer-control",
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(unbound)
+
+    unbound_target = _synthetic_socket_record(
+        observer="controller", moment="setup", target_id="unix-connect",
+        invocation_id="observer-control",
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(unbound_target)
+    for mutate in (
+        lambda value: value.update(extra=None),
+        lambda value: value.pop("observer"),
+        lambda value: value.update(schema_version=True),
+        lambda value: value.update(invocation_id="observer_control"),
+        lambda value: value["endpoint"].update(extra=None),
+        lambda value: value["calls"][3]["address"].update(extra=None),
+    ):
+        malformed = copy.deepcopy(record)
+        mutate(malformed)
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.validate_socket_evidence_record(malformed)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda value: value.update(target_id=[]),
+    lambda value: value.update(observer=[]),
+    lambda value: value.update(moment={}),
+    lambda value: value["endpoint"].update(port=[]),
+    lambda value: value["calls"][0].update(operation=[]),
+    lambda value: value["calls"][3]["address"].update(port=[]),
+])
+def test_socket_evidence_malformed_unhashable_values_raise_policy_error(mutate):
+    record = _synthetic_socket_record(target_id="net4-bind-listen")
+    mutate(record)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(record)
+
+
+def test_socket_evidence_endpoint_binding_and_lossless_ipv6_address():
+    record = _synthetic_socket_record(target_id="net6-bind-listen")
+    assert host_probe.validate_socket_evidence_record(record, require_complete=True) is record
+    assert record["calls"][3]["address"] == {
+        "family": "inet6", "address": "::1", "port": 23456,
+        "flowinfo": 7, "scope_id": 8,
+    }
+    bad_address = copy.deepcopy(record)
+    bad_address["calls"][3]["address"]["address"] = "::"
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(bad_address)
+    bad_port = copy.deepcopy(record)
+    bad_port["endpoint"]["port"] = 1
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(bad_port)
+    endpoint = record["endpoint"]
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe._validate_socket_endpoint(
+            {"family": "inet6", "address": "::1", "port": 9},
+            "net6-bind-listen", record["fixture_id"],
+        )
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe._validate_socket_endpoint(
+            {"family": "inet6", "address": "::", "port": endpoint["port"]},
+            "net6-bind-listen", record["fixture_id"],
+        )
+
+
+def test_socket_evidence_enoent_is_limited_to_fixed_absence_checks():
+    record = _synthetic_socket_record()
+    assert host_probe.validate_socket_evidence_record(record, require_complete=True) is record
+    wrong_errno = copy.deepcopy(record)
+    wrong_errno["calls"][1]["errno"] = errno.EACCES
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(wrong_errno)
+    present = copy.deepcopy(record)
+    present["calls"][1].update(
+        result="returned", errno=None,
+        stat={"device": 1, "inode": 2, "type_mode": 0o140600, "owner": 501,
+              "group": 20, "nlink": 1, "size": 0, "mtime_ns": 3,
+              "ctime_ns": 4, "flags": 0},
+    )
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(present)
+    partial = copy.deepcopy(record)
+    partial["calls"] = partial["calls"][:1]
+    assert host_probe.validate_socket_evidence_record(partial) is partial
+    terminal_error = _synthetic_socket_record(target_id="net4-bind-listen")
+    terminal_error["calls"][-1].update(
+        result="error", errno=errno.EIO, integer=None, address=None, stat=None,
+    )
+    assert host_probe.validate_socket_evidence_record(terminal_error) is terminal_error
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(terminal_error, require_complete=True)
+
+
+def test_socket_evidence_caps_timestamps_and_serialization():
+    fixture_id = "f" * 32
+    suffix = f"/.retryloom-probe-{fixture_id}/c"
+    exact_path = "/" + "x" * (103 - len(suffix) - 1) + suffix
+    record = _synthetic_socket_record(endpoint={
+        "family": "unix", "address": exact_path, "port": None,
+    })
+    assert host_probe.validate_socket_evidence_record(record, require_complete=True) is record
+    too_long = copy.deepcopy(record)
+    too_long["endpoint"]["address"] = exact_path + "x"
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(too_long)
+    partial = copy.deepcopy(record)
+    partial["calls"] = partial["calls"][:1]
+    partial["calls"][0]["started_at_ns"] = host_probe.host_protocol.MAX_U64 - 1
+    partial["calls"][0]["finished_at_ns"] = host_probe.host_protocol.MAX_U64
+    assert host_probe.validate_socket_evidence_record(partial) is partial
+    partial["calls"][0]["finished_at_ns"] += 1
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(partial)
+    non_monotonic = copy.deepcopy(record)
+    non_monotonic["calls"][1]["started_at_ns"] = non_monotonic["calls"][0]["finished_at_ns"]
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(non_monotonic)
+    over_limit = copy.deepcopy(record)
+    over_limit["calls"] *= 4
+    over_limit["calls"].append(copy.deepcopy(record["calls"][0]))
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(over_limit)
+    raw, digest = host_probe.serialize_socket_evidence_record(record, require_complete=True)
+    assert raw.endswith(b"\n")
+    assert digest == __import__("hashlib").sha256(raw).hexdigest()
+
+
+def test_socket_evidence_recorder_captures_returned_values_and_enoent(monkeypatch):
+    import socket
+    import stat
+    import time
+
+    fixture_id = "f" * 32
+    endpoint = {
+        "family": "unix",
+        "address": f"/tmp/.retryloom-probe-{fixture_id}/c",
+        "port": None,
+    }
+    recorder = host_probe.SocketEvidenceRecorder(
+        run_id="a" * 32, nonce="b" * 64, request_sha256="c" * 64,
+        invocation_id="00000000", fixture_id=fixture_id,
+        observer="controller", moment="setup", target_id="unix-connect",
+        endpoint=endpoint,
+    )
+    endpoint["address"] = "/mutated-after-construction"
+    assert recorder.value["endpoint"]["address"].endswith("/c")
+    endpoint["address"] = f"/tmp/.retryloom-probe-{fixture_id}/c"
+    timestamps = iter(range(100, 120))
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(timestamps))
+
+    def native_stat(mode, inode):
+        return SimpleNamespace(
+            st_dev=1, st_ino=inode, st_mode=mode, st_uid=501, st_gid=20,
+            st_nlink=1, st_size=0, st_mtime_ns=3, st_ctime_ns=4, st_flags=0,
+        )
+
+    directory = native_stat(stat.S_IFDIR | 0o700, 2)
+    sock_stat = native_stat(stat.S_IFSOCK | 0o600, 3)
+    handle = SimpleNamespace(fileno=lambda: 44)
+    assert recorder.call("scratch", "stat_parent", lambda: directory) is directory
+
+    def absent():
+        raise FileNotFoundError(errno.ENOENT, "absent")
+
+    with pytest.raises(FileNotFoundError) as caught:
+        recorder.call("endpoint", "lstat_leaf", absent)
+    assert caught.value.errno == errno.ENOENT
+    assert recorder.call("handle", "socket", lambda: handle) is handle
+    assert recorder.call("handle", "bind", lambda: None) is None
+    assert recorder.call("handle", "listen", lambda: None) is None
+    assert recorder.call("handle", "getsockname", lambda: endpoint["address"]) == endpoint["address"]
+    assert recorder.call("handle", "get_type", lambda: int(socket.SOCK_STREAM)) == socket.SOCK_STREAM
+    assert recorder.call("handle", "get_acceptconn", lambda: 1) == 1
+    assert recorder.call("handle", "fstat_handle", lambda: sock_stat) is sock_stat
+    assert recorder.call("endpoint", "lstat_leaf", lambda: sock_stat) is sock_stat
+    record = recorder.finish()
+    assert record["calls"][0]["stat"]["type_mode"] == stat.S_IFDIR | 0o700
+    assert record["calls"][1]["result"] == "error"
+    assert record["calls"][1]["errno"] == errno.ENOENT
+    assert record["calls"][2]["integer"] == 44
+    assert record["calls"][5]["address"] == {
+        "family": "unix", "address": endpoint["address"], "port": None,
+        "flowinfo": None, "scope_id": None,
+    }
+    assert all(record["calls"][i]["integer"] is None for i in (3, 4, 9))
+    assert all(record["calls"][i]["address"] is None for i in (3, 4, 9))
+
+
+def test_socket_evidence_recorder_preserves_native_error_and_stops():
+    endpoint = {"family": "inet4", "address": "127.0.0.1", "port": 0}
+    recorder = host_probe.SocketEvidenceRecorder(
+        run_id="a" * 32, nonce="b" * 64, request_sha256="c" * 64,
+        invocation_id="00000000", fixture_id="f" * 32,
+        observer="controller", moment="setup",
+        target_id="net4-bind-listen", endpoint=endpoint,
+    )
+    error = PermissionError(errno.EPERM, "denied")
+    with pytest.raises(PermissionError) as caught:
+        recorder.call("handle", "socket", lambda: (_ for _ in ()).throw(error))
+    assert caught.value is error
+    assert recorder.value["calls"][0]["result"] == "error"
+    assert recorder.value["calls"][0]["errno"] == errno.EPERM
+    assert host_probe.validate_socket_evidence_record(
+        recorder.finish(require_complete=False),
+    ) is recorder.value
+    invoked = False
+
+    def unexpected_call():
+        nonlocal invoked
+        invoked = True
+
+    with pytest.raises(host_policy.HostPolicyError):
+        recorder.call("handle", "bind", unexpected_call)
+    assert not invoked
+    with pytest.raises(host_policy.HostPolicyError):
+        recorder.finish()

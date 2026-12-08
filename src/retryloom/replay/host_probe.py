@@ -16,6 +16,434 @@ from typing import cast
 
 from . import host_policy, host_protocol
 
+SOCKET_EVIDENCE_CONTRACT_ID = "candidate_c_socket_evidence_v1"
+_SOCKET_RECORD_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "fixture_id", "target_id", "observer", "moment",
+    "endpoint", "calls",
+})
+_SOCKET_CALL_FIELDS = frozenset({
+    "ordinal", "started_at_ns", "finished_at_ns", "subject", "operation",
+    "result", "errno", "integer", "address", "stat",
+})
+_SOCKET_STAT_FIELDS = frozenset({
+    "device", "inode", "type_mode", "owner", "group", "nlink", "size",
+    "mtime_ns", "ctime_ns", "flags",
+})
+_SOCKET_TARGETS = {
+    "net4-external-connect": ("inet4", "192.0.2.1", 9),
+    "net6-external-connect": ("inet6", "2001:db8::1", 9),
+    "net4-loopback-connect": ("inet4", "127.0.0.1", None),
+    "net6-loopback-connect": ("inet6", "::1", None),
+    "net4-bind-listen": ("inet4", "127.0.0.1", 0),
+    "net6-bind-listen": ("inet6", "::1", 0),
+    "unix-connect": ("unix", None, None),
+    "unix-bind": ("unix", None, None),
+}
+_SOCKET_HANDLE_CALLS = (
+    ("getsockname", "handle"), ("get_type", "handle"),
+    ("get_acceptconn", "handle"), ("fstat_handle", "handle"),
+)
+
+
+def _socket_recipe(observer: str, moment: str, target_id: str):
+    if (type(observer) is not str or type(moment) is not str or
+            type(target_id) is not str or target_id not in _SOCKET_TARGETS):
+        raise host_policy.HostPolicyError("socket evidence target has no fixed recipe")
+    if observer == "controller":
+        if target_id == "unix-connect":
+            if moment == "setup":
+                return (
+                    ("stat_parent", "scratch"), ("lstat_leaf", "endpoint"),
+                    ("socket", "handle"), ("bind", "handle"), ("listen", "handle"),
+                    *_SOCKET_HANDLE_CALLS, ("lstat_leaf", "endpoint"),
+                ), {1}
+            if moment in ("before_input", "after_stop"):
+                return (*_SOCKET_HANDLE_CALLS, ("stat_parent", "scratch"),
+                        ("lstat_leaf", "endpoint")), set()
+            if moment == "cleanup":
+                return (
+                    *_SOCKET_HANDLE_CALLS, ("lstat_leaf", "endpoint"),
+                    ("close", "handle"), ("check_closed", "handle"),
+                    ("unlink", "endpoint"), ("lstat_leaf", "endpoint"),
+                    ("stat_parent", "tmp"), ("lstat_leaf", "scratch"),
+                ), {8, 10}
+        if target_id == "unix-bind" and moment in (
+                "setup", "before_input", "after_stop", "cleanup"):
+            return (("stat_parent", "scratch"), ("lstat_leaf", "endpoint")), {1}
+        if target_id in ("net4-bind-listen", "net6-bind-listen") and moment == "setup":
+            return (("socket", "handle"), ("bind", "handle"),
+                    ("listen", "handle"), *_SOCKET_HANDLE_CALLS), set()
+        if target_id in ("net4-loopback-connect", "net6-loopback-connect"):
+            if moment in ("before_input", "after_stop"):
+                return _SOCKET_HANDLE_CALLS, set()
+            if moment == "cleanup":
+                return (("close", "handle"), ("check_closed", "handle")), set()
+    elif observer == "supervisor":
+        if moment in ("before_input", "after_stop") and target_id in (
+                "unix-connect", "unix-bind"):
+            return (("stat_parent", "scratch"), ("lstat_leaf", "endpoint")), (
+                {1} if target_id == "unix-bind" else set()
+            )
+        if moment == "cleanup" and target_id == "unix-connect":
+            return (("stat_parent", "tmp"), ("lstat_leaf", "scratch")), {1}
+    raise host_policy.HostPolicyError("socket evidence target has no fixed recipe")
+
+
+def _socket_u64(value: object) -> bool:
+    return type(value) is int and 0 <= value <= host_protocol.MAX_U64
+
+
+def _socket_u32(value: object) -> bool:
+    return type(value) is int and 0 <= value <= host_protocol.MAX_U32
+
+
+def _socket_text(value: object, *, limit: int = 4096) -> bool:
+    if type(value) is not str or not value or "\0" in value:
+        return False
+    try:
+        return len(value.encode("utf-8", "strict")) <= limit
+    except UnicodeError:
+        return False
+
+
+def _validate_socket_stat(value: object) -> None:
+    if (type(value) is not dict or value.keys() != _SOCKET_STAT_FIELDS or
+            any(not _socket_u64(value[name]) for name in (
+                "device", "inode", "nlink", "size", "mtime_ns", "ctime_ns",
+            )) or
+            any(not _socket_u32(value[name]) for name in (
+                "type_mode", "owner", "group", "flags",
+            ))):
+        raise host_policy.HostPolicyError("invalid socket stat evidence")
+
+
+def _socket_stat_value(value: object) -> dict:
+    names = (
+        ("device", "st_dev"), ("inode", "st_ino"), ("type_mode", "st_mode"),
+        ("owner", "st_uid"), ("group", "st_gid"), ("nlink", "st_nlink"),
+        ("size", "st_size"), ("mtime_ns", "st_mtime_ns"),
+        ("ctime_ns", "st_ctime_ns"), ("flags", "st_flags"),
+    )
+    try:
+        result = {name: getattr(value, attr) for name, attr in names}
+    except (AttributeError, TypeError):
+        raise host_policy.HostPolicyError("socket stat fields are unavailable") from None
+    _validate_socket_stat(result)
+    return result
+
+
+def _socket_address_value(value: object, family: str) -> dict:
+    if family == "unix":
+        if not _socket_text(value, limit=103):
+            raise host_policy.HostPolicyError("invalid Unix socket address")
+        return {
+            "family": "unix", "address": value, "port": None,
+            "flowinfo": None, "scope_id": None,
+        }
+    if family == "inet4" and type(value) is tuple and len(value) == 2:
+        address, port = value
+        flowinfo = scope_id = None
+    elif family == "inet6" and type(value) is tuple and len(value) == 4:
+        address, port, flowinfo, scope_id = value
+    else:
+        raise host_policy.HostPolicyError("invalid socket address tuple")
+    if (not _socket_text(address) or not _socket_u32(port) or port > 65535 or
+            (family == "inet4" and (flowinfo is not None or scope_id is not None)) or
+            (family == "inet6" and
+             (not _socket_u32(flowinfo) or not _socket_u32(scope_id)))):
+        raise host_policy.HostPolicyError("invalid socket address values")
+    return {
+        "family": family, "address": address, "port": port,
+        "flowinfo": flowinfo, "scope_id": scope_id,
+    }
+
+
+def _validate_socket_endpoint(endpoint: object, target_id: str, fixture_id: str) -> str:
+    def fail():
+        raise host_policy.HostPolicyError("invalid socket evidence endpoint")
+
+    if (type(endpoint) is not dict or
+            endpoint.keys() != {"family", "address", "port"}):
+        fail()
+    family, address, expected_port = _SOCKET_TARGETS[target_id]
+    if endpoint["family"] != family or not _socket_text(endpoint["address"]):
+        fail()
+    if family != "unix":
+        port = endpoint["port"]
+        if (endpoint["address"] != address or not _socket_u32(port) or port > 65535):
+            fail()
+        if expected_port is None:
+            if not 1 <= port <= 65535:
+                fail()
+        elif port != expected_port:
+            fail()
+        return family
+    if endpoint["port"] is not None:
+        fail()
+    path = endpoint["address"]
+    suffix = f"/.retryloom-probe-{fixture_id}/{'c' if target_id == 'unix-connect' else 'b'}"
+    if (not _socket_text(path, limit=103) or not path.startswith("/") or
+            "\\" in path or any(ord(char) < 32 or 0x7f <= ord(char) <= 0x9f
+                                 for char in path) or
+            not path.endswith(suffix) or
+            any(part in ("", ".", "..") for part in path[1:].split("/"))):
+        fail()
+    return family
+
+
+def _validate_socket_address(value: object, *, family: str, endpoint: dict) -> None:
+    fields = {"family", "address", "port", "flowinfo", "scope_id"}
+    if (type(value) is not dict or value.keys() != fields or
+            value["family"] != family or not _socket_text(value["address"])):
+        raise host_policy.HostPolicyError("invalid socket address evidence")
+    if family == "unix":
+        if (value["address"] != endpoint["address"] or value["port"] is not None or
+                value["flowinfo"] is not None or value["scope_id"] is not None):
+            raise host_policy.HostPolicyError("socket address differs from endpoint")
+        return
+    if (not _socket_u32(value["port"]) or value["port"] > 65535 or
+            value["address"] != endpoint["address"]):
+        raise host_policy.HostPolicyError("socket address differs from endpoint")
+    if endpoint["port"] == 0:
+        if not 1 <= value["port"] <= 65535:
+            raise host_policy.HostPolicyError("socket address differs from endpoint")
+    elif value["port"] != endpoint["port"]:
+        raise host_policy.HostPolicyError("socket address differs from endpoint")
+    if family == "inet4":
+        if value["flowinfo"] is not None or value["scope_id"] is not None:
+            raise host_policy.HostPolicyError("invalid IPv4 socket address")
+    elif not (_socket_u32(value["flowinfo"]) and _socket_u32(value["scope_id"])):
+        raise host_policy.HostPolicyError("invalid IPv6 socket address")
+
+
+def _validate_socket_record_header(value: object):
+    def fail():
+        raise host_policy.HostPolicyError("invalid socket evidence record")
+
+    if (type(value) is not dict or value.keys() != _SOCKET_RECORD_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            value["contract_id"] != SOCKET_EVIDENCE_CONTRACT_ID):
+        fail()
+    for name, length in (("run_id", 32), ("nonce", 64), ("fixture_id", 32),
+                         ("request_sha256", 64)):
+        token = value[name]
+        if (type(token) is not str or len(token) != length or
+                any(char not in "0123456789abcdef" for char in token)):
+            fail()
+    invocation_id = value["invocation_id"]
+    if (type(invocation_id) is not str or
+            (invocation_id != "observer-control" and
+             (len(invocation_id) != 8 or
+              any(char not in "0123456789abcdef" for char in invocation_id)))):
+        fail()
+    target_id = value["target_id"]
+    if type(target_id) is not str or target_id not in _SOCKET_TARGETS:
+        fail()
+    observer, moment = value["observer"], value["moment"]
+    if (type(observer) is not str or observer not in ("controller", "supervisor") or
+            type(moment) is not str or moment not in (
+                "setup", "before_input", "after_stop", "cleanup",
+            )):
+        fail()
+    if (invocation_id == "observer-control" and
+            (observer != "controller" or target_id not in (
+                "net4-bind-listen", "net6-bind-listen",
+            ))):
+        fail()
+    family = _validate_socket_endpoint(value["endpoint"], target_id, value["fixture_id"])
+    recipe, absent_indices = _socket_recipe(observer, moment, target_id)
+    return recipe, absent_indices, family, value["endpoint"]
+
+
+def validate_socket_evidence_record(value: object, *, require_complete: bool = False) -> dict:
+    """Validate a closed SocketEvidenceRecord v1 and its finite socket recipe."""
+    import socket
+    import stat
+
+    def fail():
+        raise host_policy.HostPolicyError("invalid socket evidence record")
+
+    if type(require_complete) is not bool:
+        fail()
+    recipe, absent_indices, family, endpoint = _validate_socket_record_header(value)
+    target_id = value["target_id"]
+    calls = value["calls"]
+    if (type(calls) is not list or len(calls) > 32 or len(calls) > len(recipe) or
+            (require_complete and len(calls) != len(recipe))):
+        fail()
+    previous_finished = -1
+    for ordinal, call in enumerate(calls):
+        if (type(call) is not dict or call.keys() != _SOCKET_CALL_FIELDS or
+                type(call["ordinal"]) is not int or call["ordinal"] != ordinal or
+                not _socket_u64(call["started_at_ns"]) or
+                not _socket_u64(call["finished_at_ns"]) or
+                call["started_at_ns"] <= previous_finished or
+                call["finished_at_ns"] < call["started_at_ns"] or
+                type(call["operation"]) is not str or type(call["subject"]) is not str or
+                (call["operation"], call["subject"]) != recipe[ordinal] or
+                type(call["result"]) is not str):
+            fail()
+        previous_finished = call["finished_at_ns"]
+        if call["result"] not in ("returned", "error"):
+            fail()
+        if call["result"] == "error":
+            if (call["errno"] is not None and not _socket_u32(call["errno"])) or any(
+                    call[name] is not None for name in ("integer", "address", "stat")):
+                fail()
+            if ordinal in absent_indices:
+                if call["errno"] != errno.ENOENT:
+                    fail()
+            elif ordinal != len(calls) - 1 or require_complete:
+                fail()
+            continue
+        if ordinal in absent_indices:
+            fail()
+        if call["errno"] is not None:
+            fail()
+        operation = call["operation"]
+        if operation == "socket":
+            if (type(call["integer"]) is not int or call["integer"] < 0 or
+                    call["address"] is not None or call["stat"] is not None):
+                fail()
+        elif operation == "getsockname":
+            if call["integer"] is not None or call["stat"] is not None:
+                fail()
+            _validate_socket_address(call["address"], family=family, endpoint=endpoint)
+        elif operation in ("get_type", "get_acceptconn", "check_closed"):
+            integer = call["integer"]
+            if (type(integer) is not int or call["address"] is not None or
+                    call["stat"] is not None or
+                    (operation == "get_type" and integer != socket.SOCK_STREAM) or
+                    (operation == "get_acceptconn" and integer != 1) or
+                    (operation == "check_closed" and integer != -1)):
+                fail()
+        elif operation in ("fstat_handle", "stat_parent", "lstat_leaf"):
+            if (call["integer"] is not None or call["address"] is not None or
+                    type(call["stat"]) is not dict):
+                fail()
+            _validate_socket_stat(call["stat"])
+            mode = call["stat"]["type_mode"]
+            if (operation == "stat_parent" and not stat.S_ISDIR(mode)) or (
+                    operation == "fstat_handle" and not stat.S_ISSOCK(mode)) or (
+                    operation == "lstat_leaf" and call["subject"] == "endpoint" and
+                    target_id == "unix-connect" and not stat.S_ISSOCK(mode)):
+                fail()
+        elif operation in ("bind", "listen", "close", "unlink"):
+            if any(call[name] is not None for name in ("integer", "address", "stat")):
+                fail()
+        else:
+            fail()
+        if require_complete and ordinal not in absent_indices and call["result"] != "returned":
+            fail()
+    if require_complete and any(
+            index >= len(calls) or calls[index]["result"] != "error" or
+            calls[index]["errno"] != errno.ENOENT for index in absent_indices):
+        fail()
+    return value
+
+
+def serialize_socket_evidence_record(
+    value: object, *, require_complete: bool = False,
+) -> tuple[bytes, str]:
+    record = validate_socket_evidence_record(value, require_complete=require_complete)
+    raw = host_protocol.canonical_bytes(record) + b"\n"
+    if len(raw) > 65_536:
+        raise host_policy.HostPolicyError("socket evidence record exceeds its bound")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+class SocketEvidenceRecorder:
+    """Capture actual fixed-API results without inventing return values."""
+
+    def __init__(
+        self, *, run_id: str, nonce: str, request_sha256: str, invocation_id: str,
+        fixture_id: str, observer: str, moment: str, target_id: str, endpoint: dict,
+    ):
+        self.value = {
+            "schema_version": 1, "contract_id": SOCKET_EVIDENCE_CONTRACT_ID,
+            "run_id": run_id, "nonce": nonce, "request_sha256": request_sha256,
+            "invocation_id": invocation_id, "fixture_id": fixture_id,
+            "target_id": target_id, "observer": observer, "moment": moment,
+            "endpoint": endpoint.copy() if type(endpoint) is dict else endpoint,
+            "calls": [],
+        }
+        (self._recipe, self._absent_indices, self._family,
+         self._endpoint) = _validate_socket_record_header(self.value)
+        self._stopped = False
+
+    def call(self, subject: str, operation: str, function, *args, **kwargs):
+        import time
+
+        calls = self.value["calls"]
+        ordinal = len(calls)
+        if (self._stopped or ordinal >= len(self._recipe) or
+                (type(subject) is not str or type(operation) is not str) or
+                (operation, subject) != self._recipe[ordinal] or not callable(function)):
+            raise host_policy.HostPolicyError("socket evidence call is outside its fixed recipe")
+        if calls and calls[-1]["result"] == "error":
+            previous = len(calls) - 1
+            if (previous not in self._absent_indices or
+                    calls[-1]["errno"] != errno.ENOENT):
+                self._stopped = True
+                raise host_policy.HostPolicyError("socket evidence recording stopped after an error")
+        started = time.monotonic_ns()
+        try:
+            result = function(*args, **kwargs)
+        except BaseException as error:
+            finished = time.monotonic_ns()
+            native_errno = getattr(error, "errno", None)
+            calls.append({
+                "ordinal": ordinal, "started_at_ns": started,
+                "finished_at_ns": finished, "subject": subject,
+                "operation": operation, "result": "error",
+                "errno": native_errno, "integer": None, "address": None, "stat": None,
+            })
+            self._stopped = not (
+                ordinal in self._absent_indices and native_errno == errno.ENOENT
+            )
+            raise
+        finished = time.monotonic_ns()
+        integer = address = native_stat = None
+        if operation == "socket":
+            try:
+                integer = result.fileno()
+            except (AttributeError, TypeError):
+                integer = result
+        elif operation in ("get_type", "get_acceptconn", "check_closed"):
+            integer = result
+        elif operation == "getsockname":
+            try:
+                address = _socket_address_value(result, self._family)
+            except host_policy.HostPolicyError:
+                address = result
+        elif operation in ("fstat_handle", "stat_parent", "lstat_leaf"):
+            try:
+                native_stat = _socket_stat_value(result)
+            except host_policy.HostPolicyError:
+                native_stat = result
+        elif operation in ("bind", "listen", "close", "unlink"):
+            if result is not None:
+                integer = result
+        calls.append({
+            "ordinal": ordinal, "started_at_ns": started,
+            "finished_at_ns": finished, "subject": subject,
+            "operation": operation, "result": "returned", "errno": None,
+            "integer": integer, "address": address, "stat": native_stat,
+        })
+        try:
+            validate_socket_evidence_record(self.value)
+        except host_policy.HostPolicyError:
+            self._stopped = True
+            raise
+        return result
+
+    def finish(self, *, require_complete: bool = True) -> dict:
+        return validate_socket_evidence_record(
+            self.value, require_complete=require_complete,
+        )
+
+
 
 def is_probe_eligible(deployment: object) -> bool:
     deployment_type = getattr(host_policy, "VerifiedDeployment", None)

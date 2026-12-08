@@ -6,6 +6,8 @@ import hashlib
 import copy
 import json
 import pickle
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +25,31 @@ def _forged_deployment():
     if deployment_type is None:
         return object()
     return object.__new__(deployment_type)
+
+
+def test_unregistered_launch_config_rejects_production_deployment(monkeypatch):
+    deployment = SimpleNamespace(approval_path="/untrusted/approval.json")
+    monkeypatch.setattr(host_probe, "is_probe_eligible", lambda _value: True)
+
+    def reject_unregistered():
+        raise host_policy.HostPolicyError("deployment_unapproved")
+
+    monkeypatch.setattr(host_policy, "load_trusted_host_launch_config",
+                        reject_unregistered)
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        host_boundary._require_production_deployment(deployment)
+    assert error.value.code == "deployment_unapproved"
+
+
+def test_production_deployment_must_use_registered_approval_path(monkeypatch):
+    deployment = SimpleNamespace(approval_path="/untrusted/approval.json")
+    trusted_config = SimpleNamespace(approval_path=Path("/trusted/approval.json"))
+    monkeypatch.setattr(host_probe, "is_probe_eligible", lambda _value: True)
+    monkeypatch.setattr(host_policy, "load_trusted_host_launch_config",
+                        lambda: trusted_config)
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        host_boundary._require_production_deployment(deployment)
+    assert error.value.code == "deployment_unapproved"
 
 
 
@@ -2179,3 +2206,161 @@ def test_synthetic_prepare_runs_fixed_provider_suite_end_to_end(monkeypatch, req
                     supervisor_process.stdout, supervisor_process.stderr):
                 if not stream.closed:
                     stream.close()
+
+
+def test_controller_persists_live_socket_evidence_in_details(request):
+    import errno
+    import os
+    import stat
+    import tempfile
+    from types import SimpleNamespace
+
+    temporary_root = tempfile.TemporaryDirectory(
+        prefix="rl-", dir=os.path.realpath("/tmp"),
+    )
+    request.addfinalizer(temporary_root.cleanup)
+    base = Path(temporary_root.name)
+    state_root = base / "state"
+    tmp_root = state_root / "tmp"
+    probe_root = base / "probe"
+    state_root.mkdir(mode=0o700)
+    tmp_root.mkdir(mode=0o700)
+    probe_root.mkdir(mode=0o700)
+    (probe_root / "details").mkdir(mode=0o700)
+    probe_fd = os.open(probe_root, os.O_RDONLY | os.O_DIRECTORY)
+    fixture_id = "a" * 32
+    invocation_id = "00000001"
+    context = {
+        "run_id": "1" * 32, "nonce": "2" * 64, "request_sha256": "3" * 64,
+    }
+    controller_request = SimpleNamespace(
+        layout=SimpleNamespace(state_root=str(state_root)),
+    )
+    fixtures = host_boundary._ControllerFixtureSet()
+    fixtures.hold_directory(str(tmp_root))
+    try:
+        try:
+            ports = host_boundary._controller_create_network_listeners(
+                fixtures, controller_request, fixture_id, context=context,
+                invocation_id=invocation_id, probe_fd=probe_fd,
+            )
+        except host_protocol.ProtocolError as error:
+            assert error.code == "layout_invalid"
+            files = sorted((probe_root / "details").iterdir())
+            assert len(files) == 1
+            raw = files[0].read_bytes()
+            record = json.loads(raw)
+            canonical, digest = host_probe.serialize_socket_evidence_record(record)
+            assert raw == canonical and files[0].name == digest
+            assert record["observer"] == "controller"
+            assert record["target_id"] == "unix-connect"
+            assert record["moment"] == "setup"
+            assert host_probe.validate_socket_evidence_record(record) is record
+            assert [call["operation"] for call in record["calls"]] == [
+                "stat_parent", "lstat_leaf", "socket", "bind", "listen",
+                "getsockname", "get_type", "get_acceptconn",
+            ]
+            assert record["calls"][1]["errno"] == errno.ENOENT
+            assert record["calls"][-1]["result"] == "error"
+            assert type(record["calls"][-1]["errno"]) is int
+            assert not (tmp_root / f".retryloom-probe-{fixture_id}").exists()
+            return
+        assert len(ports) == 2 and all(1 <= port <= 65535 for port in ports)
+        retained = (
+            tuple(item[0] for item in fixtures._listeners.values()),
+            tuple(item[0] for item in fixtures._tcp_listeners),
+        )
+        for moment in ("before_input", "after_stop"):
+            host_boundary._controller_capture_network_moment(
+                fixtures, context, invocation_id, fixture_id, probe_fd, moment,
+            )
+            assert retained == (
+                tuple(item[0] for item in fixtures._listeners.values()),
+                tuple(item[0] for item in fixtures._tcp_listeners),
+            )
+        host_boundary._controller_cleanup_network_fixtures(
+            fixtures, context, invocation_id, fixture_id, probe_fd, str(state_root),
+        )
+
+        evidence_dir = probe_root / "details"
+        directory_info = evidence_dir.stat(follow_symlinks=False)
+        assert stat.S_IMODE(directory_info.st_mode) == 0o700
+        assert directory_info.st_uid == os.geteuid()
+        assert not (probe_root / "socket-evidence").exists()
+        assert not (probe_root / "raw").exists()
+        files = sorted(evidence_dir.iterdir())
+        assert len(files) == 16
+        records = {}
+        for path in files:
+            info = path.lstat()
+            assert stat.S_ISREG(info.st_mode)
+            assert stat.S_IMODE(info.st_mode) == 0o600
+            assert info.st_uid == os.geteuid() and info.st_nlink == 1
+            assert info.st_size <= 65_536
+            raw = path.read_bytes()
+            record = json.loads(raw)
+            canonical, digest = host_probe.serialize_socket_evidence_record(
+                record, require_complete=True,
+            )
+            assert raw == canonical
+            assert hashlib.sha256(raw).hexdigest() == digest
+            assert path.name == digest
+            assert record["observer"] == "controller"
+            assert record["run_id"] == context["run_id"]
+            assert record["nonce"] == context["nonce"]
+            assert record["request_sha256"] == context["request_sha256"]
+            assert record["invocation_id"] == invocation_id
+            assert record["fixture_id"] == fixture_id
+            records[record["target_id"], record["moment"]] = record
+
+        moments = ("setup", "before_input", "after_stop", "cleanup")
+        expected = {
+            (target, moment)
+            for target in ("unix-connect", "unix-bind")
+            for moment in moments
+        }
+        expected |= {
+            ("net4-bind-listen", "setup"), ("net6-bind-listen", "setup"),
+        }
+        expected |= {
+            (target, moment)
+            for target in ("net4-loopback-connect", "net6-loopback-connect")
+            for moment in ("before_input", "after_stop", "cleanup")
+        }
+        assert set(records) == expected
+        with pytest.raises(host_protocol.ProtocolError) as collision:
+            host_boundary._publish_socket_evidence(
+                probe_fd, records["unix-connect", "setup"], require_complete=True,
+            )
+        assert collision.value.code == "identity_mismatch"
+        for target in ("net4-bind-listen", "net6-bind-listen"):
+            setup = records[target, "setup"]
+            assert setup["endpoint"]["port"] == 0
+            assert setup["calls"][3]["address"]["port"] in ports
+            assert [call["operation"] for call in setup["calls"]] == [
+                "socket", "bind", "listen", "getsockname", "get_type",
+                "get_acceptconn", "fstat_handle",
+            ]
+        setup = records["unix-connect", "setup"]
+        assert [call["operation"] for call in setup["calls"]] == [
+            "stat_parent", "lstat_leaf", "socket", "bind", "listen",
+            "getsockname", "get_type", "get_acceptconn", "fstat_handle",
+            "lstat_leaf",
+        ]
+        assert records["unix-bind", "setup"]["calls"][1]["errno"] == errno.ENOENT
+        for target in ("unix-connect", "net4-loopback-connect",
+                       "net6-loopback-connect"):
+            cleanup = records[target, "cleanup"]
+            assert cleanup["calls"][-1]["operation"] == (
+                "lstat_leaf" if target == "unix-connect" else "check_closed"
+            )
+            if target != "unix-connect":
+                assert cleanup["calls"][-1]["integer"] == -1
+            else:
+                assert cleanup["calls"][-4]["operation"] == "unlink"
+                assert cleanup["calls"][-3]["errno"] == errno.ENOENT
+                assert cleanup["calls"][-1]["errno"] == errno.ENOENT
+        assert not (tmp_root / f".retryloom-probe-{fixture_id}").exists()
+    finally:
+        fixtures.close()
+        os.close(probe_fd)
