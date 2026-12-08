@@ -530,6 +530,71 @@ def _write_probe_detail(details_fd: int, value: dict) -> str:
     _write_probe_blob(details_fd, digest, raw, 65_536)
     return digest
 
+def _capture_native_snapshots(
+    probe_fd, targets, *, binding, observer, moment, expected_contents, probe,
+):
+    """Capture in the calling actor and persist the producer's complete leaves."""
+    if (type(targets) is not list or type(expected_contents) is not dict or
+            set(expected_contents) != {target["target_id"] for target in targets}):
+        raise ValueError("native snapshot content plan is incomplete")
+    snapshots, auxiliary = [], set()
+    for target in targets:
+        target_id = target["target_id"]
+        contents = expected_contents[target_id]
+        evidence = probe.observe_native_target_snapshot(
+            target, binding=binding, observer=observer, moment=moment,
+            expected_contents=contents,
+        )
+        snapshot = dict(evidence.target_snapshot)
+        if snapshot["target_id"] != target_id:
+            raise ValueError("native snapshot target mismatch")
+        metadata = dict(evidence.metadata)
+        native = dict(evidence.native)
+        aux = dict(evidence.auxiliary)
+        raw_contents = dict(evidence.raw_contents)
+        digest = snapshot["metadata_sha256"]
+        if digest is None:
+            if target["path"] is not None or metadata or native or aux or raw_contents:
+                raise ValueError("native snapshot metadata is missing")
+        else:
+            if set(metadata) != {digest}:
+                raise ValueError("native snapshot metadata is unresolved")
+            metadata_raw = metadata[digest]
+            if hashlib.sha256(metadata_raw).hexdigest() != digest:
+                raise ValueError("native snapshot metadata digest mismatch")
+            value = _canonical_object(metadata_raw, 65_536)
+            if value.get("schema_version") != 2 or value.get("target_id") != target_id:
+                raise ValueError("native snapshot metadata binding mismatch")
+            probe.resolve_native_metadata_records(
+                value, native, invocation_id=binding["invocation_id"],
+                observer=observer, moment=moment,
+            )
+            probe.validate_snapshot_auxiliary(
+                sorted(aux), aux, snapshots=[(moment, value)], **binding,
+                observer=observer, moments=(moment,), raw_contents=raw_contents,
+                expected_contents={(target_id, moment, position): raw
+                                   for position, raw in contents.items()},
+            )
+        details_fd = _probe_details_dir(probe_fd)
+        try:
+            for records in (metadata, native, aux):
+                for leaf_digest, raw in records.items():
+                    if hashlib.sha256(raw).hexdigest() != leaf_digest:
+                        raise ValueError("native snapshot leaf digest mismatch")
+                    try:
+                        _write_probe_blob(details_fd, leaf_digest, raw, 65_536)
+                    except FileExistsError:
+                        _, existing = _read_probe_detail(details_fd, leaf_digest)
+                        if existing != raw:
+                            raise ValueError("native snapshot leaf collision") from None
+        finally:
+            os.close(details_fd)
+        for raw_digest, raw in raw_contents.items():
+            if _write_probe_raw(probe_fd, raw, probe.QUALIFICATION_CONTENT_LIMIT) != raw_digest:
+                raise ValueError("native snapshot raw digest mismatch")
+        snapshots.append(snapshot)
+        auxiliary.update(aux)
+    return snapshots, sorted(auxiliary)
 
 def _probe_snapshot_map(rows: object, protocol) -> dict[str, dict]:
     if type(rows) is not list or len(rows) > 128:
