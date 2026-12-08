@@ -142,7 +142,7 @@ Python `3.14.6`、Retryloom `0.1.0`、pytest `8.4.2`。
 1651 passed in 174.05s; exit 0
 ```
 
-先行する対象suite試行ではproducer fixture時刻とraw blob重複時の例外型が新しいvalidator/保存契約に合わず3件失敗した。fixtureのaudit時系列と重複blobの例外assertionを修正した後、上記最終対象suiteと全suiteを実行し、skip/xfail化・assertion弱化・production bypassは追加していない。合成native fixtureはvalidator反例試験だけであり、native qualificationや実物positive controlの証拠ではない。
+先行する対象suite試行は718 passed / 3 failedだった。失敗は`tests/test_host_evidence_producers.py::test_native_snapshot_produces_metadata_native_and_leaf_chain`と`::test_supervisor_invocation_v2_binds_actual_raw_bytes`（audit時刻がstopより後）および`::test_supervisor_persists_empty_raw_bytes_as_a_real_record`（重複blobで`FileExistsError`）である。fixtureのaudit時系列と重複blobの例外assertionを契約に合わせて修正した後、上記最終対象suiteと全suiteを実行し、skip/xfail化・assertion弱化・production bypassは追加していない。合成native fixtureはvalidator反例試験だけであり、native qualificationや実物positive controlの証拠ではない。
 
 ### 4段階判定・運用境界
 
