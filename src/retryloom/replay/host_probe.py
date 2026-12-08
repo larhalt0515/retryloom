@@ -1659,8 +1659,8 @@ def validate_native_metadata_record(value: object) -> NativeMetadataRecord:
             value["observer"] not in ("controller", "supervisor") or
             type(value["moment"]) is not str or
             value["moment"] not in ("before", "after", "cleanup") or
-            (value["moment"] == "cleanup" and value["observer"] != "controller") or
-            type(value["position"]) is not str or value["position"] not in _POSITIONS or
+            type(value["position"]) is not str or
+            value["position"] not in _POSITIONS or
             type(value["file_flags"]) is not int or
             not 0 <= value["file_flags"] <= 0xFFFFFFFF):
         raise _native_failure("probe_failed", "native metadata record binding invalid")
@@ -1740,6 +1740,191 @@ def validate_metadata_record(value: object) -> MetadataRecord:
     )
     validated_digests = tuple(cast(str | None, digest) for digest in digests)
     return MetadataRecord(2, value["target_id"], frozen_nodes, validated_digests)
+
+
+_QUALIFICATION_DIRECTORY_ENTRIES_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "target_id", "observer", "moment", "position",
+    "metadata_sha256", "entries_b64",
+})
+_QUALIFICATION_SNAPSHOT_CONTENT_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "target_id", "observer", "moment", "position",
+    "metadata_sha256", "content",
+})
+_QUALIFICATION_STOP_SNAPSHOT_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "observer", "pgid", "members",
+})
+
+
+def _qualification_leaf_header(
+    value: object, fields: frozenset[str], contract_id: str,
+) -> dict:
+    if (type(value) is not dict or value.keys() != fields or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            type(value["contract_id"]) is not str or value["contract_id"] != contract_id):
+        raise host_policy.HostPolicyError("qualification leaf schema mismatch")
+    for name, length in (("run_id", 32), ("nonce", 64), ("request_sha256", 64)):
+        item = value[name]
+        if (type(item) is not str or len(item) != length or
+                any(char not in "0123456789abcdef" for char in item)):
+            raise host_policy.HostPolicyError("qualification leaf session binding invalid")
+    invocation_id = value["invocation_id"]
+    if (type(invocation_id) is not str or
+            (invocation_id != "observer-control" and
+             (len(invocation_id) != 8 or
+              any(char not in "0123456789abcdef" for char in invocation_id)))):
+        raise host_policy.HostPolicyError("qualification leaf invocation invalid")
+    return value
+
+
+def _qualification_leaf_metadata(
+    metadata: object, *, target_id: str, position: str, metadata_sha256: str,
+    kind: str,
+) -> Mapping[str, object]:
+    _, actual_metadata_sha256 = serialize_metadata_record(metadata)
+    if actual_metadata_sha256 != metadata_sha256:
+        raise host_policy.HostPolicyError("qualification leaf metadata digest mismatch")
+    record = validate_metadata_record(metadata)
+    if record.target_id != target_id:
+        raise host_policy.HostPolicyError("qualification leaf target mismatch")
+    matches = [node for node in record.nodes if node["position"] == position]
+    if len(matches) != 1:
+        raise host_policy.HostPolicyError("qualification leaf metadata position missing")
+    node = matches[0]
+    if node["observed"]["kind"] != kind:
+        raise host_policy.HostPolicyError("qualification leaf metadata binding invalid")
+    return node
+
+
+def _qualification_leaf_record_size(value: dict) -> None:
+    try:
+        raw = host_protocol.canonical_bytes(value) + b"\n"
+    except host_protocol.ProtocolError:
+        raise host_policy.HostPolicyError("qualification leaf encoding invalid") from None
+    if len(raw) > 65_536:
+        raise host_policy.HostPolicyError("qualification leaf exceeds its size limit")
+
+
+def validate_directory_entries_evidence(
+    value: object, *, metadata: object, metadata_sha256: str,
+) -> dict:
+    """Validate one DirectoryEntriesEvidence v1 against its metadata position."""
+    record = _qualification_leaf_header(
+        value, _QUALIFICATION_DIRECTORY_ENTRIES_FIELDS,
+        "qualification_directory_entries_v1",
+    )
+    _qualification_leaf_record_size(record)
+    if (record["observer"] not in ("controller", "supervisor") or
+            record["moment"] not in ("before", "after", "cleanup") or
+            record["position"] not in _POSITIONS or
+            type(record["target_id"]) is not str or not record["target_id"] or
+            len(record["target_id"]) > 128 or
+            record["metadata_sha256"] != metadata_sha256 or
+            not _valid_digest(record["metadata_sha256"])):
+        raise host_policy.HostPolicyError("directory evidence binding invalid")
+    node = _qualification_leaf_metadata(
+        metadata, target_id=record["target_id"], position=record["position"],
+        metadata_sha256=metadata_sha256, kind="directory",
+    )
+    entries = record["entries_b64"]
+    if type(entries) is not list:
+        raise host_policy.HostPolicyError("directory entries evidence list invalid")
+    previous = None
+    for encoded in entries:
+        if type(encoded) is not str:
+            raise host_policy.HostPolicyError("directory entry encoding invalid")
+        try:
+            name = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise host_policy.HostPolicyError("directory entry encoding invalid") from None
+        if (not name or base64.b64encode(name).decode("ascii") != encoded or
+                b"\0" in name or b"/" in name or name in (b".", b"..") or
+                (previous is not None and name <= previous)):
+            raise host_policy.HostPolicyError("directory entries are invalid or unordered")
+        previous = name
+    if (record["invocation_id"] == "observer-control" or
+            host_protocol.canonical_sha256(entries) != node["entries_sha256"]):
+        raise host_policy.HostPolicyError("directory entries digest or actor invalid")
+    return record
+
+
+def validate_snapshot_content_evidence(
+    value: object, *, metadata: object, metadata_sha256: str,
+    raw_content: bytes, expected_content: bytes,
+) -> dict:
+    """Validate one non-secret SnapshotContentEvidence v1 and its exact raw bytes."""
+    record = _qualification_leaf_header(
+        value, _QUALIFICATION_SNAPSHOT_CONTENT_FIELDS,
+        "qualification_snapshot_content_v1",
+    )
+    _qualification_leaf_record_size(record)
+    if (record["observer"] not in ("controller", "supervisor") or
+            record["moment"] not in ("before", "after", "cleanup") or
+            record["position"] not in _POSITIONS or
+            type(record["target_id"]) is not str or not record["target_id"] or
+            len(record["target_id"]) > 128 or
+            record["metadata_sha256"] != metadata_sha256 or
+            not _valid_digest(record["metadata_sha256"]) or
+            type(raw_content) is not bytes or type(expected_content) is not bytes or
+            len(raw_content) > 256 or len(expected_content) > 256 or
+            raw_content != expected_content):
+        raise host_policy.HostPolicyError("snapshot content binding invalid")
+    node = _qualification_leaf_metadata(
+        metadata, target_id=record["target_id"], position=record["position"],
+        metadata_sha256=metadata_sha256, kind="file",
+    )
+    content = record["content"]
+    digest = hashlib.sha256(raw_content).hexdigest()
+    if (type(content) is not dict or content.keys() != _BLOB_REF_FIELDS or
+            content["sha256"] != digest or type(content["bytes"]) is not int or
+            content["bytes"] != len(raw_content) or node["size"] != len(raw_content) or
+            node["observed"]["bytes_sha256"] != digest):
+        raise host_policy.HostPolicyError("snapshot content reference mismatch")
+    if record["invocation_id"] == "observer-control":
+        raise host_policy.HostPolicyError("snapshot content observer-control is unsupported")
+    return record
+
+
+def validate_stop_snapshot_evidence(
+    value: object, *, stop: object, expected: Mapping[str, object],
+) -> dict:
+    """Validate StopSnapshotEvidence v1 against the exact Stop receipt and session."""
+    record = _qualification_leaf_header(
+        value, _QUALIFICATION_STOP_SNAPSHOT_FIELDS,
+        "qualification_stop_snapshot_v1",
+    )
+    _qualification_leaf_record_size(record)
+    try:
+        receipt = host_protocol.validate_stop(stop)
+    except host_protocol.ProtocolError:
+        raise host_policy.HostPolicyError("invalid stop snapshot receipt") from None
+    expected_observer = (
+        "controller" if record["invocation_id"] == "observer-control" else "supervisor"
+    )
+    if (type(expected) is not dict or set(expected) != {
+            "run_id", "nonce", "request_sha256", "invocation_id", "observer",
+        } or any(record[name] != expected[name] for name in (
+            "run_id", "nonce", "request_sha256", "invocation_id", "observer",
+        )) or record["observer"] != expected_observer):
+        raise host_policy.HostPolicyError("stop snapshot session binding mismatch")
+    if (type(record["pgid"]) is not int or record["pgid"] != receipt.pgid or
+            type(record["members"]) is not list or
+            not 1 <= len(record["members"]) <= 1024):
+        raise host_policy.HostPolicyError("stop snapshot process set invalid")
+    try:
+        identities = tuple(host_protocol._decode_process_identity(item)
+                           for item in record["members"])
+    except host_protocol.ProtocolError:
+        raise host_policy.HostPolicyError("stop snapshot process identity invalid") from None
+    pids = tuple(identity.pid for identity in identities)
+    if (len(set(pids)) != len(pids) or pids != receipt.stopped_pids or
+            any(identity.pgid != receipt.pgid for identity in identities) or
+            receipt.snapshot_sha256 != host_protocol.canonical_sha256([record["members"]])):
+        raise host_policy.HostPolicyError("stop snapshot does not match stop receipt")
+    return record
+
 
 
 def _read_acl_external(api, fd: int) -> bytes:

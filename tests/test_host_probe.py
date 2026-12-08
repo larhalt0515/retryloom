@@ -792,8 +792,16 @@ def test_native_metadata_record_rejects_unresolved_or_wrong_contract_data():
         "acl_external_b64": base64.b64encode(b"synthetic-a0").decode("ascii"),
         "xattrs": [],
     }
+    typed = host_probe.validate_native_metadata_record(record)
+    assert typed.observer == "supervisor" and typed.moment == "cleanup"
+    invalid_position = copy.deepcopy(record)
+    invalid_position["position"] = "unknown"
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_native_metadata_record(invalid_position)
+    record["observer"] = "invalid"
     with pytest.raises(host_policy.HostPolicyError):
         host_probe.validate_native_metadata_record(record)
+    record["observer"] = "supervisor"
     record["moment"] = "before"
     record["contract_id"] = "other"
     with pytest.raises(host_policy.HostPolicyError):
@@ -819,6 +827,156 @@ def test_metadata_record_rejects_legacy_version_and_bad_position_reference():
     record["native_metadata_sha256"] = ["a" * 64]
     with pytest.raises(host_policy.HostPolicyError):
         host_probe.validate_metadata_record(record)
+
+
+def test_qualification_leaf_evidence_binds_metadata_and_exact_content():
+    import base64
+    import hashlib
+
+    entries = [base64.b64encode(name).decode("ascii") for name in (b"a", b"z")]
+    entry_hash = host_probe.host_protocol.canonical_sha256(entries)
+    directory = {
+        "schema_version": 2, "target_id": "fixture",
+        "nodes": [{
+            "position": "node",
+            "observed": {
+                "kind": "directory",
+                "identity": {
+                    "device": 1, "inode": 2, "owner": 3, "group": 4, "mode": 0o700,
+                },
+                "bytes_sha256": None,
+            },
+            "nlink": 2, "size": 0, "mtime_ns": 10, "ctime_ns": 11,
+            "acl_sha256": "a" * 64, "xattrs_sha256": "b" * 64,
+            "entries_sha256": entry_hash,
+        }],
+        "native_metadata_sha256": ["c" * 64],
+    }
+    _, directory_sha = host_probe.serialize_metadata_record(directory)
+    directory_evidence = {
+        "schema_version": 1,
+        "contract_id": "qualification_directory_entries_v1",
+        "run_id": "1" * 32, "nonce": "2" * 64, "request_sha256": "3" * 64,
+        "invocation_id": "00000000", "target_id": "fixture",
+        "observer": "controller", "moment": "before", "position": "node",
+        "metadata_sha256": directory_sha, "entries_b64": entries,
+    }
+    assert host_probe.validate_directory_entries_evidence(
+        directory_evidence, metadata=directory, metadata_sha256=directory_sha,
+    ) is directory_evidence
+
+    for unsupported_version in (True, 2):
+        malformed = copy.deepcopy(directory_evidence)
+        malformed["schema_version"] = unsupported_version
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.validate_directory_entries_evidence(
+                malformed, metadata=directory, metadata_sha256=directory_sha,
+            )
+    reserved_id = copy.deepcopy(directory_evidence)
+    reserved_id["invocation_id"] = "observer-control"
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_directory_entries_evidence(
+            reserved_id, metadata=directory, metadata_sha256=directory_sha,
+        )
+
+    for invalid_entries in (
+        [entries[0], entries[0]], [entries[1], entries[0]], ["Lw=="], ["AA=="],
+        [base64.b64encode(b".").decode("ascii")],
+        [base64.b64encode(b"..").decode("ascii")],
+        [base64.b64encode(b"").decode("ascii")],
+    ):
+        malformed = copy.deepcopy(directory_evidence)
+        malformed["entries_b64"] = invalid_entries
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.validate_directory_entries_evidence(
+                malformed, metadata=directory, metadata_sha256=directory_sha,
+            )
+    wrong_metadata = copy.deepcopy(directory)
+    wrong_metadata["nodes"][0]["entries_sha256"] = "d" * 64
+    _, wrong_sha = host_probe.serialize_metadata_record(wrong_metadata)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_directory_entries_evidence(
+            directory_evidence, metadata=wrong_metadata, metadata_sha256=wrong_sha,
+        )
+
+    content_raw = b"fixed non-secret fixture"
+    content_observed = {
+        "kind": "file",
+        "identity": {"device": 4, "inode": 5, "owner": 3, "group": 4, "mode": 0o600},
+        "bytes_sha256": hashlib.sha256(content_raw).hexdigest(),
+    }
+    file_metadata = {
+        "schema_version": 2, "target_id": "fixture",
+        "nodes": [{
+            "position": "node", "observed": content_observed,
+            "nlink": 1, "size": len(content_raw), "mtime_ns": 12, "ctime_ns": 13,
+            "acl_sha256": "e" * 64, "xattrs_sha256": "f" * 64,
+            "entries_sha256": None,
+        }],
+        "native_metadata_sha256": ["9" * 64],
+    }
+    _, file_sha = host_probe.serialize_metadata_record(file_metadata)
+    content_evidence = {
+        "schema_version": 1,
+        "contract_id": "qualification_snapshot_content_v1",
+        "run_id": "1" * 32, "nonce": "2" * 64, "request_sha256": "3" * 64,
+        "invocation_id": "00000000", "target_id": "fixture",
+        "observer": "supervisor", "moment": "after", "position": "node",
+        "metadata_sha256": file_sha,
+        "content": {"sha256": hashlib.sha256(content_raw).hexdigest(),
+                    "bytes": len(content_raw)},
+    }
+    assert host_probe.validate_snapshot_content_evidence(
+        content_evidence, metadata=file_metadata, metadata_sha256=file_sha,
+        raw_content=content_raw, expected_content=content_raw,
+    ) is content_evidence
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_snapshot_content_evidence(
+            content_evidence, metadata=file_metadata, metadata_sha256=file_sha,
+            raw_content=content_raw + b"!", expected_content=content_raw,
+        )
+
+
+def test_stop_snapshot_leaf_binds_process_identities_and_stop_hash():
+    trial = _synthetic_observer_control_trial("clear", 0)
+    members = [copy.deepcopy(trial["fixture_leader"])]
+    trial["stop"]["snapshot_sha256"] = host_probe.host_protocol.canonical_sha256(
+        [members],
+    )
+    record = {
+        "schema_version": 1, "contract_id": "qualification_stop_snapshot_v1",
+        "run_id": "1" * 32, "nonce": "2" * 64, "request_sha256": "3" * 64,
+        "invocation_id": "observer-control", "observer": "controller",
+        "pgid": trial["stop"]["pgid"], "members": members,
+    }
+    expected = {
+        "run_id": record["run_id"], "nonce": record["nonce"],
+        "request_sha256": record["request_sha256"],
+        "invocation_id": record["invocation_id"], "observer": record["observer"],
+    }
+    assert host_probe.validate_stop_snapshot_evidence(
+        record, stop=trial["stop"], expected=expected,
+    ) is record
+    normal = copy.deepcopy(record)
+    normal["invocation_id"] = "00000000"
+    normal["observer"] = "supervisor"
+    expected.update(invocation_id="00000000", observer="supervisor")
+    assert host_probe.validate_stop_snapshot_evidence(
+        normal, stop=trial["stop"], expected=expected,
+    ) is normal
+    wrong_actor = copy.deepcopy(normal)
+    wrong_actor["observer"] = "controller"
+    expected["observer"] = "controller"
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_stop_snapshot_evidence(
+            wrong_actor, stop=trial["stop"], expected=expected,
+        )
+    malformed = copy.deepcopy(record)
+    malformed["members"][0]["pid"] += 1
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_stop_snapshot_evidence(
+            malformed, stop=trial["stop"], expected=expected,
+        )
 
 
 def test_xattr_reenumeration_change_is_rejected_without_native_execution():
