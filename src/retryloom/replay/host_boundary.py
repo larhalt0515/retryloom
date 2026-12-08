@@ -344,6 +344,11 @@ def _run_controller_observer_sample(deployment, control_session, pgid, members, 
                 raise ProtocolError("socket observer cleanup is unverified",
                                     "cleanup_unverified") from None
         raise ProtocolError("socket observer failed", "probe_failed") from None
+    finally:
+        if process is not None:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
     finished = time.monotonic_ns()
     pids = _validate_observer_sample(
         returncode, bytes(stdout_data), bytes(stderr_data), pgid, members,
@@ -3466,7 +3471,7 @@ def _controller_cleanup_network_fixtures(
 def _controller_run_probe_invocation(
     *, deployment, request, context, invocation, fixture_id, control_session,
     probe_fd, fixtures, supervisor, prepare_deadline_ns, protected_escrow,
-    escrow_holder, phase="prepare", qualification_supervisor=None,
+    escrow_holder, phase="prepare", qualification_supervisor=None, observer_audit=None,
 ):
     if phase == "qualification":
         raise ProtocolError(
@@ -3475,6 +3480,8 @@ def _controller_run_probe_invocation(
         )
     if phase != "prepare":
         raise ProtocolError("invalid controller probe phase", "probe_failed")
+    if not isinstance(observer_audit, host_probe.LaunchAuditRecorder):
+        raise ProtocolError("controller observer audit is unavailable", "probe_failed")
     from . import host_supervisor
 
     invocation_id, test_id, variant, repetition = invocation
@@ -3537,7 +3544,7 @@ def _controller_run_probe_invocation(
                for member in first_process_snapshot["members"]):
         raise ProtocolError("probe leader missing from C snapshot", "probe_failed")
     first_sample = _run_controller_observer_sample(
-        deployment, control_session, pgid, members,
+        deployment, control_session, pgid, members, audit=observer_audit,
     )
     if first_sample["status"] != "clear":
         raise ProtocolError("probe group has sockets before input release", "probe_failed")
@@ -3600,7 +3607,7 @@ def _controller_run_probe_invocation(
             raise ProtocolError("probe stop record timed out", "prepare_timeout")
         process_snapshot, members = _controller_process_snapshot(pgid)
         sample = _run_controller_observer_sample(
-            deployment, control_session, pgid, members,
+            deployment, control_session, pgid, members, audit=observer_audit,
         )
         samples.append(sample)
         process_snapshots.append(process_snapshot)
@@ -3799,6 +3806,7 @@ def _controller_run_probe_suite(
     protected_escrow = None
     escrow_holder = {"value": None}
     fixture_ids = set()
+    observer_ledger = host_probe.LaunchAuditLedger("observer")
     try:
         for invocation in invocations:
             fixture_id = os.urandom(16).hex()
@@ -3812,6 +3820,7 @@ def _controller_run_probe_suite(
                     fixtures, control_session, probe_path,
                     request.layout.identities,
                 )
+            observer_audit = observer_ledger.open(invocation[0])
             try:
                 cleanup_sha, protected_escrow = _controller_run_probe_invocation(
                     deployment=deployment, request=request, context=context,
@@ -3820,7 +3829,9 @@ def _controller_run_probe_suite(
                     probe_fd=probe_fd, fixtures=fixtures, supervisor=supervisor,
                     prepare_deadline_ns=prepare_deadline_ns,
                     protected_escrow=protected_escrow, escrow_holder=escrow_holder,
+                    observer_audit=observer_audit,
                 )
+                observer_audit.seal()
                 cleanup_hashes.append(cleanup_sha)
             finally:
                 fixtures.close()

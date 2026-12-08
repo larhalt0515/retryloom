@@ -1190,7 +1190,7 @@ def test_controller_prepare_suite_publishes_cleanup_after_snapshot(monkeypatch, 
                             )),
                             events.append(f"record:{name}"),
                         ))
-    def observer_sample(*_args):
+    def observer_sample(*_args, audit):
         sample_ns = time.monotonic_ns()
         inputs["sample_ns"] = sample_ns
         return {"started_at_ns": sample_ns, "status": "clear", "records": []}
@@ -1807,7 +1807,7 @@ def test_synthetic_prepare_runs_fixed_provider_suite_end_to_end(monkeypatch, req
     )
     observer_calls = 0
 
-    def observer_sample(_deployment, _session, pgid, _members):
+    def observer_sample(_deployment, _session, pgid, _members, *, audit):
         nonlocal observer_calls
         observer_calls += 1
         events.append(("C.observer", str(observer_calls), "done"))
