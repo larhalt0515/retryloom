@@ -665,11 +665,14 @@ def test_uncontracted_pgid_trigger_fails_before_any_spawn(harness, monkeypatch, 
 @pytest.mark.parametrize("test_id", ["alias_denial", "runtime_access", "ipc_minimum"])
 def test_recipeless_qualification_test_fails_before_supervisor_spawn(harness, test_id):
     run, launches = harness
-    _, outcome = run(lambda item: item[1] == test_id)
+    registry, outcome = run(lambda item: item[1] == test_id)
     assert (outcome.passed, outcome.failure_code) == (False, "probe_failed")
     assert outcome.completed_invocation_ids == ()
     assert launches == []
-
+    with pytest.raises(ProtocolError) as error:
+        hq._require_supported_catalog(registry)
+    assert error.value.code == "probe_failed"
+    assert error.value.private_reason == "recipe_unversioned"
 
 def test_probe_root_failure_latches_qualification(candidate, monkeypatch):
     monkeypatch.setattr(hq, "qualification_catalog", lambda _mode: ())

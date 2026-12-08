@@ -2795,7 +2795,7 @@ def _controller_create_network_listeners(
     ports = []
     for family, address in ((socket.AF_INET, "127.0.0.1"),
                             (socket.AF_INET6, "::1")):
-        target_id = "net4-bind-listen" if family == socket.AF_INET else "net6-bind-listen"
+        target_id = "net4-loopback-connect" if family == socket.AF_INET else "net6-loopback-connect"
         family_name = "inet4" if family == socket.AF_INET else "inet6"
         recorder = _controller_socket_recorder(
             context, invocation_id, fixture_id, "setup", target_id,

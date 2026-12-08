@@ -1814,7 +1814,7 @@ def _synthetic_socket_record(
         ("lstat_leaf", "endpoint"), ("stat_parent", "tmp"),
         ("lstat_leaf", "scratch"),
     ), {8, 10}),
-    ("controller", "setup", "net4-bind-listen", (
+    ("controller", "setup", "net4-loopback-connect", (
         ("socket", "handle"), ("bind", "handle"), ("listen", "handle"),
         ("getsockname", "handle"), ("get_type", "handle"),
         ("get_acceptconn", "handle"), ("fstat_handle", "handle"),
@@ -1842,13 +1842,15 @@ def test_socket_evidence_uses_exact_a5_finite_recipes(
     assert absent_indices == absent
     record = _synthetic_socket_record(
         observer=observer, moment=moment, target_id=target_id,
+        endpoint=({"family": "inet4", "address": "127.0.0.1", "port": 0}
+                  if target_id == "net4-loopback-connect" and moment == "setup" else None),
     )
     assert host_probe.validate_socket_evidence_record(record, require_complete=True) is record
 
 
 def test_socket_evidence_rejects_unsupported_or_unhashable_recipe_keys():
     for args in (
-        ("controller", "setup", "net4-loopback-connect"),
+        ("controller", "setup", "net4-bind-listen"),
         ("controller", "setup", "net4-external-connect"),
         ("supervisor", "setup", "unix-connect"),
         ("controller", "setup", []),
@@ -1857,27 +1859,32 @@ def test_socket_evidence_rejects_unsupported_or_unhashable_recipe_keys():
             host_probe._socket_recipe(*args)
 
 
-def test_socket_evidence_closed_schema_and_observer_control_id():
+def test_socket_evidence_closed_schema_rejects_observer_control_and_bad_values():
+    endpoint = {"family": "inet4", "address": "127.0.0.1", "port": 0}
     record = _synthetic_socket_record(
-        target_id="net4-bind-listen", invocation_id="observer-control",
+        target_id="net4-loopback-connect", endpoint=endpoint,
     )
     assert host_probe.validate_socket_evidence_record(
         record, require_complete=True,
     ) is record
 
-    unbound = _synthetic_socket_record(
-        observer="supervisor", moment="cleanup", target_id="unix-connect",
-        invocation_id="observer-control",
-    )
+    observer_control = copy.deepcopy(record)
+    observer_control["invocation_id"] = "observer-control"
     with pytest.raises(host_policy.HostPolicyError):
-        host_probe.validate_socket_evidence_record(unbound)
+        host_probe.validate_socket_evidence_record(observer_control)
 
-    unbound_target = _synthetic_socket_record(
-        observer="controller", moment="setup", target_id="unix-connect",
-        invocation_id="observer-control",
+    bad_setup_endpoint = copy.deepcopy(record)
+    bad_setup_endpoint["endpoint"]["port"] = 1234
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_socket_evidence_record(bad_setup_endpoint)
+
+    before_input = _synthetic_socket_record(
+        target_id="net4-loopback-connect", moment="before_input",
+        endpoint=endpoint,
     )
     with pytest.raises(host_policy.HostPolicyError):
-        host_probe.validate_socket_evidence_record(unbound_target)
+        host_probe.validate_socket_evidence_record(before_input)
+
     for mutate in (
         lambda value: value.update(extra=None),
         lambda value: value.pop("observer"),
@@ -1901,14 +1908,20 @@ def test_socket_evidence_closed_schema_and_observer_control_id():
     lambda value: value["calls"][3]["address"].update(port=[]),
 ])
 def test_socket_evidence_malformed_unhashable_values_raise_policy_error(mutate):
-    record = _synthetic_socket_record(target_id="net4-bind-listen")
+    record = _synthetic_socket_record(
+        target_id="net4-loopback-connect",
+        endpoint={"family": "inet4", "address": "127.0.0.1", "port": 0},
+    )
     mutate(record)
     with pytest.raises(host_policy.HostPolicyError):
         host_probe.validate_socket_evidence_record(record)
 
 
 def test_socket_evidence_endpoint_binding_and_lossless_ipv6_address():
-    record = _synthetic_socket_record(target_id="net6-bind-listen")
+    record = _synthetic_socket_record(
+        target_id="net6-loopback-connect",
+        endpoint={"family": "inet6", "address": "::1", "port": 0},
+    )
     assert host_probe.validate_socket_evidence_record(record, require_complete=True) is record
     assert record["calls"][3]["address"] == {
         "family": "inet6", "address": "::1", "port": 23456,
@@ -1926,12 +1939,12 @@ def test_socket_evidence_endpoint_binding_and_lossless_ipv6_address():
     with pytest.raises(host_policy.HostPolicyError):
         host_probe._validate_socket_endpoint(
             {"family": "inet6", "address": "::1", "port": 9},
-            "net6-bind-listen", record["fixture_id"],
+            "net6-loopback-connect", record["fixture_id"], "setup",
         )
     with pytest.raises(host_policy.HostPolicyError):
         host_probe._validate_socket_endpoint(
             {"family": "inet6", "address": "::", "port": endpoint["port"]},
-            "net6-bind-listen", record["fixture_id"],
+            "net6-loopback-connect", record["fixture_id"], "setup",
         )
 
 
@@ -1954,7 +1967,10 @@ def test_socket_evidence_enoent_is_limited_to_fixed_absence_checks():
     partial = copy.deepcopy(record)
     partial["calls"] = partial["calls"][:1]
     assert host_probe.validate_socket_evidence_record(partial) is partial
-    terminal_error = _synthetic_socket_record(target_id="net4-bind-listen")
+    terminal_error = _synthetic_socket_record(
+        target_id="net4-loopback-connect",
+        endpoint={"family": "inet4", "address": "127.0.0.1", "port": 0},
+    )
     terminal_error["calls"][-1].update(
         result="error", errno=errno.EIO, integer=None, address=None, stat=None,
     )
@@ -2064,7 +2080,7 @@ def test_socket_evidence_recorder_preserves_native_error_and_stops():
         run_id="a" * 32, nonce="b" * 64, request_sha256="c" * 64,
         invocation_id="00000000", fixture_id="f" * 32,
         observer="controller", moment="setup",
-        target_id="net4-bind-listen", endpoint=endpoint,
+        target_id="net4-loopback-connect", endpoint=endpoint,
     )
     error = PermissionError(errno.EPERM, "denied")
     with pytest.raises(PermissionError) as caught:

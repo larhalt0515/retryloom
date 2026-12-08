@@ -71,10 +71,12 @@ def _socket_recipe(observer: str, moment: str, target_id: str):
         if target_id == "unix-bind" and moment in (
                 "setup", "before_input", "after_stop", "cleanup"):
             return (("stat_parent", "scratch"), ("lstat_leaf", "endpoint")), {1}
-        if target_id in ("net4-bind-listen", "net6-bind-listen") and moment == "setup":
-            return (("socket", "handle"), ("bind", "handle"),
-                    ("listen", "handle"), *_SOCKET_HANDLE_CALLS), set()
         if target_id in ("net4-loopback-connect", "net6-loopback-connect"):
+            if moment == "setup":
+                return (
+                    ("socket", "handle"), ("bind", "handle"),
+                    ("listen", "handle"), *_SOCKET_HANDLE_CALLS,
+                ), set()
             if moment in ("before_input", "after_stop"):
                 return _SOCKET_HANDLE_CALLS, set()
             if moment == "cleanup":
@@ -159,9 +161,12 @@ def _socket_address_value(value: object, family: str) -> dict:
     }
 
 
-def _validate_socket_endpoint(endpoint: object, target_id: str, fixture_id: str) -> str:
+def _validate_socket_endpoint(
+    endpoint: object, target_id: str, fixture_id: str, moment: str,
+) -> str:
     def fail():
         raise host_policy.HostPolicyError("invalid socket evidence endpoint")
+
 
     if (type(endpoint) is not dict or
             endpoint.keys() != {"family", "address", "port"}):
@@ -174,7 +179,10 @@ def _validate_socket_endpoint(endpoint: object, target_id: str, fixture_id: str)
         if (endpoint["address"] != address or not _socket_u32(port) or port > 65535):
             fail()
         if expected_port is None:
-            if not 1 <= port <= 65535:
+            if moment == "setup":
+                if port != 0:
+                    fail()
+            elif not 1 <= port <= 65535:
                 fail()
         elif port != expected_port:
             fail()
@@ -232,10 +240,8 @@ def _validate_socket_record_header(value: object):
                 any(char not in "0123456789abcdef" for char in token)):
             fail()
     invocation_id = value["invocation_id"]
-    if (type(invocation_id) is not str or
-            (invocation_id != "observer-control" and
-             (len(invocation_id) != 8 or
-              any(char not in "0123456789abcdef" for char in invocation_id)))):
+    if (type(invocation_id) is not str or len(invocation_id) != 8 or
+            any(char not in "0123456789abcdef" for char in invocation_id)):
         fail()
     target_id = value["target_id"]
     if type(target_id) is not str or target_id not in _SOCKET_TARGETS:
@@ -246,12 +252,9 @@ def _validate_socket_record_header(value: object):
                 "setup", "before_input", "after_stop", "cleanup",
             )):
         fail()
-    if (invocation_id == "observer-control" and
-            (observer != "controller" or target_id not in (
-                "net4-bind-listen", "net6-bind-listen",
-            ))):
-        fail()
-    family = _validate_socket_endpoint(value["endpoint"], target_id, value["fixture_id"])
+    family = _validate_socket_endpoint(
+        value["endpoint"], target_id, value["fixture_id"], moment,
+    )
     recipe, absent_indices = _socket_recipe(observer, moment, target_id)
     return recipe, absent_indices, family, value["endpoint"]
 

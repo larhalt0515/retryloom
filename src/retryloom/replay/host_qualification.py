@@ -78,22 +78,28 @@ def qualification_catalog(mode: str) -> tuple[tuple[str, str, str, int], ...]:
     if len(expected) > 128 or invocations != tuple(expected):
         raise ProtocolError("fixed qualification matrix mismatch", "probe_failed")
     return invocations
-def _unsupported_catalog_reason(catalog: tuple) -> str | None:
-    """Reject incomplete recipes before creating fixtures or starting S."""
+def _unsupported_catalog_reason(catalog: tuple) -> tuple[str, str | None] | None:
+    """Return the wire failure code and any contract-defined private classification."""
     for invocation in catalog:
         _, test_id, variant, _ = invocation
         if test_id in _RECIPELESS_TESTS:
-            return "probe_failed"
+            return "probe_failed", "recipe_unversioned"
         if (test_id in host_probe.QUALIFICATION_FAULT_TESTS and
                 (test_id, variant) not in _EXPECTED_FAULT_CAUSE):
-            return "contract_unsupported"
+            return "contract_unsupported", None
     return None
 
 
 def _require_supported_catalog(registry) -> None:
     reason = _unsupported_catalog_reason(registry.catalog)
     if reason is not None:
-        raise ProtocolError("qualification catalog contains unsupported recipes", reason)
+        wire_code, private_reason = reason
+        error = ProtocolError(
+            "qualification catalog contains unsupported recipes", wire_code,
+        )
+        if private_reason is not None:
+            error.private_reason = private_reason
+        raise error
 
 
 def invocation_deadline_ns(suite_deadline_ns: int, spawn_started_ns: int) -> int:
