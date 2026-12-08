@@ -1914,13 +1914,18 @@ def validate_stop_snapshot_evidence(
             not 1 <= len(record["members"]) <= 1024):
         raise host_policy.HostPolicyError("stop snapshot process set invalid")
     try:
-        identities = tuple(host_protocol._decode_process_identity(item)
-                           for item in record["members"])
+        pids = tuple(host_protocol._decode_process_identity(item).pid
+                     for item in record["members"])
     except host_protocol.ProtocolError:
         raise host_policy.HostPolicyError("stop snapshot process identity invalid") from None
-    pids = tuple(identity.pid for identity in identities)
-    if (len(set(pids)) != len(pids) or pids != receipt.stopped_pids or
-            any(identity.pgid != receipt.pgid for identity in identities) or
+    classified_pids = (
+        receipt.stopped_pids + receipt.escaped_pids + receipt.surviving_group_pids
+    )
+    member_pids = set(pids)
+    classified_pid_set = set(classified_pids)
+    if (len(member_pids) != len(pids) or pids != tuple(sorted(pids)) or
+            len(classified_pid_set) != len(classified_pids) or
+            not classified_pid_set.issubset(member_pids) or
             receipt.snapshot_sha256 != host_protocol.canonical_sha256([record["members"]])):
         raise host_policy.HostPolicyError("stop snapshot does not match stop receipt")
     return record

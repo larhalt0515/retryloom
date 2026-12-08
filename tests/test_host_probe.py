@@ -949,33 +949,60 @@ def test_stop_snapshot_leaf_binds_process_identities_and_stop_hash():
         "invocation_id": "observer-control", "observer": "controller",
         "pgid": trial["stop"]["pgid"], "members": members,
     }
-    expected = {
-        "run_id": record["run_id"], "nonce": record["nonce"],
-        "request_sha256": record["request_sha256"],
-        "invocation_id": record["invocation_id"], "observer": record["observer"],
+    control_expected = {
+        "run_id": "1" * 32, "nonce": "2" * 64,
+        "request_sha256": "3" * 64,
+        "invocation_id": "observer-control", "observer": "controller",
     }
     assert host_probe.validate_stop_snapshot_evidence(
-        record, stop=trial["stop"], expected=expected,
+        record, stop=trial["stop"], expected=control_expected,
     ) is record
     normal = copy.deepcopy(record)
     normal["invocation_id"] = "00000000"
     normal["observer"] = "supervisor"
-    expected.update(invocation_id="00000000", observer="supervisor")
+    supervisor_expected = {
+        "run_id": "1" * 32, "nonce": "2" * 64,
+        "request_sha256": "3" * 64,
+        "invocation_id": "00000000", "observer": "supervisor",
+    }
     assert host_probe.validate_stop_snapshot_evidence(
-        normal, stop=trial["stop"], expected=expected,
+        normal, stop=trial["stop"], expected=supervisor_expected,
     ) is normal
+
+    escaped = copy.deepcopy(record["members"][0])
+    escaped.update(pid=500, ppid=record["members"][0]["pid"], pgid=500)
+    escaped["started_at"] = [20, 0]
+    escaped_members = sorted([copy.deepcopy(record["members"][0]), escaped],
+                             key=lambda member: member["pid"])
+    escaped_stop = copy.deepcopy(trial["stop"])
+    escaped_stop["escaped_pids"] = [escaped["pid"]]
+    escaped_stop["snapshot_sha256"] = (
+        host_probe.host_protocol.canonical_sha256([escaped_members])
+    )
+    escaped_record = copy.deepcopy(record)
+    escaped_record["members"] = escaped_members
+    assert host_probe.validate_stop_snapshot_evidence(
+        escaped_record, stop=escaped_stop, expected=control_expected,
+    ) is escaped_record
+
     wrong_actor = copy.deepcopy(normal)
     wrong_actor["observer"] = "controller"
-    expected["observer"] = "controller"
+    wrong_actor_expected = {
+        "run_id": "1" * 32, "nonce": "2" * 64,
+        "request_sha256": "3" * 64,
+        "invocation_id": "00000000", "observer": "controller",
+    }
     with pytest.raises(host_policy.HostPolicyError):
         host_probe.validate_stop_snapshot_evidence(
-            wrong_actor, stop=trial["stop"], expected=expected,
+            wrong_actor, stop=trial["stop"], expected=wrong_actor_expected,
         )
     malformed = copy.deepcopy(record)
     malformed["members"][0]["pid"] += 1
-    with pytest.raises(host_policy.HostPolicyError):
+    malformed_stop = copy.deepcopy(trial["stop"])
+    malformed_stop["stopped_pids"] = [malformed["members"][0]["pid"]]
+    with pytest.raises(host_policy.HostPolicyError, match="stop snapshot does not match stop receipt"):
         host_probe.validate_stop_snapshot_evidence(
-            malformed, stop=trial["stop"], expected=expected,
+            malformed, stop=malformed_stop, expected=control_expected,
         )
 
 
