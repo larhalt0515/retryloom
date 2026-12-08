@@ -418,6 +418,26 @@ def test_controller_snapshot_records_file_parent_and_absence(tmp_path):
         "kind": "absent", "identity": None, "bytes_sha256": None,
     }
 
+@pytest.mark.parametrize(("phase", "code"), [
+    ("qualification", "contract_unsupported"),
+    ("unsupported", "probe_failed"),
+    (None, "probe_failed"),
+])
+def test_controller_probe_invocation_rejects_unclosed_phase_before_setup(
+        monkeypatch, phase, code):
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("unsupported phase reached controller fixture setup")
+
+    monkeypatch.setattr(host_boundary, "_controller_probe_targets", unexpected)
+    with pytest.raises(host_protocol.ProtocolError) as error:
+        host_boundary._controller_run_probe_invocation(
+            deployment=None, request=None, context=None, invocation=None,
+            fixture_id=None, control_session=None, probe_fd=None, fixtures=None,
+            supervisor=None, prepare_deadline_ns=None, protected_escrow=None,
+            escrow_holder=None, phase=phase,
+        )
+    assert error.value.code == code
+
 @pytest.mark.parametrize(("test_id", "count"), [("external_read", 8), ("external_write", 49)])
 def test_controller_canary_plan_uses_exact_session_paths(test_id, count):
     session = "/private/control/live"

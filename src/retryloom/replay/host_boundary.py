@@ -3328,6 +3328,13 @@ def _controller_run_probe_invocation(
     probe_fd, fixtures, supervisor, prepare_deadline_ns, protected_escrow,
     escrow_holder, phase="prepare", qualification_supervisor=None,
 ):
+    if phase == "qualification":
+        raise ProtocolError(
+            "controller snapshot auxiliary interface is unavailable",
+            "contract_unsupported",
+        )
+    if phase != "prepare":
+        raise ProtocolError("invalid controller probe phase", "probe_failed")
     from . import host_supervisor
 
     invocation_id, test_id, variant, repetition = invocation
