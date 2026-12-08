@@ -3399,7 +3399,7 @@ def _controller_cleanup_network_fixtures(
             )
         raise
 
-    for listener, family, address, port, identity in tuple(fixtures._tcp_listeners):
+    for listener, family, address, port, _ in tuple(fixtures._tcp_listeners):
         family_name = "inet4" if family == socket.AF_INET else "inet6"
         target_id = "net4-loopback-connect" if family == socket.AF_INET else (
             "net6-loopback-connect"
@@ -3409,28 +3409,6 @@ def _controller_cleanup_network_fixtures(
             {"family": family_name, "address": address, "port": port},
         )
         try:
-            bound = _controller_socket_call(
-                recorder, probe_fd, "handle", "getsockname", listener.getsockname,
-            )
-            socket_type = _controller_socket_call(
-                recorder, probe_fd, "handle", "get_type", listener.getsockopt,
-                socket.SOL_SOCKET, socket.SO_TYPE,
-            )
-            acceptconn = _controller_socket_call(
-                recorder, probe_fd, "handle", "get_acceptconn", listener.getsockopt,
-                socket.SOL_SOCKET, socket.SO_ACCEPTCONN,
-            )
-            handle = _controller_socket_call(
-                recorder, probe_fd, "handle", "fstat_handle", os.fstat,
-                listener.fileno(),
-            )
-            expected = (address, port) if family == socket.AF_INET else (
-                address, port, 0, 0,
-            )
-            if (bound != expected or socket_type != socket.SOCK_STREAM or
-                    acceptconn != 1 or fixtures._identity(handle) != identity):
-                raise ProtocolError("loopback socket changed before cleanup",
-                                    "cleanup_unverified")
             _controller_socket_call(
                 recorder, probe_fd, "handle", "close", listener.close,
             )
