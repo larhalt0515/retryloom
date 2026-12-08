@@ -17,6 +17,17 @@ import pytest
 from retryloom.replay import host_boundary, host_policy, host_protocol, host_supervisor, host_probe
 
 
+
+def test_group_v1_supervisor_requires_parent_child_grandchild():
+    identities = {
+        100: host_supervisor.ProcessIdentity(100, 10, 100, (1, 0)),
+        101: host_supervisor.ProcessIdentity(101, 100, 100, (2, 0)),
+        102: host_supervisor.ProcessIdentity(102, 101, 100, (3, 0)),
+    }
+    assert host_supervisor._has_fixed_group_chain(identities, 100)
+    identities[102] = host_supervisor.ProcessIdentity(102, 100, 100, (3, 0))
+    assert not host_supervisor._has_fixed_group_chain(identities, 100)
+
 @pytest.fixture
 def registry_deployment():
     deployment = object.__new__(host_policy.VerifiedDeployment)

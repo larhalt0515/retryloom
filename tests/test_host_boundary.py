@@ -1119,7 +1119,8 @@ def test_controller_prepare_suite_publishes_cleanup_after_snapshot(monkeypatch, 
     monkeypatch.setattr(host_boundary, "_fixed_probe_child_argv",
                         lambda *_args, **_kwargs: ())
     monkeypatch.setattr(host_boundary, "_validate_probe_launch", lambda *_args, **_kw: None)
-    monkeypatch.setattr(host_boundary, "_validate_probe_payload", lambda *_args: None)
+    monkeypatch.setattr(host_boundary, "_validate_probe_payload",
+                        lambda *_args, **_kwargs: None)
     monkeypatch.setattr(host_boundary, "_probe_record_payload",
                         lambda value, **_kwargs: value["payload"])
     monkeypatch.setattr(host_boundary, "_read_probe_output", lambda *_args: output)

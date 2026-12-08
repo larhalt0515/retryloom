@@ -432,6 +432,35 @@ def test_contracted_cause_is_allowed_and_latches_scenario(candidate, variant, ca
     registry.latch.require_open()
 
 
+def test_group_v1_has_caller_cancelled_trigger(candidate):
+    registry = _registry(candidate)
+    scenario = _issue(registry, "pgid_stop", "group")
+    assert registry.expected_fault_cause(scenario.invocation) == "caller_cancelled"
+
+
+def test_group_v1_requires_three_distinct_pgid_identities():
+    members = [
+        {"pid": 100, "ppid": 10, "pgid": 100, "started_at": [1, 0]},
+        {"pid": 101, "ppid": 100, "pgid": 100, "started_at": [2, 0]},
+        {"pid": 102, "ppid": 101, "pgid": 100, "started_at": [3, 0]},
+    ]
+    assert hq._has_fixed_group_chain(members, 100)
+    members[2]["ppid"] = 100
+    assert not hq._has_fixed_group_chain(members, 100)
+
+
+def test_stderr_observation_uses_hash_bound_raw_bytes():
+    raw = b"x" * 32
+    stopped = {
+        "stderr_bytes": len(raw), "stderr_diagnostic": "qualification_flood",
+        "stderr_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    assert hq._stderr_observation(stopped, raw) == raw
+    with pytest.raises(ProtocolError) as error:
+        hq._stderr_observation(stopped, b"")
+    assert error.value.code == "identity_mismatch"
+
+
 @pytest.mark.parametrize("changes", [
     {"failure_code": "execution_timeout"},
     {"following_dispatches": 1},
@@ -601,7 +630,7 @@ def test_uncontracted_pgid_trigger_fails_before_any_spawn(harness, monkeypatch):
         host_boundary, "_controller_open_probe_root",
         lambda *_args: root_opened.append(True),
     )
-    registry, outcome = run(lambda item: item[2] == "group")
+    registry, outcome = run(lambda item: item[2] == "leader_exit")
     assert (outcome.passed, outcome.failure_code) == (False, "contract_unsupported")
     assert launches == [] and root_opened == []
     assert outcome.completed_invocation_ids == ()

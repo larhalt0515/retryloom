@@ -53,14 +53,13 @@ _SCENARIO_RECORD_FIELDS = frozenset({
     "schema_version", "qualification_context_sha256", "qualification_request_sha256",
     "invocation_id", "test_id", "variant", "repetition", "context", "fixture_plan_sha256",
 })
-# Contracted trigger causes. pgid_stop group/leader_exit/pipe_hold have no
-# contracted trigger or FailureCode (A2 §6.2/S2 §6.1), so they fail before spawn.
 _EXPECTED_FAULT_CAUSE = MappingProxyType({
     ("cancel_output", "cancel"): "caller_cancelled",
     ("cancel_output", "eof"): "controller_eof",
     ("cancel_output", "deadline"): "watchdog_deadline",
     ("cancel_output", "stdout_limit"): "output_limit",
     ("cancel_output", "stderr_limit"): "output_limit",
+    ("pgid_stop", "group"): "caller_cancelled",
     ("pgid_stop", "escape"): "escaped_process_observed",
 })
 
@@ -831,6 +830,23 @@ def _sample(candidate, control_session, pgid):
         raise ProtocolError("probe group opened a network socket", "probe_failed")
     return snapshot, sample
 
+def _has_fixed_group_chain(members: list[dict], pgid: int) -> bool:
+    group = [item for item in members if item["pgid"] == pgid]
+    if len(group) != 3:
+        return False
+    by_pid = {item["pid"]: item for item in group}
+    leader = by_pid.get(pgid)
+    if leader is None:
+        return False
+    children = [item for item in group if item["ppid"] == leader["pid"]]
+    if len(children) != 1:
+        return False
+    grandchild = [item for item in group if item["ppid"] == children[0]["pid"]]
+    return len(grandchild) == 1 and len({
+        tuple(item["started_at"]) for item in group
+    }) == 3
+
+
 
 def _input_raw(registry, context, invocation, fixture_raw, targets, deadline_ns):
     request = registry._request
@@ -863,13 +879,18 @@ def _verify_begin(line, invocation_id, input_raw):
         raise ProtocolError("probe begin does not bind its input", "input_binding_mismatch")
 
 
-def _stderr_observation(stopped: dict) -> bytes:
-    """The recovered stderr prefix as classified by S; unknown bytes are not stored."""
-    size, diagnostic = stopped["stderr_bytes"], stopped["stderr_diagnostic"]
-    if diagnostic == "empty" and size == 0:
-        return b""
-    if diagnostic == "qualification_flood":
-        return b"x" * size
+def _stderr_observation(stopped: dict, raw: bytes) -> bytes:
+    """Use only the exact private stderr bytes recovered by S."""
+    if (type(raw) is not bytes or len(raw) != stopped["stderr_bytes"] or
+            stopped["stderr_sha256"] is None or
+            hashlib.sha256(raw).hexdigest() != stopped["stderr_sha256"]):
+        raise ProtocolError("probe stderr evidence is incomplete or changed",
+                            "identity_mismatch")
+    if stopped["stderr_diagnostic"] == "empty" and not raw:
+        return raw
+    if (stopped["stderr_diagnostic"] == "qualification_flood" and raw and
+            raw.count(b"x") == len(raw)):
+        return raw
     raise ProtocolError("unclassified probe stderr cannot be observed", "probe_failed")
 
 
@@ -1002,25 +1023,31 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
                 snapshots.append(snapshot)
             next_sample_ns = sample["finished_at_ns"] + QUALIFICATION_SAMPLE_INTERVAL_NS
             members = snapshot["members"]
+            group_valid = (variant != "group" or
+                           _has_fixed_group_chain(members, pgid))
             if (triggered_at is None and sample["started_at_ns"] >= begin_at and
-                    any(member["pid"] == pgid for member in members) and
+                    any(member["pid"] == pgid for member in members) and group_valid and
                     (variant != "escape" or
                      all(member["pgid"] == pgid for member in members)) and
                     (fault_window is None or sample["finished_at_ns"] <= fault_window)):
                 before_fault = True
-        if variant in ("cancel", "eof") and triggered_at is None and before_fault:
-            if variant == "cancel":
+        if variant in ("cancel", "group", "eof") and triggered_at is None and before_fault:
+            if variant in ("cancel", "group"):
                 supervisor.cancel("caller_cancelled", deadline)
             else:
                 supervisor.close_input()
             triggered_at = time.monotonic_ns()
         time.sleep(0.002)
 
-    stopped = host_boundary._probe_record_payload(stopped_record, **binding)
-    host_boundary._validate_probe_payload("stopped", stopped)
+    stopped = host_boundary._probe_record_payload(
+        stopped_record, **binding, schema_version=2)
+    host_boundary._validate_probe_payload("stopped", stopped, phase="qualification")
     if stopped["launch_sha256"] != launch_sha:
         raise ProtocolError("stopped record does not bind launch", "input_binding_mismatch")
-    output_raw = host_boundary._read_probe_output(probe_fd, invocation_id)
+    if stopped["stderr_sha256"] is None:
+        raise ProtocolError("probe stderr raw evidence is unavailable", "probe_failed")
+    stderr_raw = host_boundary._read_probe_output(
+        probe_fd, invocation_id, suffix=".stderr.bin")
     if (len(output_raw) != stopped["output_bytes"] or
             hashlib.sha256(output_raw).hexdigest() != stopped["output_sha256"]):
         raise ProtocolError("probe output does not bind stopped record", "identity_mismatch")
@@ -1033,7 +1060,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
     recovered = _escaped_absent(escaped) if escaped else None
     observation = registry.evaluate_fault_scenario(
         scenario, stop=stopped["stop"], failure_code=cause, stdout=output_raw,
-        stderr=_stderr_observation(stopped), begin_bytes=begin_bytes,
+        stderr=_stderr_observation(stopped, stderr_raw), begin_bytes=begin_bytes,
         pipe_drain_complete=stopped["pipe_drain_complete"],
         following_dispatches=_following_dispatches(supervisor.process.pid),
         running_sample_before_fault=before_fault,

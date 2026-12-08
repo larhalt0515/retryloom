@@ -1136,15 +1136,23 @@ def _run_probe_invocation(
     output_sha = _write_probe_blob(
         probe_fd, f"{invocation_id}.output.bin", bytes(stdout_data), 1_048_576,
     )
+    stopped_payload = {
+        "launch_sha256": launch_sha, "child_returncode": returncode,
+        "stop": _stop_wire(stop), "pipe_drain_complete": True,
+        "output_sha256": output_sha, "output_bytes": len(stdout_data),
+        "stderr_bytes": len(stderr_data), "stderr_diagnostic": "empty",
+    }
+    schema_version = 1
+    if phase == "qualification":
+        stderr_sha = _write_probe_blob(
+            probe_fd, f"{invocation_id}.stderr.bin", bytes(stderr_data), 1_048_576,
+        )
+        stopped_payload["stderr_sha256"] = stderr_sha
+        schema_version = 2
     stopped_sha = _write_probe_record(probe_fd, f"{invocation_id}.stopped.json", {
-        "schema_version": 1, "run_id": context["run_id"], "nonce": context["nonce"],
-        "request_sha256": context["request_sha256"], "invocation_id": invocation_id,
-        "payload": {
-            "launch_sha256": launch_sha, "child_returncode": returncode,
-            "stop": _stop_wire(stop), "pipe_drain_complete": True,
-            "output_sha256": output_sha, "output_bytes": len(stdout_data),
-            "stderr_bytes": len(stderr_data), "stderr_diagnostic": "empty",
-        },
+        "schema_version": schema_version, "run_id": context["run_id"],
+        "nonce": context["nonce"], "request_sha256": context["request_sha256"],
+        "invocation_id": invocation_id, "payload": stopped_payload,
     })
     controller_value, controller_raw = _wait_probe_record(
         probe_fd, f"{invocation_id}.controller.json", None,
@@ -1641,7 +1649,8 @@ def _validate_probe_record_payload(name: str, payload: dict, protocol) -> None:
         ".running.json": {"launch_sha256", "input_sha256", "begin_received_at_ns"},
         ".stopped.json": {
             "launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
-            "output_sha256", "output_bytes", "stderr_bytes", "stderr_diagnostic",
+            "output_sha256", "output_bytes", "stderr_sha256", "stderr_bytes",
+            "stderr_diagnostic",
         },
         ".controller.json": {
             "fixture_plan_sha256", "launch_sha256", "stopped_sha256",
@@ -1661,6 +1670,9 @@ def _validate_probe_record_payload(name: str, payload: dict, protocol) -> None:
             "controller_sha256", "cleanup_observation_sha256", "argv_sha256"):
         if key in payload and not digest(payload[key]):
             raise ValueError("invalid invocation record digest")
+    if ("stderr_sha256" in payload and payload["stderr_sha256"] is not None and
+            not digest(payload["stderr_sha256"])):
+        raise ValueError("invalid stderr record digest")
     if suffix == ".launch.json":
         leader = payload["leader"]
         if (type(leader) is not dict or leader.keys() != {
@@ -1699,6 +1711,12 @@ def _validate_probe_record_payload(name: str, payload: dict, protocol) -> None:
                     "invalid", "qualification_flood",
                 )):
             raise ValueError("invalid stopped record")
+        if ((payload["stderr_diagnostic"] in ("empty", "qualification_flood")) !=
+                (payload["stderr_sha256"] is not None) or
+                (payload["stderr_diagnostic"] == "empty" and payload["stderr_bytes"] != 0) or
+                (payload["stderr_diagnostic"] == "qualification_flood" and
+                 payload["stderr_bytes"] == 0)):
+            raise ValueError("stderr raw evidence does not match its diagnostic")
     elif suffix == ".controller.json":
         if (type(payload["accepted"]) is not bool or
                 (payload["failure_code"] is not None and
@@ -3168,6 +3186,24 @@ def _recover_escaped(identities) -> None:
         time.sleep(0.005)
 
 
+def _has_fixed_group_chain(identities: dict[int, ProcessIdentity],
+                           pgid: int) -> bool:
+    group = [item for item in identities.values() if item.pgid == pgid]
+    if len(group) != 3:
+        return False
+    by_pid = {item.pid: item for item in group}
+    leader = by_pid.get(pgid)
+    if leader is None:
+        return False
+    children = [item for item in group if item.ppid == leader.pid]
+    if len(children) != 1:
+        return False
+    grandchild = [item for item in group if item.ppid == children[0].pid]
+    return len(grandchild) == 1 and len({
+        item.started_at for item in group
+    }) == 3
+
+
 def _run_qualification_fault(
     probe_fd: int, context: dict, request, candidate, probe, protocol,
     invocation: tuple, suite_deadline_ns: int, poll_controller, poll_trigger,
@@ -3285,9 +3321,11 @@ def _run_qualification_fault(
         os.set_blocking(process.stdout.fileno(), False)
         os.set_blocking(process.stderr.fileno(), False)
         running_at = fixture_deadline = cause = None
+        stop_deadline_ns = None
         while cause is None:
             if time.monotonic_ns() >= deadline_ns:
                 cause = "probe_failed"
+                stop_deadline_ns = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
                 break
             cause = read_pipes(True)
             if running_at is None and b"\n" in stdout_data:
@@ -3311,31 +3349,39 @@ def _run_qualification_fault(
                     fixture_deadline = min(
                         deadline_ns, running_at + _QUALIFICATION_DEADLINE_FIXTURE_NS)
             if cause is not None:
+                stop_deadline_ns = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
                 break
             if running_at is None:
                 poll_controller()
             else:
-                cause = poll_trigger()
+                for item in snapshot_process_tree(process.pid):
+                    identities[item.pid] = item
+                    if item.pgid != process.pid:
+                        cause = "escaped_process_observed"
+                if cause is None:
+                    trigger = poll_trigger()
+                    if (variant == "group" and trigger == "caller_cancelled" and
+                            not _has_fixed_group_chain(identities, process.pid)):
+                        cause = "probe_failed"
+                    else:
+                        cause = trigger
                 if (cause is None and fixture_deadline is not None and
                         time.monotonic_ns() >= fixture_deadline):
                     cause = "watchdog_deadline"
-                if cause is None:
-                    for item in snapshot_process_tree(process.pid):
-                        identities[item.pid] = item
-                        if item.pgid != process.pid:
-                            cause = "escaped_process_observed"
             if cause is None and process.poll() is not None and not open_pipes:
                 cause = "probe_failed"
             if cause is None:
                 time.sleep(0.001)
-        stop = stop_process_group(process, known())
+            else:
+                stop_deadline_ns = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
+        remaining_s = max(0.001, (stop_deadline_ns - time.monotonic_ns()) / 1_000_000_000)
+        stop = stop_process_group(process, known(), wait_seconds=remaining_s)
     except BaseException:
         _abort_probe_group(process, known())
         _recover_escaped([item for item in known() if item.pgid != process.pid])
         raise
     _recover_escaped([identities[pid] for pid in stop.escaped_pids if pid in identities])
-    drain_deadline = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
-    while open_pipes and time.monotonic_ns() < drain_deadline:
+    while open_pipes and time.monotonic_ns() < stop_deadline_ns:
         read_pipes(False)
         time.sleep(0.001)
     pipe_drain_complete = not open_pipes
@@ -3351,16 +3397,21 @@ def _run_qualification_fault(
         diagnostic = ("probe_internal_error" if stderr_raw == b"probe_internal_error\n"
                       else "invalid")
         stderr_raw = stderr_raw[:4096]
+    stderr_sha = None
+    if diagnostic in ("empty", "qualification_flood"):
+        stderr_sha = _write_probe_blob(
+            probe_fd, f"{invocation_id}.stderr.bin", stderr_raw, channel_limit)
     if not stdout_data:
         raise ValueError("fault scenario produced no begin event")
     output_sha = _write_probe_blob(
         probe_fd, f"{invocation_id}.output.bin", bytes(stdout_data), channel_limit)
     stopped_sha = _write_probe_record(probe_fd, f"{invocation_id}.stopped.json", {
-        "schema_version": 1, **binding, "payload": {
+        "schema_version": 2, **binding, "payload": {
             "launch_sha256": launch_sha, "child_returncode": process.returncode,
             "stop": _stop_wire(stop), "pipe_drain_complete": pipe_drain_complete,
             "output_sha256": output_sha, "output_bytes": len(stdout_data),
-            "stderr_bytes": len(stderr_raw), "stderr_diagnostic": diagnostic,
+            "stderr_sha256": stderr_sha, "stderr_bytes": len(stderr_raw),
+            "stderr_diagnostic": diagnostic,
         },
     })
     emit_blocked(cause)

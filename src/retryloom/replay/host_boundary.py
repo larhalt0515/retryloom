@@ -1134,11 +1134,14 @@ def _publish_controller_record(
     return record, raw, digest
 
 
-def _probe_record_payload(record, *, run_id, nonce, request_sha256, invocation_id):
-    if (type(record) is not dict or set(record) != {
-            "schema_version", "run_id", "nonce", "request_sha256",
-            "invocation_id", "payload",
-        } or type(record["schema_version"]) is not int or record["schema_version"] != 1 or
+def _probe_record_payload(record, *, run_id, nonce, request_sha256,
+                          invocation_id, schema_version=1):
+    if (type(schema_version) is not int or schema_version not in (1, 2) or
+            type(record) is not dict or set(record) != {
+                "schema_version", "run_id", "nonce", "request_sha256",
+                "invocation_id", "payload",
+            } or type(record["schema_version"]) is not int or
+            record["schema_version"] != schema_version or
             record["run_id"] != run_id or record["nonce"] != nonce or
             record["request_sha256"] != request_sha256 or
             record["invocation_id"] != invocation_id or type(record["payload"]) is not dict):
@@ -1146,7 +1149,10 @@ def _probe_record_payload(record, *, run_id, nonce, request_sha256, invocation_i
     return record["payload"]
 
 
-def _validate_probe_payload(name, payload):
+def _validate_probe_payload(name, payload, *, phase="prepare"):
+    if phase not in ("prepare", "qualification"):
+        raise ProtocolError("invalid probe record phase", "probe_failed")
+
     digest = lambda value: (
         type(value) is str and len(value) == 64 and
         all(char in "0123456789abcdef" for char in value)
@@ -1158,8 +1164,14 @@ def _validate_probe_payload(name, payload):
                    "started_at_ns"},
         "observer-ready": {"launch_sha256", "sample_count", "first_sample_ns"},
         "running": {"launch_sha256", "input_sha256", "begin_received_at_ns"},
-        "stopped": {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
-                    "output_sha256", "output_bytes", "stderr_bytes", "stderr_diagnostic"},
+        "stopped": (
+            {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
+             "output_sha256", "output_bytes", "stderr_bytes", "stderr_diagnostic"}
+            if phase == "prepare" else
+            {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
+             "output_sha256", "output_bytes", "stderr_sha256", "stderr_bytes",
+             "stderr_diagnostic"}
+        ),
         "controller": {"fixture_plan_sha256", "launch_sha256", "stopped_sha256",
                        "observation_sha256", "accepted", "failure_code"},
         "cleanup": {"controller_sha256", "cleanup_observation_sha256",
@@ -1173,6 +1185,9 @@ def _validate_probe_payload(name, payload):
             "cleanup_observation_sha256", "argv_sha256"):
         if key in payload and not digest(payload[key]):
             raise ProtocolError("probe record digest is invalid", "probe_failed")
+    if ("stderr_sha256" in payload and payload["stderr_sha256"] is not None and
+            not digest(payload["stderr_sha256"])):
+        raise ProtocolError("probe stderr digest is invalid", "probe_failed")
     if name == "fixtures":
         if (payload["phase"] not in ("prepare", "qualification") or
                 payload["mode"] not in ("provider", "check") or
@@ -1223,6 +1238,14 @@ def _validate_probe_payload(name, payload):
                     "invalid", "qualification_flood",
                 )):
             raise ProtocolError("probe stopped record is invalid", "probe_failed")
+        if phase == "qualification" and (
+                (payload["stderr_diagnostic"] in ("empty", "qualification_flood")) !=
+                (payload["stderr_sha256"] is not None) or
+                (payload["stderr_diagnostic"] == "empty" and payload["stderr_bytes"] != 0) or
+                (payload["stderr_diagnostic"] == "qualification_flood" and
+                 payload["stderr_bytes"] == 0)):
+            raise ProtocolError("stderr raw evidence does not match its diagnostic",
+                                "probe_failed")
     elif name == "controller":
         if (type(payload["accepted"]) is not bool or
                 (payload["failure_code"] is not None and
@@ -1407,11 +1430,13 @@ def _wait_probe_record(probe_fd: int, name: str, deadline_ns: int):
         time.sleep(min(0.02, remaining / 1_000_000_000))
 
 
-def _read_probe_output(probe_fd: int, invocation_id: str) -> bytes:
+def _read_probe_output(probe_fd: int, invocation_id: str, *,
+                       suffix: str = ".output.bin") -> bytes:
     if (type(invocation_id) is not str or len(invocation_id) != 8 or
-            any(char not in "0123456789abcdef" for char in invocation_id)):
+            any(char not in "0123456789abcdef" for char in invocation_id) or
+            suffix not in (".output.bin", ".stderr.bin")):
         raise ProtocolError("invalid probe output reference", "probe_failed")
-    name = invocation_id + ".output.bin"
+    name = invocation_id + suffix
     fd = None
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW |
@@ -2766,8 +2791,9 @@ def _controller_run_probe_invocation(
             stopped_payload = _probe_record_payload(
                 stopped_record, run_id=context["run_id"], nonce=context["nonce"],
                 request_sha256=context["request_sha256"], invocation_id=invocation_id,
+                schema_version=2 if phase == "qualification" else 1,
             )
-            _validate_probe_payload("stopped", stopped_payload)
+            _validate_probe_payload("stopped", stopped_payload, phase=phase)
             stopped = stopped_payload
             if len(samples) > observer_payload["sample_count"]:
                 break
@@ -2788,9 +2814,18 @@ def _controller_run_probe_invocation(
             raise ProtocolError("controller observation exceeded bounds", "frame_limit")
         time.sleep(0.005)
     output_raw = _read_probe_output(probe_fd, invocation_id)
+    stderr_raw = b""
+    if phase == "qualification":
+        if stopped["stderr_sha256"] is None:
+            raise ProtocolError("qualification stderr evidence is absent", "probe_failed")
+        stderr_raw = _read_probe_output(
+            probe_fd, invocation_id, suffix=".stderr.bin")
+        if (len(stderr_raw) != stopped["stderr_bytes"] or
+                hashlib.sha256(stderr_raw).hexdigest() != stopped["stderr_sha256"]):
+            raise ProtocolError("qualification stderr evidence changed",
+                                "identity_mismatch")
     if (stopped["launch_sha256"] != hashlib.sha256(launch_raw).hexdigest() or
-            stopped["child_returncode"] != 0 or
-            stopped["stderr_bytes"] != 0 or
+            stopped["child_returncode"] != 0 or stopped["stderr_bytes"] != 0 or
             stopped["stderr_diagnostic"] != "empty" or
             stopped["pipe_drain_complete"] is not True or
             stopped["output_bytes"] != len(output_raw) or
@@ -2799,7 +2834,7 @@ def _controller_run_probe_invocation(
                             "input_binding_mismatch")
     try:
         host_supervisor.validate_probe_transcript(
-            output_raw, b"", stopped["child_returncode"], input_raw,
+            output_raw, stderr_raw, stopped["child_returncode"], input_raw,
             invocation_id, expected_rows, control_session=control_session,
             fixture_id=fixture_id, network_loopback_ports=network_ports,
             layout_identities=layout_identities,
