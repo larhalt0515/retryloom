@@ -9,7 +9,10 @@ import base64
 import binascii
 import errno
 import hashlib
+import os
 import signal
+import stat
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -2319,6 +2322,569 @@ def verify_native_metadata_transition(
     changed = after_acl != before_acl or after_xattrs != before_xattrs
     if changed != positive or (positive and result != "allowed"):
         raise _native_failure("probe_failed", "native metadata setter result disagrees with observation")
+
+
+# --------------------------------------------------------------------------
+# Phase-2 C/S evidence producers (A5 §1.2, A6 §3.1, §4.2–4.4).
+#
+# Shared pure producers: C and S each call them in their own process on their
+# own descriptors, so a record never copies another actor's observation. They
+# grant no dispatch authority; catalog preflight still rejects every
+# qualification run while any required producer, recipe or closure is missing.
+
+STOP_DRAIN_NS = 2_000_000_000
+QUALIFICATION_INPUT_LIMIT = 65_536
+QUALIFICATION_CONTENT_LIMIT = 256
+_LAUNCH_AUDIT_LIMIT = 128
+_SNAPSHOT_OBSERVERS = ("controller", "supervisor")
+_SNAPSHOT_MOMENTS = ("before", "after", "cleanup")
+
+
+def stop_drain_deadline_ns(trigger_at_ns: int, *bounds: int) -> int:
+    """One stop+drain budget: trigger + 2 s, never past any outer deadline."""
+    if (type(trigger_at_ns) is not int or not 0 <= trigger_at_ns <= host_protocol.MAX_U64 or
+            not bounds or any(type(bound) is not int or bound < 0 for bound in bounds)):
+        raise _native_failure("probe_failed", "invalid stop/drain budget")
+    return min(trigger_at_ns + STOP_DRAIN_NS, *bounds)
+
+
+def blob_ref(raw: bytes, limit: int) -> dict:
+    """BlobRef of bytes actually received; empty bytes are a real zero-length record."""
+    if type(raw) is not bytes or type(limit) is not int or not 0 <= len(raw) <= limit:
+        raise _native_failure("probe_failed", "raw evidence exceeds its limit")
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+
+def _identity_wire(value: object) -> dict:
+    if isinstance(value, Mapping):
+        candidate = dict(value)
+    else:
+        try:
+            candidate = {"pid": value.pid, "ppid": value.ppid, "pgid": value.pgid,
+                         "started_at": list(value.started_at)}
+        except (AttributeError, TypeError):
+            raise _native_failure("probe_failed", "invalid process identity") from None
+    try:
+        host_protocol._decode_process_identity(candidate)
+    except host_protocol.ProtocolError:
+        raise _native_failure("probe_failed", "invalid process identity") from None
+    return {"pid": candidate["pid"], "ppid": candidate["ppid"], "pgid": candidate["pgid"],
+            "started_at": list(candidate["started_at"])}
+
+
+class LaunchAuditRecorder:
+    """One actor's own spawn attempts for one invocation, sealed exactly once.
+
+    Each attempt is fixed (ordinal, time, argv hash) before the spawn and gets
+    its result/identity after it; spawn_failed entries are kept. After the
+    fault latch or the seal no attempt is accepted, and any such attempt keeps
+    the audit from ever being sealed in success form.
+    """
+
+    __slots__ = ("role", "_entries", "_pending", "_identities", "_fault_at_ns",
+                 "_sealed", "_refused")
+
+    def __init__(self, role: str):
+        if role not in ("probe", "observer"):
+            raise _native_failure("probe_failed", "invalid launch audit role")
+        self.role = role
+        self._entries: list[dict] = []
+        self._pending: int | None = None
+        self._identities: set[tuple] = set()
+        self._fault_at_ns: int | None = None
+        self._sealed: dict | None = None
+        self._refused = 0
+
+    @property
+    def refused_attempts(self) -> int:
+        return self._refused
+
+    def attempt(self, argv_sha256: str) -> int:
+        if self._sealed is not None or self._fault_at_ns is not None:
+            self._refused += 1
+            raise _native_failure("probe_failed", "spawn attempt after audit seal or fault")
+        if (self._pending is not None or len(self._entries) >= _LAUNCH_AUDIT_LIMIT or
+                not _valid_digest(argv_sha256)):
+            raise _native_failure("probe_failed", "invalid launch audit attempt")
+        attempted_at_ns = time.monotonic_ns()
+        if self._entries and attempted_at_ns < self._entries[-1]["attempted_at_ns"]:
+            raise _native_failure("probe_failed", "launch audit clock moved backwards")
+        ordinal = len(self._entries)
+        self._entries.append({
+            "ordinal": ordinal, "role": self.role, "attempted_at_ns": attempted_at_ns,
+            "result": None, "identity": None, "argv_sha256": argv_sha256,
+        })
+        self._pending = ordinal
+        return ordinal
+
+    def _resolve(self, ordinal: int) -> dict:
+        if type(ordinal) is not int or ordinal != self._pending:
+            raise _native_failure("probe_failed", "launch audit result has no pending attempt")
+        self._pending = None
+        return self._entries[ordinal]
+
+    def spawned(self, ordinal: int, identity: object) -> None:
+        wire = _identity_wire(identity)
+        key = (wire["pid"], tuple(wire["started_at"]))
+        if key in self._identities:
+            # The attempt stays unresolved, so this audit can never be sealed.
+            raise _native_failure("identity_mismatch", "launch audit identity reused")
+        entry = self._resolve(ordinal)
+        self._identities.add(key)
+        entry["result"], entry["identity"] = "spawned", wire
+
+    def spawn_failed(self, ordinal: int) -> None:
+        self._resolve(ordinal)["result"] = "spawn_failed"
+
+    def latch_fault(self, fault_at_ns: int) -> None:
+        """Latch this actor's own fault observation; it orders after every attempt."""
+        if (self._fault_at_ns is not None or self._sealed is not None or
+                self._pending is not None or
+                type(fault_at_ns) is not int or not 0 <= fault_at_ns <= host_protocol.MAX_U64 or
+                (self._entries and fault_at_ns < self._entries[-1]["attempted_at_ns"]) or
+                fault_at_ns > time.monotonic_ns()):
+            raise _native_failure("probe_failed", "invalid launch audit fault latch")
+        self._fault_at_ns = fault_at_ns
+
+    def seal(self) -> dict:
+        """Seal once; later spawns are refused. Returns the LaunchAudit value."""
+        if self._sealed is not None or self._pending is not None or self._refused:
+            raise _native_failure("probe_failed", "launch audit cannot be sealed")
+        sealed_at_ns = time.monotonic_ns()
+        if self._entries and sealed_at_ns < self._entries[-1]["attempted_at_ns"]:
+            raise _native_failure("probe_failed", "launch audit clock moved backwards")
+        self._sealed = {"entries": self._entries, "fault_at_ns": self._fault_at_ns,
+                        "sealed_at_ns": sealed_at_ns}
+        return self.audit()
+
+    def audit(self) -> dict:
+        """A detached copy of the sealed LaunchAudit value."""
+        if self._sealed is None:
+            raise _native_failure("probe_failed", "launch audit is not sealed")
+        return {
+            "entries": [{**entry, "identity": None if entry["identity"] is None else {
+                **entry["identity"], "started_at": list(entry["identity"]["started_at"])}}
+                for entry in self._sealed["entries"]],
+            "fault_at_ns": self._sealed["fault_at_ns"],
+            "sealed_at_ns": self._sealed["sealed_at_ns"],
+        }
+
+
+class LaunchAuditLedger:
+    """Per-actor invocation_id latch: a sealed ID can never be dispatched again."""
+
+    __slots__ = ("role", "_used")
+
+    def __init__(self, role: str):
+        if role not in ("probe", "observer"):
+            raise _native_failure("probe_failed", "invalid launch audit role")
+        self.role = role
+        self._used: set[str] = set()
+
+    def open(self, invocation_id: str) -> LaunchAuditRecorder:
+        # The reserved observer-control ID belongs only to C's observer audit
+        # (A6 §1.4); a probe audit never accepts it.
+        if (type(invocation_id) is not str or
+                (not (invocation_id == "observer-control" and self.role == "observer") and
+                 (len(invocation_id) != 8 or
+                  any(char not in "0123456789abcdef" for char in invocation_id)))):
+            raise _native_failure("probe_failed", "invalid launch audit invocation")
+        if invocation_id in self._used:
+            raise _native_failure("probe_failed", "invocation was already dispatched")
+        self._used.add(invocation_id)
+        return LaunchAuditRecorder(self.role)
+
+
+def _evidence_binding(binding: object) -> dict:
+    if (not isinstance(binding, Mapping) or
+            set(binding) != {"run_id", "nonce", "request_sha256", "invocation_id"}):
+        raise _native_failure("probe_failed", "invalid evidence session binding")
+    value = dict(binding)
+    for name, length in (("run_id", 32), ("nonce", 64), ("request_sha256", 64)):
+        item = value[name]
+        if (type(item) is not str or len(item) != length or
+                any(char not in "0123456789abcdef" for char in item)):
+            raise _native_failure("probe_failed", "invalid evidence session binding")
+    item = value["invocation_id"]
+    if (type(item) is not str or len(item) != 8 or
+            any(char not in "0123456789abcdef" for char in item)):
+        raise _native_failure("probe_failed", "invalid evidence invocation binding")
+    return value
+
+
+def _evidence_hfile(value: dict) -> tuple[bytes, str]:
+    try:
+        raw = host_protocol.canonical_bytes(value) + b"\n"
+    except host_protocol.ProtocolError:
+        raise _native_failure("probe_failed", "evidence record encoding invalid") from None
+    if len(raw) > 65_536:
+        raise _native_failure("probe_failed", "evidence record exceeds its size limit")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def build_stop_snapshot_evidence(
+    *, binding: Mapping[str, str], stop: Mapping[str, object], members: Sequence[object],
+) -> tuple[bytes, str]:
+    """S StopSnapshotEvidence v1 from the identities actually passed to stop.
+
+    The record is only produced when Hobj([members]) recomputes Stop.snapshot_sha256.
+    """
+    record = {
+        "schema_version": 1, "contract_id": _STOP_SNAPSHOT_CONTRACT_ID,
+        **_evidence_binding(binding), "observer": "supervisor",
+        "pgid": stop.get("pgid") if isinstance(stop, Mapping) else None,
+        "members": [_identity_wire(item) for item in members],
+    }
+    validate_stop_snapshot_evidence(record, stop=stop, expected={
+        name: record[name] for name in (
+            "run_id", "nonce", "request_sha256", "invocation_id", "observer")})
+    return _evidence_hfile(record)
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSnapshotEvidence:
+    """One actor's own snapshot of one target with every leaf Hfile it needs."""
+    target_snapshot: Mapping[str, object]
+    metadata: Mapping[str, bytes]
+    native: Mapping[str, bytes]
+    auxiliary: Mapping[str, bytes]
+    raw_contents: Mapping[str, bytes]
+
+
+def _snapshot_path(value: object) -> bool:
+    if type(value) is not str or not value.startswith("/") or not value.isprintable():
+        return False
+    try:
+        encoded = value.encode("utf-8", "strict")
+    except UnicodeError:
+        return False
+    parts = value[1:].split("/")
+    return (1 <= len(encoded) <= 4096 and len(parts) >= 2 and
+            all(part not in ("", ".", "..") for part in parts))
+
+
+def _stable_stat(info) -> tuple:
+    try:
+        flags = info.st_flags
+    except AttributeError:
+        raise _native_failure("contract_unsupported", "file flags are unavailable") from None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns, flags)
+
+
+def _observe_native_position(api, path: str, *, required: bool, expected: object):
+    """Return (observed, node metadata, native fields, entries_b64, content) of one path."""
+    parent_path, name = os.path.dirname(path), os.path.basename(path)
+    directory_flags = (os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                       getattr(os, "O_CLOEXEC", 0))
+    if os.path.realpath(parent_path) != parent_path:
+        raise _native_failure("identity_mismatch", "snapshot ancestor is not canonical")
+    parent_fd = fd = None
+    try:
+        parent_fd = os.open(parent_path, directory_flags)
+        parent_info = os.fstat(parent_fd)
+        parent_path_info = os.stat(parent_path, follow_symlinks=False)
+        if ((parent_info.st_dev, parent_info.st_ino) !=
+                (parent_path_info.st_dev, parent_path_info.st_ino)):
+            raise _native_failure("identity_mismatch", "snapshot parent changed")
+        try:
+            entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if required:
+                raise _native_failure("probe_failed", "snapshot parent position is absent")
+            if expected is not None:
+                raise _native_failure("probe_failed", "fixture content has no file position")
+            absent = {"kind": "absent", "identity": None, "bytes_sha256": None}
+            return absent, {
+                "observed": absent, "nlink": None, "size": None, "mtime_ns": None,
+                "ctime_ns": None, "acl_sha256": None, "xattrs_sha256": None,
+                "entries_sha256": None,
+            }, None, None, None
+        if stat.S_ISDIR(entry.st_mode):
+            kind, flags = "directory", directory_flags
+        elif stat.S_ISREG(entry.st_mode):
+            kind = "file"
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        else:
+            raise _native_failure("probe_failed", "snapshot entry type is unsupported")
+        if (kind == "file") != (expected is not None):
+            raise _native_failure(
+                "probe_failed", "file content is not a pre-determined non-secret fixture")
+        fd = os.open(name, flags, dir_fd=parent_fd)
+        first = os.fstat(fd)
+        stable = _stable_stat(first)
+        if stable != _stable_stat(entry):
+            raise _native_failure("identity_mismatch", "snapshot entry changed while opening")
+        entries_b64 = content = None
+        if kind == "file":
+            if (type(expected) is not bytes or len(expected) > QUALIFICATION_CONTENT_LIMIT or
+                    first.st_nlink != 1 or first.st_size != len(expected)):
+                raise _native_failure("probe_failed", "snapshot file differs from its fixture")
+            content = os.read(fd, QUALIFICATION_CONTENT_LIMIT + 1)
+            if content != expected:
+                raise _native_failure("probe_failed", "snapshot file differs from its fixture")
+        else:
+            names = sorted(os.fsencode(item) for item in os.listdir(fd))
+            entries_b64 = [base64.b64encode(item).decode("ascii") for item in names]
+        acl = _read_acl_external(api, fd)
+        names = _list_xattr_names(api, fd)
+        xattr_names, xattr_values = _read_fixed_xattrs(
+            api, fd, expect_probe_value=names == (XATTR_NAME,))
+        if (_stable_stat(os.fstat(fd)) != stable or
+                _stable_stat(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != stable or
+                _read_acl_external(api, fd) != acl or _list_xattr_names(api, fd) != xattr_names):
+            raise _native_failure("identity_mismatch", "snapshot entry changed while observed")
+    except FileNotFoundError:
+        if parent_fd is None:
+            raise _native_failure("probe_failed", "snapshot parent is absent") from None
+        raise _native_failure("identity_mismatch", "snapshot entry vanished") from None
+    except OSError as error:
+        failure = _native_failure("probe_failed", "snapshot entry is unavailable")
+        failure.native_errno = error.errno
+        raise failure from None
+    finally:
+        for item in (fd, parent_fd):
+            if item is not None:
+                os.close(item)
+    observed = {
+        "kind": kind,
+        "identity": {"device": first.st_dev, "inode": first.st_ino, "owner": first.st_uid,
+                     "group": first.st_gid, "mode": stat.S_IMODE(first.st_mode)},
+        "bytes_sha256": None if content is None else hashlib.sha256(content).hexdigest(),
+    }
+    metadata = {
+        "observed": observed, "nlink": first.st_nlink, "size": first.st_size,
+        "mtime_ns": first.st_mtime_ns, "ctime_ns": first.st_ctime_ns,
+        "acl_sha256": hashlib.sha256(acl).hexdigest(),
+        "xattrs_sha256": xattrs_sha256(xattr_names, xattr_values),
+        "entries_sha256": (None if entries_b64 is None
+                           else host_protocol.canonical_sha256(entries_b64)),
+    }
+    native = {
+        "file_flags": stable[-1], "acl_external_b64": base64.b64encode(acl).decode("ascii"),
+        "xattrs": [{"name_b64": base64.b64encode(item).decode("ascii"),
+                    "value_b64": base64.b64encode(value).decode("ascii")}
+                   for item, value in zip(xattr_names, xattr_values)],
+    }
+    return observed, metadata, native, entries_b64, content
+
+
+def observe_native_target_snapshot(
+    target: Mapping[str, object], *, binding: Mapping[str, str], observer: str,
+    moment: str, expected_contents: Mapping[str, bytes], api=None,
+) -> NativeSnapshotEvidence:
+    """Independent A3 snapshot of one target by the calling actor (C or S).
+
+    Every present position gets a MetadataRecord v2 node and a 1:1
+    NativeMetadataRecord v1 from the fixed Darwin ABI; a NULL ACL (including
+    NULL+ENOENT) or an unknown xattr fails closed and is never read as A0/X0.
+    Directories get DirectoryEntriesEvidence and files SnapshotContentEvidence,
+    the latter only for the non-secret fixture bytes in `expected_contents`
+    (keyed by position). A network target (path=null) gets the null snapshot.
+    """
+    session = _evidence_binding(binding)
+    if (not isinstance(target, Mapping) or observer not in _SNAPSHOT_OBSERVERS or
+            moment not in _SNAPSHOT_MOMENTS or not isinstance(expected_contents, Mapping) or
+            not set(expected_contents) <= set(_POSITIONS) or
+            type(target.get("target_id")) is not str or not target["target_id"] or
+            len(target["target_id"]) > 128):
+        raise _native_failure("probe_failed", "invalid native snapshot request")
+    target_id, path, peer = target["target_id"], target.get("path"), target.get("peer_path")
+    if path is None:
+        if peer is not None or expected_contents:
+            raise _native_failure("probe_failed", "network target has no filesystem snapshot")
+        return NativeSnapshotEvidence(MappingProxyType({
+            "target_id": target_id, "node": None, "parent": None, "peer": None,
+            "peer_parent": None, "metadata_sha256": None,
+        }), *(MappingProxyType({}) for _ in range(4)))
+    if (not _snapshot_path(path) or (peer is not None and not _snapshot_path(peer)) or
+            not _snapshot_path(os.path.dirname(path)) or
+            (peer is not None and not _snapshot_path(os.path.dirname(peer)))):
+        raise _native_failure("layout_invalid", "native snapshot path is not canonical")
+    if peer is None and set(expected_contents) & {"peer", "peer_parent"}:
+        raise _native_failure("probe_failed", "fixture content has no peer position")
+    api = load_native_api() if api is None else api
+    paths = {"node": path, "parent": os.path.dirname(path)}
+    if peer is not None:
+        paths.update(peer=peer, peer_parent=os.path.dirname(peer))
+    snapshot = {"target_id": target_id, "node": None, "parent": None, "peer": None,
+                "peer_parent": None, "metadata_sha256": None}
+    nodes, native_refs, native, auxiliary, raw_contents = [], [], {}, {}, {}
+    leaves = []
+    for position in _POSITIONS:
+        if position not in paths:
+            continue
+        observed, node, fields, entries_b64, content = _observe_native_position(
+            api, paths[position], required=position in ("parent", "peer_parent"),
+            expected=expected_contents.get(position))
+        snapshot[position] = observed
+        nodes.append({"position": position, **node})
+        if fields is None:
+            native_refs.append(None)
+            continue
+        raw, digest = serialize_native_metadata_record({
+            "schema_version": 1, "contract_id": NATIVE_CONTRACT_ID,
+            "invocation_id": session["invocation_id"], "target_id": target_id,
+            "observer": observer, "moment": moment, "position": position,
+            "observed": observed, **fields,
+        })
+        if digest in native:
+            raise _native_failure("probe_failed", "duplicate native metadata record")
+        native[digest] = raw
+        native_refs.append(digest)
+        leaves.append((position, entries_b64, content))
+    metadata_value = {"schema_version": 2, "target_id": target_id, "nodes": nodes,
+                      "native_metadata_sha256": native_refs}
+    metadata_raw, metadata_digest = serialize_metadata_record(metadata_value)
+    snapshot["metadata_sha256"] = metadata_digest
+    expected_slots = {}
+    for position, entries_b64, content in leaves:
+        header = {**session, "target_id": target_id, "observer": observer,
+                  "moment": moment, "position": position,
+                  "metadata_sha256": metadata_digest}
+        if content is None:
+            record = {"schema_version": 1,
+                      "contract_id": "qualification_directory_entries_v1",
+                      **header, "entries_b64": entries_b64}
+        else:
+            record = {"schema_version": 1, "contract_id": "qualification_snapshot_content_v1",
+                      **header, "content": blob_ref(content, QUALIFICATION_CONTENT_LIMIT)}
+            raw_contents[record["content"]["sha256"]] = content
+            expected_slots[(target_id, moment, position)] = content
+        raw, digest = _evidence_hfile(record)
+        auxiliary[digest] = raw
+    resolve_native_metadata_records(metadata_value, dict(native),
+                                    invocation_id=session["invocation_id"],
+                                    observer=observer, moment=moment)
+    validate_snapshot_auxiliary(
+        sorted(auxiliary), dict(auxiliary), snapshots=[(moment, metadata_value)],
+        run_id=session["run_id"], nonce=session["nonce"],
+        request_sha256=session["request_sha256"], invocation_id=session["invocation_id"],
+        observer=observer, moments=(moment,), raw_contents=dict(raw_contents),
+        expected_contents=expected_slots)
+    return NativeSnapshotEvidence(
+        MappingProxyType(snapshot), MappingProxyType({metadata_digest: metadata_raw}),
+        MappingProxyType(native), MappingProxyType(auxiliary),
+        MappingProxyType(raw_contents))
+
+
+def _snapshot_list(value: object) -> list:
+    if (type(value) not in (list, tuple) or len(value) > 128 or
+            any(not isinstance(item, Mapping) for item in value)):
+        raise _native_failure("probe_failed", "invalid target snapshot list")
+    ids = [item.get("target_id") for item in value]
+    if len(ids) != len(set(ids)):
+        raise _native_failure("probe_failed", "duplicate target snapshot")
+    return [dict(item) for item in value]
+
+
+def _auxiliary_refs(value: object) -> list:
+    refs = list(value) if type(value) in (list, tuple, set, frozenset) else None
+    if (refs is None or len(refs) > 1024 or any(not _valid_digest(item) for item in refs) or
+            len(set(refs)) != len(refs)):
+        raise _native_failure("probe_failed", "invalid snapshot auxiliary list")
+    return sorted(refs)
+
+
+def _digest_refs(value: object, maximum: int) -> list:
+    if (type(value) not in (list, tuple) or len(value) > maximum or
+            any(not _valid_digest(item) for item in value) or len(set(value)) != len(value)):
+        raise _native_failure("probe_failed", "invalid evidence reference list")
+    return list(value)
+
+
+def launch_audit_timeline_ok(audit: Mapping, *, trigger_at_ns: int | None,
+                             stop_started_at_ns: int, drain_finished_at_ns: int) -> bool:
+    """A5/A6 ordering of one actor's audit against its own stop timeline.
+
+    Every attempt precedes the stop latch, the fault latch is the actor's own
+    trigger observation (null exactly when there was no trigger), and the
+    audit is sealed only after the drain finished.
+    """
+    try:
+        entries = audit["entries"]
+        fault_at_ns, sealed_at_ns = audit["fault_at_ns"], audit["sealed_at_ns"]
+        attempts = [entry["attempted_at_ns"] for entry in entries]
+    except (KeyError, TypeError):
+        return False
+    if (any(type(item) is not int for item in attempts) or type(sealed_at_ns) is not int or
+            fault_at_ns != trigger_at_ns or
+            (fault_at_ns is not None and type(fault_at_ns) is not int)):
+        return False
+    bound = stop_started_at_ns if fault_at_ns is None else min(fault_at_ns, stop_started_at_ns)
+    return all(item <= bound for item in attempts) and sealed_at_ns >= drain_finished_at_ns
+
+
+def build_supervisor_invocation_evidence(
+    *, binding: Mapping[str, str], input_raw: bytes, stdout_raw: bytes, stderr_raw: bytes,
+    stderr_limit: int, before: Sequence[Mapping], after: Sequence[Mapping],
+    process_snapshots: Sequence[Mapping], launch_audit: Mapping, socket_records: Sequence[str],
+    cause: str | None, trigger_at_ns: int | None, stop_started_at_ns: int,
+    stop_finished_at_ns: int, drain_finished_at_ns: int, snapshot_auxiliary: object,
+    stop_snapshot_sha256: str, group_ready_sha256: str | None,
+) -> tuple[bytes, str]:
+    """S SupervisorInvocationEvidence v2 Hfile; BlobRefs come from the received bytes."""
+    times = (stop_started_at_ns, stop_finished_at_ns, drain_finished_at_ns)
+    if (any(type(item) is not int or not 0 <= item <= host_protocol.MAX_U64 for item in times) or
+            tuple(sorted(times)) != times or
+            (trigger_at_ns is not None and
+             (type(trigger_at_ns) is not int or not 0 <= trigger_at_ns <= times[0])) or
+            (cause is not None and cause not in host_protocol.FAILURE_CODES) or
+            not isinstance(launch_audit, Mapping) or
+            not _valid_digest(stop_snapshot_sha256) or
+            (group_ready_sha256 is not None and not _valid_digest(group_ready_sha256)) or
+            type(process_snapshots) not in (list, tuple) or len(process_snapshots) > 128 or
+            type(stderr_limit) is not int):
+        raise _native_failure("probe_failed", "invalid supervisor invocation evidence")
+    if launch_audit.get("entries") and any(
+            entry.get("role") != "probe" for entry in launch_audit["entries"]):
+        raise _native_failure("probe_failed", "supervisor audit records only probe spawns")
+    if not launch_audit_timeline_ok(
+            launch_audit, trigger_at_ns=trigger_at_ns, stop_started_at_ns=times[0],
+            drain_finished_at_ns=times[2]):
+        raise _native_failure("probe_failed", "launch audit is not ordered with the stop")
+    return _evidence_hfile({
+        "schema_version": 2, "contract_id": "qualification_private_evidence_v1",
+        **_evidence_binding(binding),
+        "input": blob_ref(input_raw, QUALIFICATION_INPUT_LIMIT),
+        "stdout": blob_ref(stdout_raw, host_protocol.MAX_OUTPUT),
+        "stderr": blob_ref(stderr_raw, stderr_limit),
+        "before": _snapshot_list(before), "after": _snapshot_list(after),
+        "process_snapshots": [dict(item) for item in process_snapshots],
+        "launch_audit": dict(launch_audit),
+        "socket_records": _digest_refs(socket_records, 128),
+        "cause": cause, "trigger_at_ns": trigger_at_ns,
+        "stop_started_at_ns": stop_started_at_ns,
+        "stop_finished_at_ns": stop_finished_at_ns,
+        "drain_finished_at_ns": drain_finished_at_ns,
+        "snapshot_auxiliary_sha256": _auxiliary_refs(snapshot_auxiliary),
+        "stop_snapshot_sha256": stop_snapshot_sha256,
+        "group_ready_sha256": group_ready_sha256,
+    })
+
+
+def build_supervisor_cleanup_evidence(
+    *, binding: Mapping[str, str], cleanup_sha256: str, observed_at_ns: int,
+    after: Sequence[Mapping], socket_records: Sequence[str], process_snapshot: Mapping,
+    layout_identity_sha256: str, snapshot_auxiliary: object,
+) -> tuple[bytes, str]:
+    """S SupervisorCleanupEvidence v2 Hfile from S's own cleanup observations."""
+    if (not _valid_digest(cleanup_sha256) or not _valid_digest(layout_identity_sha256) or
+            type(observed_at_ns) is not int or
+            not 0 <= observed_at_ns <= host_protocol.MAX_U64 or
+            not isinstance(process_snapshot, Mapping) or
+            type(process_snapshot.get("observed_at_ns")) is not int or
+            process_snapshot["observed_at_ns"] > observed_at_ns or
+            process_snapshot.get("complete") is not True):
+        raise _native_failure("probe_failed", "invalid supervisor cleanup evidence")
+    return _evidence_hfile({
+        "schema_version": 2, **_evidence_binding(binding),
+        "cleanup_sha256": cleanup_sha256, "observed_at_ns": observed_at_ns,
+        "after": _snapshot_list(after), "socket_records": _digest_refs(socket_records, 128),
+        "process_snapshot": dict(process_snapshot),
+        "layout_identity_sha256": layout_identity_sha256,
+        "snapshot_auxiliary_sha256": _auxiliary_refs(snapshot_auxiliary),
+    })
 
 
 PROBE_CHILD_PROGRAM_V1 = r'''import base64 as b64,ctypes as ct,errno as erx,hashlib as sha,json,os,platform,sys,time

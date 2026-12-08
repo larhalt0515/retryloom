@@ -598,6 +598,8 @@ def validate_launch_audit(value: object, *, role: str) -> dict:
                 not _digest(entry["argv_sha256"])):
             _fail("invalid launch audit entry")
         previous = entry["attempted_at_ns"]
+        if value["fault_at_ns"] is not None and previous > value["fault_at_ns"]:
+            _fail("launch audit attempt follows the fault latch")
         if entry["identity"] is not None:
             try:
                 identity = host_protocol._decode_process_identity(entry["identity"])
@@ -607,6 +609,8 @@ def validate_launch_audit(value: object, *, role: str) -> dict:
             if key in identities:
                 _fail("duplicate launch audit identity")
             identities.add(key)
+    if value["fault_at_ns"] is not None and value["fault_at_ns"] > value["sealed_at_ns"]:
+        _fail("launch audit fault latch follows its seal")
     return value
 
 
@@ -706,6 +710,27 @@ def validate_qualification_invocation_record(
     return value
 
 
+def build_qualification_invocation_record(
+    fields: Mapping[str, object], context: Mapping[str, object] = MappingProxyType({}),
+) -> tuple[bytes, str]:
+    """C QualificationInvocationRecord v2 Hfile, written once after cleanup.
+
+    C socket records stay in catalog order as given; snapshot auxiliary Hfiles
+    are stored ascending and unique. The record is strictly re-validated.
+    """
+    if not isinstance(fields, Mapping) or "schema_version" in fields:
+        _fail("invalid qualification invocation record fields")
+    value = {"schema_version": 2, **fields}
+    auxiliary = value.get("snapshot_auxiliary_sha256")
+    if type(auxiliary) in (list, tuple):
+        if len(set(auxiliary)) != len(auxiliary):
+            _fail("invalid snapshot auxiliary list")
+        value["snapshot_auxiliary_sha256"] = sorted(auxiliary)
+    validate_qualification_invocation_record(value, context)
+    raw = host_protocol.canonical_bytes(value) + b"\n"
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
 _SUPERVISOR_INVOCATION_FIELDS = frozenset({
     "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
     "invocation_id", "input", "stdout", "stderr", "before", "after",
@@ -752,6 +777,10 @@ def validate_supervisor_invocation_evidence(
     if (any(not _u64(item) for item in times) or tuple(sorted(times)) != times or
             (trigger is not None and (not _u64(trigger) or trigger > times[0]))):
         _fail("supervisor stop timeline is invalid")
+    if not host_probe.launch_audit_timeline_ok(
+            value["launch_audit"], trigger_at_ns=trigger, stop_started_at_ns=times[0],
+            drain_finished_at_ns=times[2]):
+        _fail("supervisor launch audit is not ordered with its stop timeline")
     _auxiliary_list(value["snapshot_auxiliary_sha256"])
     group = value["group_ready_sha256"]
     if not _digest(value["stop_snapshot_sha256"]) or (group is not None and not _digest(group)):
@@ -908,11 +937,9 @@ def _envelope(name: str, version: int):
             value, run_id=context["run_id"], nonce=context["nonce"],
             request_sha256=context["request_sha256"],
             invocation_id=context["invocation"][0], schema_version=version)
-        if name == "stopped":
-            if "evidence_sha256" not in payload or not _digest(payload["evidence_sha256"]):
-                _fail("stopped v2 lacks its supervisor evidence reference")
-            payload = {key: item for key, item in payload.items()
-                       if key != "evidence_sha256"}
+        if name == "stopped" and ("evidence_sha256" not in payload or
+                                  not _digest(payload["evidence_sha256"])):
+            _fail("stopped v2 lacks its supervisor evidence reference")
         host_boundary._validate_probe_payload(name, payload, phase="qualification")
         if name == "fixtures":
             _target_snapshots(payload["before"], "fixtures")

@@ -233,7 +233,15 @@ def _controller_process_snapshot(pgid, *, complete_group=False):
     }, members
 
 
-def _run_controller_observer_sample(deployment, control_session, pgid, members):
+def _run_controller_observer_sample(deployment, control_session, pgid, members, *,
+                                    audit=None, evidence=None):
+    """One bounded pinned-lsof sample of `pgid`.
+
+    With `audit` (C's LaunchAuditRecorder) the observer attempt is fixed before
+    Popen and its identity after it; a failed Popen stays recorded as
+    spawn_failed. With `evidence` (a dict) the raw stdout/stderr, observer
+    identity and argv/tool digests are returned for ObserverSampleEvidence.
+    """
     try:
         from . import host_policy
         tool = deployment.runtime_tools["socket_observer"]
@@ -260,13 +268,38 @@ def _run_controller_observer_sample(deployment, control_session, pgid, members):
     started = time.monotonic_ns()
     process = None
     stdout_data, stderr_data = bytearray(), bytearray()
+    argv_sha256 = host_protocol.canonical_sha256(list(argv))
     try:
-        process = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, cwd=control_session, env=env, shell=False,
-            close_fds=True, pass_fds=(), start_new_session=True,
-            umask=0o077, text=False, bufsize=0,
-        )
+        attempt = None if audit is None else audit.attempt(argv_sha256)
+    except host_policy.HostPolicyError:
+        raise ProtocolError("observer spawn refused after audit seal or fault",
+                            "probe_failed") from None
+    observer_identity = None
+    try:
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, cwd=control_session, env=env, shell=False,
+                close_fds=True, pass_fds=(), start_new_session=True,
+                umask=0o077, text=False, bufsize=0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            if attempt is not None:
+                audit.spawn_failed(attempt)
+            raise
+        if audit is not None or evidence is not None:
+            from . import host_supervisor
+            observer_identity = host_supervisor._process_info(
+                host_supervisor._libproc(), process.pid)
+            if observer_identity is None or observer_identity.pid != process.pid:
+                raise ProtocolError("socket observer identity is unavailable",
+                                    "probe_failed")
+            if attempt is not None:
+                try:
+                    audit.spawned(attempt, observer_identity)
+                except host_policy.HostPolicyError:
+                    raise ProtocolError("socket observer identity was reused",
+                                        "identity_mismatch") from None
         stdout_fd, stderr_fd = process.stdout.fileno(), process.stderr.fileno()
         os.set_blocking(stdout_fd, False)
         os.set_blocking(stderr_fd, False)
@@ -315,6 +348,13 @@ def _run_controller_observer_sample(deployment, control_session, pgid, members):
     pids = _validate_observer_sample(
         returncode, bytes(stdout_data), bytes(stderr_data), pgid, members,
     )
+    if evidence is not None:
+        evidence.update(
+            argv_sha256=argv_sha256, tool_sha256=tool["sha256"],
+            observer={"pid": observer_identity.pid, "ppid": observer_identity.ppid,
+                      "pgid": observer_identity.pgid,
+                      "started_at": list(observer_identity.started_at)},
+            stdout=bytes(stdout_data), stderr=bytes(stderr_data))
     return {
         "started_at_ns": started, "finished_at_ns": finished,
         "pgid": pgid, "returncode": returncode, "pids": list(pids),
@@ -997,6 +1037,7 @@ def _probe_record_name(name: str) -> bool:
     suffixes = (
         ".fixtures.json", ".launch.json", ".observer-ready.json",
         ".running.json", ".stopped.json", ".controller.json", ".cleanup.json",
+        ".supervisor-cleanup.json",
     )
     return (any(name == name[:8] + suffix for suffix in suffixes) and
             len(name) > 8 and
@@ -1369,7 +1410,7 @@ def _validate_probe_payload(name, payload, *, phase="prepare"):
             if phase == "prepare" else
             {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
              "output_sha256", "output_bytes", "stderr_sha256", "stderr_bytes",
-             "stderr_diagnostic"}
+             "stderr_diagnostic", "evidence_sha256"}
         ),
         "controller": {"fixture_plan_sha256", "launch_sha256", "stopped_sha256",
                        "observation_sha256", "accepted", "failure_code"},
@@ -1381,7 +1422,7 @@ def _validate_probe_payload(name, payload, *, phase="prepare"):
     for key in (
             "fixture_plan_sha256", "launch_sha256", "input_sha256", "output_sha256",
             "stopped_sha256", "observation_sha256", "controller_sha256",
-            "cleanup_observation_sha256", "argv_sha256"):
+            "cleanup_observation_sha256", "argv_sha256", "evidence_sha256"):
         if key in payload and not digest(payload[key]):
             raise ProtocolError("probe record digest is invalid", "probe_failed")
     if ("stderr_sha256" in payload and payload["stderr_sha256"] is not None and
@@ -1633,8 +1674,9 @@ def _read_probe_output(probe_fd: int, invocation_id: str, *,
                        suffix: str = ".output.bin") -> bytes:
     if (type(invocation_id) is not str or len(invocation_id) != 8 or
             any(char not in "0123456789abcdef" for char in invocation_id) or
-            suffix not in (".output.bin", ".stderr.bin")):
+            suffix not in (".output.bin", ".stderr.bin", ".input.bin")):
         raise ProtocolError("invalid probe output reference", "probe_failed")
+    limit = 65_536 if suffix == ".input.bin" else 1_048_576
     name = invocation_id + suffix
     fd = None
     try:
@@ -1643,7 +1685,7 @@ def _read_probe_output(probe_fd: int, invocation_id: str, *,
         before = os.fstat(fd)
         if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or
                 before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600 or
-                before.st_size > 1_048_576):
+                before.st_size > limit):
             raise ProtocolError("invalid probe output file", "identity_mismatch")
         chunks = []
         remaining = before.st_size
@@ -1669,6 +1711,126 @@ def _read_probe_output(probe_fd: int, invocation_id: str, *,
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def _verify_probe_input_raw(probe_fd: int, invocation_id: str, input_raw: bytes) -> None:
+    """C binds S's persisted `<id>.input.bin` to its own independently built input."""
+    if _read_probe_output(probe_fd, invocation_id, suffix=".input.bin") != input_raw:
+        raise ProtocolError("persisted probe input differs from C input",
+                            "input_binding_mismatch")
+
+
+def _probe_raw_directory(probe_fd: int, *, create: bool) -> int:
+    """A5 C-owned `CS/probe/raw` (0700): raw stream Hfiles, never JSON records."""
+    if type(probe_fd) is not int or probe_fd < 3 or type(create) is not bool:
+        raise ProtocolError("invalid probe raw directory", "probe_failed")
+    try:
+        if create:
+            try:
+                os.mkdir("raw", 0o700, dir_fd=probe_fd)
+                os.fsync(probe_fd)
+            except FileExistsError:
+                pass
+        fd = os.open("raw", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                     getattr(os, "O_CLOEXEC", 0), dir_fd=probe_fd)
+    except OSError:
+        raise ProtocolError("probe raw directory unavailable",
+                            "receipt_persistence_failed") from None
+    info = os.fstat(fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or
+            stat.S_IMODE(info.st_mode) != 0o700):
+        os.close(fd)
+        raise ProtocolError("invalid probe raw directory", "layout_invalid")
+    return fd
+
+
+def _read_probe_raw(probe_fd: int, digest: str, limit: int) -> bytes:
+    """Read one raw Hfile by digest with identity, size and hash checks."""
+    if (type(digest) is not str or len(digest) != 64 or
+            any(char not in "0123456789abcdef" for char in digest) or
+            type(limit) is not int or not 0 <= limit <= 1 << 20):
+        raise ProtocolError("invalid probe raw reference", "probe_failed")
+    raw_fd = _probe_raw_directory(probe_fd, create=False)
+    fd = None
+    try:
+        fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                     dir_fd=raw_fd)
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or
+                before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600 or
+                before.st_size > limit):
+            raise ProtocolError("invalid probe raw file", "identity_mismatch")
+        chunks, remaining = [], before.st_size
+        while remaining:
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                raise ProtocolError("probe raw file truncated", "identity_mismatch")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(fd)
+        if ((before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) or
+                hashlib.sha256(raw).hexdigest() != digest):
+            raise ProtocolError("probe raw file changed", "identity_mismatch")
+        return raw
+    except OSError as error:
+        failure = ProtocolError("probe raw file unavailable", "probe_failed")
+        failure.native_errno = error.errno
+        raise failure from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(raw_fd)
+
+
+def _publish_probe_raw(probe_fd: int, raw: bytes, limit: int) -> dict:
+    """Exclusive digest-named raw Hfile (identical existing bytes accepted); BlobRef."""
+    if type(raw) is not bytes or type(limit) is not int or not 0 <= len(raw) <= limit:
+        raise ProtocolError("raw evidence exceeds its bound", "frame_limit")
+    digest = hashlib.sha256(raw).hexdigest()
+    raw_fd = _probe_raw_directory(probe_fd, create=True)
+    fd = None
+    try:
+        try:
+            fd = os.open(digest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                         getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=raw_fd)
+        except FileExistsError:
+            if _read_probe_raw(probe_fd, digest, limit) != raw:
+                raise ProtocolError("probe raw digest collision", "identity_mismatch")
+            return {"sha256": digest, "bytes": len(raw)}
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ProtocolError("invalid probe raw file", "layout_invalid")
+        view = memoryview(raw)
+        while view:
+            count = os.write(fd, view)
+            if count <= 0:
+                raise OSError("short probe raw write")
+            view = view[count:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.fsync(raw_fd)
+        return {"sha256": digest, "bytes": len(raw)}
+    except OSError:
+        raise ProtocolError("probe raw persistence failed",
+                            "receipt_persistence_failed") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(raw_fd)
+
+
+def _verify_raw_blob_ref(probe_fd: int, ref: object, raw: bytes, limit: int) -> None:
+    """A BlobRef binds exactly C's bytes and the raw store holds those bytes."""
+    if (type(ref) is not dict or ref.keys() != {"sha256", "bytes"} or type(raw) is not bytes or
+            ref["bytes"] != len(raw) or ref["sha256"] != hashlib.sha256(raw).hexdigest()):
+        raise ProtocolError("raw evidence reference differs from C bytes",
+                            "input_binding_mismatch")
+    if _read_probe_raw(probe_fd, ref["sha256"], limit) != raw:
+        raise ProtocolError("raw evidence store differs from C bytes", "identity_mismatch")
 
 
 def _read_probe_document(directory_fd: int, name: str, limit: int) -> tuple[dict, bytes]:

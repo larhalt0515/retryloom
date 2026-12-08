@@ -638,6 +638,18 @@ def test_complete_catalog_fails_before_probe_root_or_supervisor(candidate, monke
     assert outcome.completed_invocation_ids == ()
 
 
+def test_incomplete_wiring_refuses_supervisor_and_observer_spawns(monkeypatch):
+    launches = []
+    monkeypatch.setattr(hq.subprocess, "Popen", lambda *a, **kw: launches.append(True))
+    with pytest.raises(ProtocolError) as supervisor_error:
+        hq._QualificationSupervisor.start(None, None, None, None, None, None)
+    with pytest.raises(ProtocolError) as observer_error:
+        hq._sample(None, None, 1)
+    assert supervisor_error.value.code == "contract_unsupported"
+    assert observer_error.value.code == "contract_unsupported"
+    assert launches == []
+
+
 def test_fault_scenarios_fail_closed_without_independent_supervisor(harness, monkeypatch):
     monkeypatch.setattr(hq, "_require_supported_catalog", lambda _registry: None)
     run, launches = harness

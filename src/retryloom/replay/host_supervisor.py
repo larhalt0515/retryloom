@@ -305,7 +305,7 @@ def _probe_record_name(name: str) -> bool:
     suffixes = (
         ".fixtures.json", ".launch.json", ".observer-ready.json",
         ".running.json", ".stopped.json", ".controller.json",
-        ".cleanup.json", ".group-ready.json",
+        ".cleanup.json", ".group-ready.json", ".supervisor-cleanup.json",
     )
     return (any(name == name[:8] + suffix for suffix in suffixes) and
             len(name) > 8 and
@@ -314,14 +314,20 @@ def _probe_record_name(name: str) -> bool:
 
 def _write_probe_record(probe_fd: int, name: str, value: dict) -> str:
     """Publish one immutable S record before exposing its ready marker."""
-    if (type(probe_fd) is not int or probe_fd < 3 or
-            not _probe_record_name(name) or type(value) is not dict):
+    if type(value) is not dict:
         raise ValueError("invalid probe record publication")
     raw = json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8") + b"\n"
-    if len(raw) > 65_536:
+    return _write_probe_record_raw(probe_fd, name, raw)
+
+
+def _write_probe_record_raw(probe_fd: int, name: str, raw: bytes) -> str:
+    """Exclusive create + fsync of exact record bytes, then the ready marker."""
+    if (type(probe_fd) is not int or probe_fd < 3 or
+            not _probe_record_name(name) or type(raw) is not bytes or
+            not raw.endswith(b"\n") or len(raw) > 65_536):
         raise ValueError("invalid probe record")
     record_fd = marker_fd = None
     try:
@@ -373,14 +379,16 @@ def _write_probe_record(probe_fd: int, name: str, value: dict) -> str:
 def _write_probe_blob(probe_fd: int, name: str, raw: bytes, limit: int) -> str:
     if (type(probe_fd) is not int or probe_fd < 3 or
             type(name) is not str or not name or "/" in name or
-            type(raw) is not bytes or not 0 < len(raw) <= limit):
+            type(raw) is not bytes or not 0 <= len(raw) <= limit):
         raise ValueError("invalid probe blob")
-    fd = None
     try:
         fd = os.open(
             name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
             getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=probe_fd,
         )
+    except FileExistsError:
+        raise
+    try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
                 info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
@@ -401,6 +409,58 @@ def _write_probe_blob(probe_fd: int, name: str, raw: bytes, limit: int) -> str:
         if fd is not None:
             os.close(fd)
     return hashlib.sha256(raw).hexdigest()
+
+
+def _write_probe_raw(probe_fd: int, raw: bytes, limit: int) -> str:
+    """A5 raw store: exact bytes under C-owned `raw/<Hfile>`; identical bytes may exist."""
+    if type(raw) is not bytes or type(limit) is not int or not 0 <= len(raw) <= limit:
+        raise ValueError("invalid raw evidence")
+    digest = hashlib.sha256(raw).hexdigest()
+    raw_fd = None
+    try:
+        try:
+            os.mkdir("raw", 0o700, dir_fd=probe_fd)
+            os.fsync(probe_fd)
+        except FileExistsError:
+            pass
+        raw_fd = os.open("raw", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                         getattr(os, "O_CLOEXEC", 0), dir_fd=probe_fd)
+        info = os.fstat(raw_fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or
+                stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError("invalid raw evidence directory")
+        try:
+            _write_probe_blob(raw_fd, digest, raw, limit)
+        except FileExistsError:
+            if _read_probe_raw(raw_fd, digest, limit) != raw:
+                raise ValueError("raw evidence digest collision") from None
+    except OSError:
+        raise ValueError("raw evidence directory unavailable") from None
+    finally:
+        if raw_fd is not None:
+            os.close(raw_fd)
+    return digest
+
+
+def _read_probe_raw(raw_fd: int, digest: str, limit: int) -> bytes:
+    fd = None
+    try:
+        fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                     dir_fd=raw_fd)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or
+                info.st_size > limit):
+            raise ValueError("invalid raw evidence file")
+        raw = os.read(fd, info.st_size + 1)
+        if len(raw) != info.st_size or hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("raw evidence changed")
+        return raw
+    except OSError:
+        raise ValueError("raw evidence unavailable") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _probe_details_dir(probe_fd: int) -> int:
@@ -854,22 +914,35 @@ def _stop_wire(stop: StopReceipt) -> dict:
     }
 
 
-def _abort_probe_group(process, snapshots) -> None:
+def _abort_probe_group(process, snapshots, deadline_ns: int | None = None) -> bool:
+    """Stop and reap a failed probe group inside one shared stop+drain budget."""
+    if deadline_ns is None:
+        deadline_ns = time.monotonic_ns() + 2_000_000_000
+
+    def remaining() -> float:
+        return max(0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)
+    stopped = reaped = False
     try:
-        stop_process_group(process, snapshots)
+        budget = remaining()
+        if budget > 0:
+            stop = stop_process_group(process, snapshots, wait_seconds=budget)
+            stopped = stop.pgid_stopped and stop.leader_reaped and not stop.surviving_group_pids
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         pass
+    if time.monotonic_ns() < deadline_ns:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
     try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except OSError:
-        pass
-    try:
-        process.wait(timeout=2)
+        process.wait(timeout=remaining())
+        reaped = True
     except subprocess.SubprocessError:
         pass
     for pipe in (process.stdin, process.stdout, process.stderr):
         if pipe is not None and not pipe.closed:
             pipe.close()
+    return stopped and reaped
 
 
 def _consume_probe_cleanup_marker(probe_fd: int, invocation_id: str, protocol) -> None:
@@ -932,6 +1005,13 @@ def _run_probe_invocation(
     if (invocation[1] == "root_identity" and
             2 + 8 * len(request.layout.identities) > 128):
         raise ValueError("root fixture target plan exceeds fixed target limit")
+    if phase == "qualification":
+        # A6 §4.2–4.4: S A3 snapshots of ordinary targets need a closed per-position
+        # non-secret content plan and the C/S closure; until then no fixture is
+        # read and no P is spawned for an ordinary qualification invocation.
+        raise protocol.ProtocolError(
+            "supervisor ordinary qualification evidence is unsupported",
+            "contract_unsupported")
     name = f"{invocation_id}.fixtures.json"
     fixture_value, fixture_raw = _wait_probe_record(
         probe_fd, name, None, prepare_deadline_ns, poll_controller,
@@ -1031,7 +1111,12 @@ def _run_probe_invocation(
             raise ValueError("probe fixture changed or deadline expired before release")
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError,
             TimeoutError, protocol.ProtocolError, _ControllerCancelled):
-        _abort_probe_group(process, snapshots)
+        if not _abort_probe_group(
+                process, snapshots,
+                deadline_ns=probe.stop_drain_deadline_ns(
+                    time.monotonic_ns(), prepare_deadline_ns)):
+            raise protocol.ProtocolError("probe cleanup is unverified",
+                                         "cleanup_unverified") from None
         raise
     deadline_ns = probe_deadline_ns
     try:
@@ -1113,7 +1198,12 @@ def _run_probe_invocation(
         ))
     except (OSError, TimeoutError, ValueError, TypeError, protocol.ProtocolError,
             _ControllerCancelled):
-        _abort_probe_group(process, snapshots)
+        if not _abort_probe_group(
+                process, snapshots,
+                deadline_ns=probe.stop_drain_deadline_ns(
+                    time.monotonic_ns(), prepare_deadline_ns)):
+            raise protocol.ProtocolError("probe cleanup is unverified",
+                                         "cleanup_unverified") from None
         raise
     finally:
         for pipe in (process.stdin, process.stdout, process.stderr):
@@ -3167,24 +3257,35 @@ def _open_qualification_probe_directory() -> int:
         raise ValueError("invalid probe rendezvous directory")
     return probe_fd
 
-
-def _recover_escaped(identities) -> None:
-    """Best-effort recovery of known escaped PIDs; not part of the PGID guarantee."""
+def _recover_escaped(identities, deadline_ns: int) -> bool:
+    """Recover known escaped PIDs inside the caller's shared stop/drain budget."""
     if not identities:
-        return
+        return time.monotonic_ns() < deadline_ns
     lib = _libproc()
     for identity in identities:
+        if time.monotonic_ns() >= deadline_ns:
+            return False
         state, _ = _identity_state(lib, identity)
+        if time.monotonic_ns() >= deadline_ns:
+            return False
         if state == "same":
             try:
                 os.kill(identity.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-    deadline = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
-    while time.monotonic_ns() < deadline:
-        if all(_identity_state(lib, item)[0] in ("absent", "reused") for item in identities):
-            return
-        time.sleep(0.005)
+    while time.monotonic_ns() < deadline_ns:
+        all_gone = True
+        for item in identities:
+            if time.monotonic_ns() >= deadline_ns:
+                return False
+            state, _ = _identity_state(lib, item)
+            if time.monotonic_ns() >= deadline_ns:
+                return False
+            all_gone &= state in ("absent", "reused")
+        if all_gone:
+            return time.monotonic_ns() < deadline_ns
+        time.sleep(min(0.005, max(0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)))
+    return False
 
 
 def _has_fixed_group_chain(identities: dict[int, ProcessIdentity],
@@ -3404,10 +3505,26 @@ def _run_qualification_fault(
         remaining_s = max(0.001, (stop_deadline_ns - time.monotonic_ns()) / 1_000_000_000)
         stop = stop_process_group(process, known(), wait_seconds=remaining_s)
     except BaseException:
-        _abort_probe_group(process, known())
-        _recover_escaped([item for item in known() if item.pgid != process.pid])
+        # The failure is this invocation's stop latch: one budget from the first
+        # latch (or from now when none was taken), never a fresh one afterwards.
+        cleanup_deadline_ns = (stop_deadline_ns if stop_deadline_ns is not None else
+                               probe.stop_drain_deadline_ns(time.monotonic_ns(),
+                                                            suite_deadline_ns))
+        reaped = _abort_probe_group(process, known(), deadline_ns=cleanup_deadline_ns)
+        recovered = _recover_escaped(
+            [item for item in known() if item.pgid != process.pid], cleanup_deadline_ns)
+        if not (reaped and recovered):
+            raise protocol.ProtocolError("probe cleanup after failure is unverified",
+                                         "cleanup_unverified")
         raise
-    _recover_escaped([identities[pid] for pid in stop.escaped_pids if pid in identities])
+    if not _recover_escaped(
+            [identities[pid] for pid in stop.escaped_pids if pid in identities],
+            stop_deadline_ns):
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None and not pipe.closed:
+                pipe.close()
+        raise protocol.ProtocolError("escaped probe cleanup is unverified",
+                                     "cleanup_unverified")
     while open_pipes and time.monotonic_ns() < stop_deadline_ns:
         read_pipes(False)
         time.sleep(0.001)
@@ -3583,12 +3700,9 @@ def _serve_qualification_stdio(bootstrap, aggregate_raw, session_raw, candidate,
             probe_fd = _open_qualification_probe_directory()
             try:
                 if invocation is not None:
-                    _run_qualification_fault(
-                        probe_fd, context, request, candidate, probe, protocol,
-                        invocation, suite_deadline_ns, poll_controller, poll_trigger,
-                        lambda code: blocked("prepare", code),
-                    )
-                    return 0
+                    raise protocol.ProtocolError(
+                        "qualification fault evidence closure is unsupported",
+                        "contract_unsupported")
                 seen_fixture_ids = set()
                 for item in catalog:
                     if item[1] not in _QUALIFICATION_FAULT_TESTS:
@@ -3611,7 +3725,9 @@ def _serve_qualification_stdio(bootstrap, aggregate_raw, session_raw, candidate,
             code = ("watchdog_deadline" if time.monotonic_ns() >= suite_deadline_ns
                     else "probe_failed")
         except protocol.ProtocolError as error:
-            code = "controller_eof" if error.code == "controller_eof" else "probe_failed"
+            code = (error.code if error.code in (
+                "controller_eof", "contract_unsupported", "cleanup_unverified")
+                else "probe_failed")
         except (OSError, ValueError, TypeError, KeyError, RuntimeError,
                 subprocess.SubprocessError, policy.HostPolicyError):
             code = "probe_failed"
@@ -4120,7 +4236,9 @@ def _supervise_snapshot_failure(
             "pgid": process.pid,
         })
     except (OSError, RuntimeError, ValueError, TypeError, host_protocol.ProtocolError):
-        _abort_probe_group(process, (leader,))
+        if not _abort_probe_group(process, (leader,)):
+            raise host_protocol.ProtocolError("probe cleanup is unverified",
+                                              "cleanup_unverified") from None
         raise
     try:
         observed = stop_process_group(process, (leader,))
@@ -4241,7 +4359,9 @@ def _supervise_spawned_child(process, host_protocol, prompt, request, request_sh
             "pgid": process.pid,
         })
     except (OSError, RuntimeError, ValueError, TypeError, host_protocol.ProtocolError):
-        _abort_probe_group(process, snapshots)
+        if not _abort_probe_group(process, snapshots):
+            raise host_protocol.ProtocolError("probe cleanup is unverified",
+                                              "cleanup_unverified") from None
         raise
 
     out_bytes = err_bytes = 0

@@ -632,7 +632,9 @@ class _QualificationSupervisor:
     """C's handle on one qualification S process and its strict /2 session."""
 
     __slots__ = ("process", "session", "leader", "_launch_pending", "_run_id", "_nonce",
-                 "_seq", "_buffer", "_stderr_open", "_request_sha256")
+                 "_seq", "_buffer", "_stderr_open", "_request_sha256", "_c_to_s",
+                 "_s_to_c", "_transcript_overflow", "_identity", "_started_at_ns",
+                 "_exited_at_ns", "_returncode")
 
     def __init__(self, process, session, run_id, nonce):
         self.process, self.session, self.leader = process, session, None
@@ -641,10 +643,17 @@ class _QualificationSupervisor:
         self._buffer = bytearray()
         self._stderr_open = True
         self._request_sha256 = None
+        # A5 §1.2: the exact C↔S frames per direction, each direction ≤ 1 MiB.
+        self._c_to_s, self._s_to_c = bytearray(), bytearray()
+        self._transcript_overflow = False
+        self._identity = self._exited_at_ns = self._returncode = None
+        self._started_at_ns = None
 
     @classmethod
     def start(cls, registry, control_session, qualification_fd, context_raw, session,
               invocation_id):
+        raise ProtocolError("qualification supervisor evidence closure is unsupported",
+                            "contract_unsupported")
         candidate = registry._candidate
         context = host_policy.decode_operation_context(context_raw)
         digest = hashlib.sha256(context_raw).hexdigest()
@@ -665,6 +674,7 @@ class _QualificationSupervisor:
         }) + b"\n"
         bootstrap_fd = _private_snapshot(qualification_fd, f"{digest}.bootstrap.json",
                                          bootstrap)
+        started_at_ns = time.monotonic_ns()
         try:
             process = _launch_supervisor(
                 _qualification_supervisor_argv(candidate),
@@ -676,7 +686,20 @@ class _QualificationSupervisor:
                                 "probe_failed") from None
         finally:
             os.close(bootstrap_fd)
-        return cls(process, session, context["run_id"], context["nonce"])
+        handle = cls(process, session, context["run_id"], context["nonce"])
+        handle._started_at_ns = started_at_ns
+        try:
+            handle._identity = host_supervisor._process_info(
+                host_supervisor._libproc(), process.pid)
+        except (OSError, RuntimeError, ValueError):
+            handle._identity = None
+        return handle
+
+    def _record(self, transcript: bytearray, raw: bytes) -> None:
+        if len(transcript) + len(raw) > 1 << 20:
+            self._transcript_overflow = True
+        else:
+            transcript.extend(raw)
 
     def send(self, event: str, payload: dict, deadline_ns: int) -> None:
         wire = self.session.send({
@@ -684,6 +707,7 @@ class _QualificationSupervisor:
             "nonce": self._nonce, "seq": self._seq, "event": event, "payload": payload,
         })
         self._seq += 1
+        self._record(self._c_to_s, wire)
         fd = self.process.stdin.fileno()
         os.set_blocking(fd, False)
         view = memoryview(wire)
@@ -724,6 +748,7 @@ class _QualificationSupervisor:
         end = self._buffer.index(b"\n") + 1
         line = bytes(self._buffer[:end])
         del self._buffer[:end]
+        self._record(self._s_to_c, line)
         if len(line) > host_protocol.MAX_CONTROL_FRAME:
             raise ProtocolError("supervisor frame too large", "frame_limit")
         return self.session.receive(line)
@@ -761,11 +786,55 @@ class _QualificationSupervisor:
     def finish(self, deadline_ns: int) -> int:
         self.close_input()
         try:
-            return self.process.wait(
+            self._returncode = self.process.wait(
                 timeout=max(0.001, (deadline_ns - time.monotonic_ns()) / 1_000_000_000))
         except subprocess.TimeoutExpired:
             raise ProtocolError("qualification supervisor did not exit",
                                 "cleanup_unverified") from None
+        self._exited_at_ns = time.monotonic_ns()
+        return self._returncode
+
+    def session_evidence(self, context_sha256: str, probe_fd: int, deadline_ns: int) -> dict:
+        """A5 SupervisorSessionEvidence of this exited S (C writer).
+
+        Drains S stdout/stderr to EOF inside the caller's budget and stores
+        both transcripts in the raw store. Bytes after the terminal frame, any
+        stderr, an incomplete drain or an overflowing transcript fail closed.
+        """
+        if (self._exited_at_ns is None or self._identity is None or
+                self._started_at_ns is None or self._transcript_overflow):
+            raise ProtocolError("qualification supervisor session evidence is incomplete",
+                                "probe_failed")
+        stdout, stderr = self.process.stdout.fileno(), self.process.stderr.fileno()
+        open_fds = {stdout, stderr} if self._stderr_open else {stdout}
+        extra_stdout, stderr_raw = bytearray(), bytearray()
+        while open_fds:
+            remaining = (deadline_ns - time.monotonic_ns()) / 1_000_000_000
+            if remaining <= 0:
+                break
+            for fd in select.select(tuple(open_fds), [], [], remaining)[0]:
+                chunk = os.read(fd, 65_536)
+                if not chunk:
+                    open_fds.discard(fd)
+                elif len(extra_stdout) + len(stderr_raw) + len(chunk) > 65_536:
+                    raise ProtocolError("supervisor output after exit exceeds its bound",
+                                        "frame_limit")
+                else:
+                    (extra_stdout if fd == stdout else stderr_raw).extend(chunk)
+        if open_fds or extra_stdout or self._buffer or stderr_raw:
+            raise ProtocolError("qualification supervisor session did not end cleanly",
+                                "protocol_invalid")
+        identity = self._identity
+        return {
+            "context_sha256": context_sha256,
+            "supervisor": {"pid": identity.pid, "ppid": identity.ppid,
+                           "pgid": identity.pgid, "started_at": list(identity.started_at)},
+            "c_to_s": host_boundary._publish_probe_raw(probe_fd, bytes(self._c_to_s), 1 << 20),
+            "s_to_c": host_boundary._publish_probe_raw(probe_fd, bytes(self._s_to_c), 1 << 20),
+            "started_at_ns": self._started_at_ns, "exited_at_ns": self._exited_at_ns,
+            "returncode": self._returncode, "stderr_bytes": 0,
+            "stderr_diagnostic": "empty", "pipe_drain_complete": True,
+        }
 
     def shutdown(self, deadline_ns: int) -> None:
         """End the aggregate session: no completion event exists, so C cancels."""
@@ -780,20 +849,24 @@ class _QualificationSupervisor:
         """Stop S and independently verify any possibly launched probe group."""
         process = self.process
         unverified = False
+        deadline_ns = time.monotonic_ns() + QUALIFICATION_STOP_DRAIN_NS
         try:
             if process.poll() is None:
                 try:
                     if (send_cancel_on_failure and self._request_sha256 is not None and
                             not self.session.latched and not self.session.ended):
-                        self.cancel("caller_cancelled", time.monotonic_ns() + 500_000_000)
+                        self.cancel("caller_cancelled", min(
+                            deadline_ns, time.monotonic_ns() + 500_000_000))
                 except (ProtocolError, OSError):
                     pass
                 self.close_input()
                 try:
-                    process.wait(timeout=QUALIFICATION_STOP_DRAIN_NS / 1_000_000_000)
+                    process.wait(timeout=min(
+                        0.5, max(0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)))
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    process.wait(timeout=2)
+                    process.wait(timeout=max(
+                        0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ProtocolError):
             unverified = True
         try:
@@ -801,7 +874,7 @@ class _QualificationSupervisor:
                 if self.leader is None:
                     unverified = True
                 else:
-                    self._stop_known_leader()
+                    self._stop_known_leader(deadline_ns)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ProtocolError):
             unverified = True
         finally:
@@ -815,7 +888,7 @@ class _QualificationSupervisor:
             raise ProtocolError("qualification cleanup could not be verified",
                                 "cleanup_unverified")
 
-    def _stop_known_leader(self) -> None:
+    def _stop_known_leader(self, deadline_ns: int) -> None:
         leader = self.leader
         lib = host_supervisor._libproc()
         state, current = host_supervisor._identity_state(lib, leader)
@@ -824,17 +897,43 @@ class _QualificationSupervisor:
             return
         if (exists is not True or state != "same" or current.pgid != leader.pgid):
             raise ProtocolError("probe group identity is unverified", "cleanup_unverified")
+        if time.monotonic_ns() >= deadline_ns:
+            raise ProtocolError("probe group cleanup deadline expired", "cleanup_unverified")
         os.killpg(leader.pgid, signal.SIGKILL)
-        deadline = time.monotonic_ns() + QUALIFICATION_STOP_DRAIN_NS
         while host_supervisor._group_exists(leader.pgid) is not False:
-            if time.monotonic_ns() >= deadline:
+            if time.monotonic_ns() >= deadline_ns:
                 raise ProtocolError("probe group did not stop", "cleanup_unverified")
-            time.sleep(0.005)
+            time.sleep(min(0.005, max(
+                0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)))
 
 
 # --- shared observation helpers -----------------------------------------------
 
+def _read_fault_supervisor_cleanup(probe_fd, binding, cleanup_sha256, layout_identity_sha256):
+    """Bind S's independently published cleanup record to this empty-target fault."""
+    value, raw = host_boundary._read_probe_record(
+        probe_fd, f"{binding['invocation_id']}.supervisor-cleanup.json", None)
+    try:
+        host_evidence.validate_supervisor_cleanup_evidence(value, binding)
+    except host_policy.HostPolicyError:
+        raise ProtocolError("invalid supervisor cleanup evidence", "probe_failed") from None
+    process_snapshot = value["process_snapshot"]
+    if (value["cleanup_sha256"] != cleanup_sha256 or
+            value["layout_identity_sha256"] != layout_identity_sha256 or
+            value["after"] != [] or value["socket_records"] != [] or
+            value["snapshot_auxiliary_sha256"] != [] or
+            process_snapshot["members"] != [] or
+            process_snapshot["complete"] is not True):
+        raise ProtocolError("supervisor cleanup evidence mismatch", "cleanup_unverified")
+    digest, stored = host_boundary._publish_probe_detail(probe_fd, value)
+    if stored != raw:
+        raise ProtocolError("supervisor cleanup evidence changed", "identity_mismatch")
+    return digest
+
+
 def _sample(candidate, control_session, pgid, *, complete_group=False):
+    raise ProtocolError("qualification observer evidence closure is unsupported",
+                        "contract_unsupported")
     snapshot, members = host_boundary._controller_process_snapshot(
         pgid, complete_group=complete_group,
     )
@@ -1072,6 +1171,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
             running["input_sha256"] != hashlib.sha256(input_raw).hexdigest() or
             not sample["started_at_ns"] <= begin_at < deadline):
         raise ProtocolError("running record does not bind C input", "input_binding_mismatch")
+    host_boundary._verify_probe_input_raw(probe_fd, invocation_id, input_raw)
 
     # C's own condition for "a valid sample after running, before the fault":
     # before C's trigger, inside the 100 ms deadline fixture, inside the fixed
@@ -1246,7 +1346,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         "layout_identity_sha256": request.layout_identity_sha256,
         "escrow_state": "not_used",
     })
-    host_boundary._publish_controller_record(
+    _, _, cleanup_record_sha = host_boundary._publish_controller_record(
         probe_fd, "cleanup", **binding, payload={
             "controller_sha256": controller_sha, "cleanup_observation_sha256": cleanup_sha,
             "fixture_cleanup_complete": True, "escrow_state": "not_used",
@@ -1254,6 +1354,8 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         })
     host_boundary._wait_probe_cleanup_validation(
         probe_fd, invocation_id, supervisor.process, suite_deadline)
+    _read_fault_supervisor_cleanup(
+        probe_fd, binding, cleanup_record_sha, request.layout_identity_sha256)
     if supervisor.finish(time.monotonic_ns() + QUALIFICATION_STOP_DRAIN_NS) != 0:
         raise ProtocolError("qualification supervisor exited abnormally", "probe_failed")
     supervisor._launch_pending = False
@@ -1362,8 +1464,7 @@ def run_qualification_suite(registry: QualificationRegistry, *,
             try:
                 aggregate.abort()
             except ProtocolError as error:
-                if code is None:
-                    code = error.code
+                code = error.code
         if fixtures is not None:
             fixtures.close()
         if escrow_holder["value"] is not None:
