@@ -438,14 +438,20 @@ def test_group_v1_has_caller_cancelled_trigger(candidate):
     assert registry.expected_fault_cause(scenario.invocation) == "caller_cancelled"
 
 
-def test_group_v1_requires_three_distinct_pgid_identities():
+def test_group_v1_requires_a_three_process_parent_child_grandchild_chain():
     members = [
         {"pid": 100, "ppid": 10, "pgid": 100, "started_at": [1, 0]},
-        {"pid": 101, "ppid": 100, "pgid": 100, "started_at": [2, 0]},
-        {"pid": 102, "ppid": 101, "pgid": 100, "started_at": [3, 0]},
+        {"pid": 101, "ppid": 100, "pgid": 100, "started_at": [1, 0]},
+        {"pid": 102, "ppid": 101, "pgid": 100, "started_at": [1, 0]},
     ]
     assert hq._has_fixed_group_chain(members, 100)
     members[2]["ppid"] = 100
+    assert not hq._has_fixed_group_chain(members, 100)
+    members[2]["ppid"] = 101
+    members[2]["pid"] = 101
+    assert not hq._has_fixed_group_chain(members, 100)
+    members[2]["pid"] = 102
+    members.append({"pid": 103, "ppid": 101, "pgid": 100, "started_at": [1, 0]})
     assert not hq._has_fixed_group_chain(members, 100)
 
 
@@ -614,6 +620,23 @@ def harness(candidate, tmp_path, monkeypatch):
     return run, launches
 
 
+def test_complete_catalog_fails_before_probe_root_or_supervisor(candidate, monkeypatch):
+    registry = _registry(candidate)
+    root_opened, launches = [], []
+    monkeypatch.setattr(
+        host_boundary, "_controller_open_probe_root",
+        lambda *_args: root_opened.append(True),
+    )
+    monkeypatch.setattr(
+        hq._QualificationSupervisor, "start",
+        classmethod(lambda *_args: launches.append(True)),
+    )
+    outcome = hq.run_qualification_suite(registry, control_session="/unused")
+    assert (outcome.passed, outcome.failure_code) == (False, "probe_failed")
+    assert root_opened == [] and launches == []
+    assert outcome.completed_invocation_ids == ()
+
+
 def test_fault_scenarios_fail_closed_without_independent_supervisor(harness):
     run, launches = harness
     registry, outcome = run(lambda item: item[2] == "cancel")
@@ -623,14 +646,15 @@ def test_fault_scenarios_fail_closed_without_independent_supervisor(harness):
         registry.latch.require_open()
 
 
-def test_uncontracted_pgid_trigger_fails_before_any_spawn(harness, monkeypatch):
+@pytest.mark.parametrize("variant", ["leader_exit", "pipe_hold"])
+def test_uncontracted_pgid_trigger_fails_before_any_spawn(harness, monkeypatch, variant):
     run, launches = harness
     root_opened = []
     monkeypatch.setattr(
         host_boundary, "_controller_open_probe_root",
         lambda *_args: root_opened.append(True),
     )
-    registry, outcome = run(lambda item: item[2] == "leader_exit")
+    registry, outcome = run(lambda item: item[2] == variant)
     assert (outcome.passed, outcome.failure_code) == (False, "contract_unsupported")
     assert launches == [] and root_opened == []
     assert outcome.completed_invocation_ids == ()

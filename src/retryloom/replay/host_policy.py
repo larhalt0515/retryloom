@@ -39,9 +39,15 @@ _MAX_DEPLOYMENT_BYTES = 1 << 20
 _MAX_INVENTORY_BYTES = 16 << 20
 _MAX_POLICY_BYTES = 1 << 20
 _MAX_REVIEW_BYTES = 4 << 20
+_MAX_COMPLETION_BYTES = 65_536
 _MAX_SBPL_BYTES = 1 << 20
 _MAX_RUNTIME_FILE_BYTES = 16 << 30
 _MAX_RUNTIME_TOTAL_BYTES = 256 << 30
+_MAX_LAUNCH_CONFIG_BYTES = 65_536
+_LAUNCH_CONFIG_FIELDS = frozenset({
+    "schema_version", "controller_path", "trust_root", "work_root",
+    "approval_path",
+})
 
 
 class HostPolicyError(ValueError):
@@ -1243,6 +1249,25 @@ def validate_observation_bundle(value: object) -> dict:
     return fields
 
 
+def _validate_probe_observations_container(
+    value: object, *, expected_result_ids: tuple[str, ...],
+) -> dict:
+    fields = _object(value, {"schema_version", "run_id", "request_sha256", "bundles"},
+                     "probe observations")
+    if _u32(fields["schema_version"], "probe observations version") != 1:
+        raise HostPolicyError("unsupported probe observations version")
+    if (type(fields["run_id"]) is not str or
+            not re.fullmatch(r"[0-9a-f]{32}", fields["run_id"], re.ASCII)):
+        raise HostPolicyError("invalid probe observations run id")
+    _digest(fields["request_sha256"], "probe observations request digest")
+    bundles = _array(fields["bundles"], len(expected_result_ids),
+                     len(expected_result_ids), "probe observation bundles",
+                     validate_observation_bundle)
+    if tuple(bundle["test_id"] for bundle in bundles) != expected_result_ids:
+        raise HostPolicyError("probe observation bundle order mismatch")
+    return fields
+
+
 def validate_probe_receipt_v2(value: object, *, expected_result_ids: tuple[str, ...]) -> dict:
     fields = _object(value, {
         "schema_version", "scope", "request_sha256", "deployment_sha256",
@@ -1347,6 +1372,119 @@ def validate_monotonic_evidence(value: object) -> dict:
     return fields
 
 
+def _validate_blob_ref(value: object, limit: int, label: str) -> dict:
+    fields = _object(value, {"sha256", "bytes"}, label)
+    _digest(fields["sha256"], f"{label} digest")
+    if _u64(fields["bytes"], f"{label} byte count") > limit:
+        raise HostPolicyError(f"{label} exceeds size limit")
+    return fields
+
+
+def _validate_aggregate_session(value: object) -> dict:
+    fields = _object(value, {
+        "context_sha256", "supervisor", "c_to_s", "s_to_c", "started_at_ns",
+        "exited_at_ns", "returncode", "stderr_bytes", "stderr_diagnostic",
+        "pipe_drain_complete",
+    }, "aggregate session")
+    _digest(fields["context_sha256"], "aggregate session context digest")
+    try:
+        _protocol._decode_process_identity(fields["supervisor"])
+    except _protocol.ProtocolError:
+        raise HostPolicyError("invalid aggregate supervisor identity") from None
+    for name in ("c_to_s", "s_to_c"):
+        _validate_blob_ref(fields[name], 1 << 20, f"aggregate session {name}")
+    started = _u64(fields["started_at_ns"], "aggregate session start time")
+    exited = _u64(fields["exited_at_ns"], "aggregate session exit time")
+    if exited < started:
+        raise HostPolicyError("aggregate session time ordering mismatch")
+    if type(fields["returncode"]) is not int:
+        raise HostPolicyError("invalid aggregate session return code")
+    _u64(fields["stderr_bytes"], "aggregate session stderr bytes")
+    _enum(fields["stderr_diagnostic"], {"empty", "invalid"},
+          "aggregate session stderr diagnostic")
+    _boolean(fields["pipe_drain_complete"], "aggregate session pipe drain")
+    return fields
+
+
+def _validate_qualification_completion(value: object) -> dict:
+    fields = _object(value, {
+        "schema_version", "scope", "qualification_context_sha256", "receipt",
+        "observations", "suite_cleanup", "aggregate_session",
+        "observer_control_sha256", "machine_id_sha256", "boot_id",
+        "completed_invocation_ids", "failure_code", "secondary_codes",
+        "persistence_complete", "passed",
+    }, "qualification completion")
+    if _u32(fields["schema_version"], "qualification completion version") != 2:
+        raise HostPolicyError("unsupported qualification completion version")
+    _const(fields["scope"], "qualification", "qualification completion scope")
+    _digest(fields["qualification_context_sha256"], "qualification context digest")
+    _validate_blob_ref(fields["receipt"], _MAX_REVIEW_BYTES, "completion receipt")
+    _validate_blob_ref(fields["observations"], _MAX_REVIEW_BYTES,
+                       "completion observations")
+    _validate_blob_ref(fields["suite_cleanup"], _MAX_COMPLETION_BYTES,
+                       "completion suite cleanup")
+    session = _validate_aggregate_session(fields["aggregate_session"])
+    _digest(fields["observer_control_sha256"], "observer control digest")
+    _digest(fields["machine_id_sha256"], "completion machine identity digest")
+    _text(fields["boot_id"], "completion boot id")
+    invocation_ids = _array(fields["completed_invocation_ids"], 0, 128,
+                            "completed invocation ids", lambda x: _id(x, "invocation id"))
+    if invocation_ids != [f"{index:08x}" for index in range(len(invocation_ids))]:
+        raise HostPolicyError("completed invocation ids are not a catalog prefix")
+    failure = fields["failure_code"]
+    if failure is not None:
+        _enum(failure, _protocol.FAILURE_CODES, "completion failure code")
+    secondary = _array(fields["secondary_codes"], 0, 64, "completion secondary codes",
+                       lambda x: _enum(x, _protocol.FAILURE_CODES,
+                                       "completion secondary code"))
+    persistence_complete = _boolean(fields["persistence_complete"],
+                                    "completion persistence")
+    passed = _boolean(fields["passed"], "completion passed")
+    session_passed = (
+        session["returncode"] == 0 and session["stderr_bytes"] == 0 and
+        session["stderr_diagnostic"] == "empty" and
+        session["pipe_drain_complete"] is True
+    )
+    if passed and (failure is not None or secondary or not persistence_complete or
+                   not session_passed):
+        raise HostPolicyError("qualification completion pass lacks success evidence")
+    return fields
+
+
+def _validate_qualification_suite_cleanup(value: object) -> dict:
+    fields = _object(value, {
+        "schema_version", "run_id", "nonce", "request_sha256", "cleanup_sha256",
+        "invocation_evidence_sha256", "fixture_cleanup_complete",
+        "protected_entries_restored", "final_layout_identity_sha256",
+    }, "qualification suite cleanup")
+    if _u32(fields["schema_version"], "suite cleanup version") != 2:
+        raise HostPolicyError("unsupported qualification suite cleanup version")
+    if (type(fields["run_id"]) is not str or
+            not re.fullmatch(r"[0-9a-f]{32}", fields["run_id"], re.ASCII) or
+            type(fields["nonce"]) is not str or
+            not re.fullmatch(r"[0-9a-f]{64}", fields["nonce"], re.ASCII)):
+        raise HostPolicyError("invalid qualification suite cleanup session")
+    _digest(fields["request_sha256"], "suite cleanup request digest")
+    for name in ("cleanup_sha256", "invocation_evidence_sha256"):
+        _array(fields[name], 0, 128, f"suite cleanup {name}",
+               lambda x: _digest(x, f"suite cleanup {name} digest"))
+    if len(fields["cleanup_sha256"]) != len(fields["invocation_evidence_sha256"]):
+        raise HostPolicyError("suite cleanup evidence sets differ")
+    _boolean(fields["fixture_cleanup_complete"], "suite fixture cleanup")
+    _boolean(fields["protected_entries_restored"], "protected entries restoration")
+    _digest(fields["final_layout_identity_sha256"], "final layout identity digest")
+    return fields
+
+
+def _require_canonical_record(raw: bytes, value: dict, label: str) -> None:
+    try:
+        canonical = _protocol.canonical_bytes(value) + b"\n"
+    except _protocol.ProtocolError:
+        raise HostPolicyError(f"invalid {label} canonical JSON") from None
+    if raw != canonical:
+        raise HostPolicyError(f"{label} is not canonical JSON")
+
+
 def validate_review_evidence(value: object) -> dict:
     fields = _object(value, {
         "schema_version", "deployment_sha256", "source_inventory_sha256",
@@ -1354,7 +1492,7 @@ def validate_review_evidence(value: object) -> dict:
         "closure_evidence_sha256", "config_review_sha256",
         "monotonic_evidence_sha256",
     }, "review evidence")
-    if _u32(fields["schema_version"], "review evidence version") != 1:
+    if _u32(fields["schema_version"], "review evidence version") != 2:
         raise HostPolicyError("unsupported review evidence version")
     for name in ("deployment_sha256", "source_inventory_sha256",
                  "supervisor_manifest_sha256", "runtime_inventory_sha256",
@@ -1364,17 +1502,20 @@ def validate_review_evidence(value: object) -> dict:
 
     def qualification(item):
         row = _object(item, {"mode", "profile_sha256", "suite_sha256", "context",
-                             "receipt", "observations"}, "qualification")
+                             "receipt", "observations", "completion"}, "qualification")
         _enum(row["mode"], {"provider", "check"}, "qualification mode")
         _digest(row["profile_sha256"], "qualification profile digest")
         _digest(row["suite_sha256"], "qualification suite digest")
         _reference(row["context"], _MAX_REVIEW_BYTES, "qualification context")
         _reference(row["receipt"], _MAX_REVIEW_BYTES, "qualification receipt")
+        _reference(row["completion"], _MAX_COMPLETION_BYTES,
+                   "qualification completion")
         refs = _array(row["observations"], 1, 128, "qualification observations",
                       lambda x: _reference(x, _MAX_REVIEW_BYTES, "observation reference"))
-        paths = [ref["path"] for ref in refs]
+        paths = [row["context"]["path"], row["receipt"]["path"],
+                 row["completion"]["path"], *(ref["path"] for ref in refs)]
         if len(paths) != len(set(paths)):
-            raise HostPolicyError("duplicate observation reference")
+            raise HostPolicyError("duplicate qualification artifact reference")
 
     qualifications = _array(fields["qualification"], 2, 2,
                             "qualifications", qualification)
@@ -1580,6 +1721,176 @@ def _safe_directory(path: str | Path, *, private: bool = False,
         return info
     finally:
         os.close(current)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class HostLaunchConfig:
+    schema_version: int
+    controller_path: Path
+    trust_root: Path
+    work_root: Path
+    approval_path: Path
+
+    @classmethod
+    def parse(cls, raw: bytes) -> "HostLaunchConfig":
+        fields = _object(
+            _decode_json(raw, _MAX_LAUNCH_CONFIG_BYTES),
+            _LAUNCH_CONFIG_FIELDS, "host launch config",
+        )
+        if type(fields["schema_version"]) is not int or fields["schema_version"] != 1:
+            raise HostPolicyError("unsupported host launch config")
+        paths = {
+            name: _launch_config_path(fields[name], name)
+            for name in ("controller_path", "trust_root", "work_root", "approval_path")
+        }
+        approval_path = paths["approval_path"]
+        if (approval_path.parent != paths["work_root"] / "control" / "approvals" or
+                approval_path.suffix != ".json"):
+            raise HostPolicyError("invalid host launch approval path")
+        _id(approval_path.stem, "approval id")
+        return cls(1, paths["controller_path"], paths["trust_root"],
+                   paths["work_root"], approval_path)
+
+    def __repr__(self) -> str:
+        return "HostLaunchConfig(<registered>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TrustedLaunchRegistration:
+    schema_version: int
+    config_path: Path
+    config_sha256: str
+    config_identity: _protocol.NodeIdentity
+    controller_path: Path
+    controller_sha256: str
+    controller_identity: _protocol.NodeIdentity
+
+    def __repr__(self) -> str:
+        return "TrustedLaunchRegistration(<owner-fixed>)"
+
+
+# Owner-specific values are intentionally absent until they are adopted.
+_TRUSTED_HOST_LAUNCH_REGISTRATION: TrustedLaunchRegistration | None = None
+
+
+def _launch_config_path(value: object, label: str) -> Path:
+    path_text = _path(value, label)
+    path = Path(path_text)
+    if (path_text != str(path) or
+            unicodedata.normalize("NFC", path_text) != path_text or
+            "$" in path_text or any(part == "~" for part in path.parts) or
+            path == Path("/")):
+        raise HostPolicyError(f"noncanonical {label}")
+    return path
+
+
+def _registered_launch_path(value: object, label: str) -> Path:
+    if type(value) is not Path:
+        raise HostPolicyError(f"invalid registered {label}")
+    return _launch_config_path(str(value), label)
+
+
+def _registered_node_identity(value: object, label: str) -> dict:
+    if type(value) is not _protocol.NodeIdentity:
+        raise HostPolicyError(f"invalid registered {label}")
+    identity = {
+        "device": value.device, "inode": value.inode, "owner": value.owner,
+        "group": value.group, "mode": value.mode,
+    }
+    _identity(identity, label)
+    return identity
+
+
+def _require_physical_launch_path(path: Path, label: str) -> None:
+    try:
+        if path.resolve(strict=True) != path:
+            raise HostPolicyError(f"noncanonical {label}")
+    except (OSError, RuntimeError):
+        raise HostPolicyError(f"{label} unavailable") from None
+
+
+def _validate_trusted_launch_registration(value: object) -> dict:
+    if (type(value) is not TrustedLaunchRegistration or
+            type(value.schema_version) is not int or value.schema_version != 1):
+        raise HostPolicyError("deployment_unapproved")
+    config_path = _registered_launch_path(value.config_path, "config path")
+    controller_path = _registered_launch_path(value.controller_path, "controller path")
+    config_sha256 = _digest(value.config_sha256, "config digest")
+    controller_sha256 = _digest(value.controller_sha256, "controller digest")
+    config_identity = _registered_node_identity(value.config_identity, "config identity")
+    controller_identity = _registered_node_identity(
+        value.controller_identity, "controller identity")
+    if (config_identity["owner"] != os.geteuid() or
+            config_identity["mode"] != 0o600 or
+            controller_identity["owner"] not in {0, os.geteuid()}):
+        raise HostPolicyError("deployment_unapproved")
+    return {
+        "config_path": config_path, "config_sha256": config_sha256,
+        "config_identity": config_identity, "controller_path": controller_path,
+        "controller_sha256": controller_sha256,
+        "controller_identity": controller_identity,
+    }
+
+
+def load_trusted_host_launch_config() -> HostLaunchConfig:
+    """Load the owner-registered config; callers cannot choose its locator or pin."""
+    registration = _TRUSTED_HOST_LAUNCH_REGISTRATION
+    if registration is None:
+        raise HostPolicyError("deployment_unapproved")
+    try:
+        pin = _validate_trusted_launch_registration(registration)
+    except (AttributeError, TypeError, ValueError):
+        raise HostPolicyError("deployment_unapproved") from None
+
+    try:
+        _require_physical_launch_path(pin["controller_path"], "registered controller")
+        _safe_read_absolute(
+            pin["controller_path"], "registered controller", _MAX_RUNTIME_FILE_BYTES,
+            expected_sha256=pin["controller_sha256"],
+            expected_identity=pin["controller_identity"],
+            allowed_owners={0, os.geteuid()}, collect=False,
+        )
+    except HostPolicyError as exc:
+        code = ("identity_mismatch" if
+                any(reason in str(exc) for reason in ("digest mismatch", "identity")) else
+                "deployment_unapproved")
+        raise HostPolicyError(code) from None
+
+    try:
+        _require_physical_launch_path(pin["config_path"], "host launch config")
+        _safe_directory(pin["config_path"].parent, private=True)
+        config_file = _safe_read_absolute(
+            pin["config_path"], "host launch config", _MAX_LAUNCH_CONFIG_BYTES,
+            expected_sha256=pin["config_sha256"],
+            expected_identity=pin["config_identity"], private=True,
+        )
+    except HostPolicyError as exc:
+        code = ("identity_mismatch" if
+                any(reason in str(exc) for reason in ("digest mismatch", "identity")) else
+                "deployment_unapproved")
+        raise HostPolicyError(code) from None
+    if config_file.raw is None:
+        raise HostPolicyError("deployment_unapproved")
+    try:
+        config = HostLaunchConfig.parse(config_file.raw)
+    except HostPolicyError:
+        raise HostPolicyError("deployment_unapproved") from None
+    if config.controller_path != pin["controller_path"]:
+        raise HostPolicyError("deployment_unapproved")
+
+    try:
+        for path, label in (
+                (config.trust_root, "trust root"),
+                (config.work_root, "work root"),
+                (config.approval_path.parent, "approval directory")):
+            _require_physical_launch_path(path, label)
+            _safe_directory(
+                path, private=label == "approval directory",
+            )
+    except HostPolicyError:
+        raise HostPolicyError("deployment_unapproved") from None
+    return config
+
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -2025,6 +2336,21 @@ def _read_evidence(work_root: Path, digest: str) -> bytes:
     return result.raw
 
 
+def _read_blob_evidence(work_root: Path, value: object, label: str,
+                        limit: int) -> bytes:
+    reference = _validate_blob_ref(value, limit, label)
+    raw = _read_evidence(work_root, reference["sha256"])
+    if len(raw) != reference["bytes"]:
+        raise HostPolicyError(f"{label} byte count mismatch")
+    return raw
+
+
+def _check_blob_bytes(reference: dict, raw: bytes, label: str) -> None:
+    if (reference["sha256"] != hashlib.sha256(raw).hexdigest() or
+            reference["bytes"] != len(raw)):
+        raise HostPolicyError(f"{label} binding mismatch")
+
+
 def _validate_allowance_review(value: object) -> dict:
     fields = _object(value, {
         "schema_version", "template_sha256", "provider_fragment_sha256",
@@ -2094,48 +2420,118 @@ def _validate_case_artifacts(registry: dict, deployment: dict,
 
 def _verify_qualification(review: dict, suite_sha256: str,
                           deployment_sha256: str, runtime_sha256: str,
-                          work_root: Path, blockers: list[str]) -> None:
+                          monotonic: dict, work_root: Path,
+                          blockers: list[str]) -> None:
     for qualification in review["qualification"]:
         mode = qualification["mode"]
         raw_context, _ = _read_ref(
             qualification["context"], f"{mode} operation context", _MAX_REVIEW_BYTES)
         try:
-            _decode_json(raw_context, _MAX_REVIEW_BYTES)
+            context = decode_operation_context(raw_context)
         except HostPolicyError:
             raise HostPolicyError("invalid qualification context") from None
+        context_sha256 = hashlib.sha256(raw_context).hexdigest()
         blockers.append("qualification_context_not_independently_bound")
-        _receipt_raw, receipt = _read_json_ref(
+
+        receipt_raw, receipt = _read_json_ref(
             qualification["receipt"], f"{mode} probe receipt", _MAX_REVIEW_BYTES)
         expected_ids = tuple(
             item for item in _QUALIFICATION_IDS
             if mode == "check" or item != "check_network"
         )
         validate_probe_receipt_v2(receipt, expected_result_ids=expected_ids)
+        request = context["request"]
         if (receipt["deployment_sha256"] != deployment_sha256 or
                 receipt["runtime_inventory_sha256"] != runtime_sha256 or
                 receipt["probe_suite_sha256"] != suite_sha256 or
-                qualification["suite_sha256"] != suite_sha256):
+                qualification["suite_sha256"] != suite_sha256 or
+                receipt["run_id"] != context["run_id"] or
+                receipt["request_sha256"] != context["request_sha256"] or
+                receipt["policy_sha256"] != request["policy_sha256"] or
+                (mode == "check") != (request["operation"] == "check") or
+                receipt["layout_identity_sha256"] != request["layout_identity_sha256"]):
             raise HostPolicyError("qualification receipt binding mismatch")
-        if any(result["status"] != "pass" for result in receipt["results"]):
-            blockers.append(f"{mode}_qualification_not_passed")
+        _require_canonical_record(receipt_raw, receipt, "qualification receipt")
+
+        completion_raw, completion = _read_json_ref(
+            qualification["completion"], f"{mode} qualification completion",
+            _MAX_COMPLETION_BYTES)
+        completion = _validate_qualification_completion(completion)
+        _require_canonical_record(completion_raw, completion, "qualification completion")
+        if (completion["qualification_context_sha256"] != context_sha256 or
+                completion["aggregate_session"]["context_sha256"] != context_sha256 or
+                completion["machine_id_sha256"] != monotonic["machine_id_sha256"] or
+                completion["boot_id"] != monotonic["boot_id"]):
+            raise HostPolicyError("qualification completion context binding mismatch")
+        _check_blob_bytes(
+            completion["receipt"], receipt_raw, "completion receipt")
+        for name in ("c_to_s", "s_to_c"):
+            _read_blob_evidence(
+                work_root, completion["aggregate_session"][name],
+                f"{mode} aggregate transcript {name}", 1 << 20)
+        observer_control = _read_evidence(
+            work_root, completion["observer_control_sha256"])
+        if len(observer_control) > 65_536:
+            raise HostPolicyError("observer control evidence exceeds size limit")
+
+        observations_raw = _read_blob_evidence(
+            work_root, completion["observations"],
+            f"{mode} qualification observations", _MAX_REVIEW_BYTES)
+        observations_container = _decode_json(observations_raw, _MAX_REVIEW_BYTES)
+        observations_container = _validate_probe_observations_container(
+            observations_container, expected_result_ids=expected_ids)
+        _require_canonical_record(
+            observations_raw, observations_container, "qualification observations")
+        if (observations_container["run_id"] != receipt["run_id"] or
+                observations_container["request_sha256"] != receipt["request_sha256"]):
+            raise HostPolicyError("qualification observations binding mismatch")
+
+        suite_cleanup_raw = _read_blob_evidence(
+            work_root, completion["suite_cleanup"],
+            f"{mode} suite cleanup", _MAX_COMPLETION_BYTES)
+        suite_cleanup = _decode_json(suite_cleanup_raw, _MAX_COMPLETION_BYTES)
+        suite_cleanup = _validate_qualification_suite_cleanup(suite_cleanup)
+        _require_canonical_record(suite_cleanup_raw, suite_cleanup, "suite cleanup")
+        if (suite_cleanup["run_id"] != context["run_id"] or
+                suite_cleanup["nonce"] != context["nonce"] or
+                suite_cleanup["request_sha256"] != context["request_sha256"] or
+                suite_cleanup["final_layout_identity_sha256"] !=
+                request["layout_identity_sha256"]):
+            raise HostPolicyError("qualification suite cleanup binding mismatch")
+
         observation_refs = qualification["observations"]
         if len(observation_refs) != len(expected_ids):
             raise HostPolicyError("qualification observation set is incomplete")
-        bundles = []
+        review_bundles = []
         for ref in observation_refs:
             _raw, value = _read_json_ref(ref, "qualification observation",
                                          _MAX_REVIEW_BYTES)
-            validate_observation_bundle(value)
-            bundles.append((value["test_id"], value))
-        if tuple(test_id for test_id, _ in bundles) != expected_ids:
-            raise HostPolicyError("qualification observation order mismatch")
-        for result, (test_id, bundle) in zip(receipt["results"], bundles):
-            if (result["test_id"] != test_id or
+            review_bundles.append(validate_observation_bundle(value))
+        bundles = observations_container["bundles"]
+        if (tuple(bundle["test_id"] for bundle in review_bundles) != expected_ids or
+                review_bundles != bundles):
+            raise HostPolicyError("qualification observation index mismatch")
+        for result, bundle in zip(receipt["results"], bundles):
+            if (result["test_id"] != bundle["test_id"] or
                     result["evidence_sha256"] != canonical_sha256(bundle)):
                 raise HostPolicyError("qualification observation digest mismatch")
             for observation in bundle["observations"]:
                 _read_evidence(work_root, observation["detail_sha256"])
-        if receipt["passed"] is not True:
+
+        if completion["passed"]:
+            expected_invocation_ids = tuple(
+                f"{index:08x}" for index in range(26 if mode == "provider" else 27))
+            if (not receipt["passed"] or
+                    any(result["status"] != "pass" for result in receipt["results"]) or
+                    completion["completed_invocation_ids"] !=
+                    list(expected_invocation_ids) or
+                    len(suite_cleanup["cleanup_sha256"]) != len(expected_invocation_ids) or
+                    suite_cleanup["fixture_cleanup_complete"] is not True or
+                    suite_cleanup["protected_entries_restored"] is not True):
+                raise HostPolicyError("qualification completion pass lacks matrix evidence")
+        if any(result["status"] != "pass" for result in receipt["results"]):
+            blockers.append(f"{mode}_qualification_not_passed")
+        if receipt["passed"] is not True or completion["passed"] is not True:
             blockers.append(f"{mode}_qualification_unverified")
 
 
@@ -2594,7 +2990,7 @@ def verify_host_deployment(locator: HostDeploymentLocator) -> VerifiedDeployment
     if runtime["firmlinks"]:
         blockers.append("firmlink_resolution_not_verified")
     _verify_qualification(
-        review, suite_sha, deployment_sha, runtime_sha, work_root, blockers)
+        review, suite_sha, deployment_sha, runtime_sha, monotonic, work_root, blockers)
     result = VerifiedDeployment(
         approval.approval_id, deployment_sha, source_sha, manifest_file.sha256,
         runtime_sha, manifest.implementation_version, manifest.protocol_version,

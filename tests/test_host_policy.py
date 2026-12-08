@@ -15,6 +15,13 @@ from retryloom.replay.host_policy import (
     canonical_sha256,
     verify_manifest,
 )
+from retryloom.replay import host_policy
+from retryloom.replay.host_protocol import NodeIdentity
+from retryloom.replay.host_policy import (
+    HostLaunchConfig,
+    TrustedLaunchRegistration,
+    load_trusted_host_launch_config,
+)
 from retryloom.replay.isolation import run_environment
 
 
@@ -155,3 +162,90 @@ def test_request_hash_is_canonical_and_rejects_nonfinite_numbers():
     assert canonical_sha256({"a": 1, "b": 2}) == canonical_sha256({"b": 2, "a": 1})
     with pytest.raises(HostPolicyError, match="canonical JSON"):
         canonical_sha256({"value": float("nan")})
+
+
+def test_host_launch_config_v1_is_closed_and_uses_fixed_approval_location():
+    config = {
+        "schema_version": 1,
+        "controller_path": "/opt/retryloom/controller",
+        "trust_root": "/opt/retryloom/trust",
+        "work_root": "/var/lib/retryloom",
+        "approval_path": "/var/lib/retryloom/control/approvals/approval-1.json",
+    }
+    loaded = HostLaunchConfig.parse(json.dumps(config).encode())
+    assert loaded.controller_path == Path(config["controller_path"])
+    assert loaded.approval_path == Path(config["approval_path"])
+
+    with pytest.raises(HostPolicyError, match="schema"):
+        HostLaunchConfig.parse(json.dumps({**config, "caller_path": "/tmp"}).encode())
+    with pytest.raises(HostPolicyError, match="approval path"):
+        HostLaunchConfig.parse(json.dumps({
+            **config, "approval_path": "/tmp/approval-1.json",
+        }).encode())
+
+
+def _forged_registration(tmp_path):
+    identity = NodeIdentity(
+        device=1, inode=2, owner=os.geteuid(), group=os.getegid(), mode=0o600,
+    )
+    return TrustedLaunchRegistration(
+        schema_version=1,
+        config_path=tmp_path / "untrusted-config.json",
+        config_sha256="a" * 64,
+        config_identity=identity,
+        controller_path=tmp_path / "untrusted-controller",
+        controller_sha256="b" * 64,
+        controller_identity=identity,
+    )
+
+
+def _forbid_launch_input_reads(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unregistered launch attempted filesystem access")
+
+    monkeypatch.setattr(host_policy, "_safe_read_absolute", forbidden)
+    monkeypatch.setattr(host_policy, "_safe_directory", forbidden)
+
+
+def test_missing_host_launch_registration_denies_before_candidate_config_approval_reads(
+        monkeypatch):
+    monkeypatch.setattr(host_policy, "_TRUSTED_HOST_LAUNCH_REGISTRATION", None)
+    _forbid_launch_input_reads(monkeypatch)
+
+    with pytest.raises(HostPolicyError, match="deployment_unapproved"):
+        load_trusted_host_launch_config()
+
+
+def test_malformed_host_launch_registration_denies_before_any_read(monkeypatch, tmp_path):
+    malformed = TrustedLaunchRegistration(
+        schema_version=True,
+        config_path=str(tmp_path / "caller-config.json"),
+        config_sha256="not-a-digest",
+        config_identity=object(),
+        controller_path=tmp_path / "caller-controller",
+        controller_sha256="not-a-digest",
+        controller_identity=object(),
+    )
+    monkeypatch.setattr(
+        host_policy, "_TRUSTED_HOST_LAUNCH_REGISTRATION", malformed)
+    _forbid_launch_input_reads(monkeypatch)
+
+    with pytest.raises(HostPolicyError, match="deployment_unapproved"):
+        load_trusted_host_launch_config()
+
+
+def test_caller_paths_and_hashes_cannot_register_a_trusted_launch(
+        monkeypatch, tmp_path):
+    forged = _forged_registration(tmp_path)
+    assert host_policy._TRUSTED_HOST_LAUNCH_REGISTRATION is None
+    monkeypatch.setattr(host_policy, "_TRUSTED_HOST_LAUNCH_REGISTRATION", None)
+    _forbid_launch_input_reads(monkeypatch)
+
+    with pytest.raises(TypeError):
+        load_trusted_host_launch_config(
+            config_path=forged.config_path, config_sha256=forged.config_sha256,
+        )
+    with pytest.raises(HostPolicyError, match="deployment_unapproved"):
+        load_trusted_host_launch_config()
+
+

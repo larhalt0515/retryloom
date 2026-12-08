@@ -1,18 +1,14 @@
-"""Qualification-only adoption-preparation driver (A2 §§3.3, 4.5, 5.1-5.3, 6.2; S2 §6.3).
+"""Qualification-only adoption-preparation driver (A2/A5; S2 §6.3).
 
-The controller (C) side here runs the fixed qualification catalog for a
-verified, never-adopted QualificationCandidate against a separate
-qualification-only supervisor (S) process: ``host_supervisor.py
---qualification``. C and S talk only over the existing A1 /2 C↔S channel and
-the fixed private rendezvous records; each fault scenario gets a fresh S
-process, session and latch. Nothing here uses the production bootstrap or
-approval, registers a deployment, authorization or lease, or dispatches a
-provider. The only files written are private control-session records and
-details (A4 §7 keeps durable socket-evidence export blocked).
+The controller (C) runs the fixed qualification catalog for a verified,
+never-adopted QualificationCandidate against a separate qualification-only
+supervisor (S). C and S use only the existing A1 C↔S channel and private
+rendezvous records. Nothing here uses the production bootstrap or approval,
+registers a deployment, authorization or lease, or dispatches a provider.
 
-No run produces a passing receipt: A2 defines no S→C qualification
-completion event or receipt channel, so a fully observed suite still ends
-``contract_unsupported``.
+Qualification remains fail-closed: the A5 aggregate Completion v2, complete
+private evidence closure, and verified aggregate-session shutdown are not
+implemented, so no run can produce a passing outcome or adoption receipt.
 """
 from __future__ import annotations
 
@@ -835,6 +831,8 @@ def _has_fixed_group_chain(members: list[dict], pgid: int) -> bool:
     if len(group) != 3:
         return False
     by_pid = {item["pid"]: item for item in group}
+    if len(by_pid) != 3:
+        return False
     leader = by_pid.get(pgid)
     if leader is None:
         return False
@@ -842,9 +840,7 @@ def _has_fixed_group_chain(members: list[dict], pgid: int) -> bool:
     if len(children) != 1:
         return False
     grandchild = [item for item in group if item["ppid"] == children[0]["pid"]]
-    return len(grandchild) == 1 and len({
-        tuple(item["started_at"]) for item in group
-    }) == 3
+    return len(grandchild) == 1
 
 
 
@@ -975,9 +971,10 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
     launch_sha = hashlib.sha256(launch_raw).hexdigest()
     deadline = invocation_deadline_ns(suite_deadline, launch["started_at_ns"])
     snapshot, sample = _sample(candidate, control_session, pgid)
-    if not any(member["pid"] == pgid and member["pgid"] == pgid
-               for member in snapshot["members"]):
-        raise ProtocolError("probe leader missing from C snapshot", "probe_failed")
+    leader = next((member for member in snapshot["members"]
+                   if member["pid"] == pgid and member["pgid"] == pgid), None)
+    if leader is None or leader["started_at"] != launch["leader"]["started_at"]:
+        raise ProtocolError("probe leader identity differs from C snapshot", "probe_failed")
     samples, snapshots = [sample], [snapshot]
     host_boundary._publish_controller_record(
         probe_fd, "observer-ready", **binding, payload={
@@ -1004,6 +1001,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         fault_window = None
     triggered_at = None
     before_fault = False
+    group_identities = None
     next_sample_ns = 0
     while True:
         try:
@@ -1025,6 +1023,15 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
             members = snapshot["members"]
             group_valid = (variant != "group" or
                            _has_fixed_group_chain(members, pgid))
+            if variant == "group" and group_valid:
+                observed = {
+                    member["pid"]: tuple(member["started_at"])
+                    for member in members if member["pgid"] == pgid
+                }
+                if group_identities is None:
+                    group_identities = observed
+                else:
+                    group_valid = observed == group_identities
             if (triggered_at is None and sample["started_at_ns"] >= begin_at and
                     any(member["pid"] == pgid for member in members) and group_valid and
                     (variant != "escape" or

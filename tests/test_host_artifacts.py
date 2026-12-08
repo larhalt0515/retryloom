@@ -5,8 +5,9 @@ import json
 
 import pytest
 
-from retryloom.replay import host_policy as policy
+from retryloom.replay import host_policy as policy, host_protocol
 from retryloom.replay.host_policy import HostPolicyError
+import test_host_protocol as protocol_fixtures
 
 
 DIGEST = "a" * 64
@@ -28,6 +29,158 @@ def _identity(inode=1, mode=0o600):
 
 def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _canonical_json(value):
+    return _json(value) + b"\n"
+
+
+def _blob(raw):
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+
+def _artifact(name, raw):
+    return {"path": f"/synthetic/{name}", **_blob(raw)}
+
+
+def _qualification_fixture(mode):
+    if mode == "provider":
+        request_value = protocol_fixtures._request(
+            operation="run", host_auth_opt_in=True,
+            auth_names=[host_protocol.AUTH_NAME])
+    else:
+        layout = protocol_fixtures._layout("required_check")
+        request_value = protocol_fixtures._request(
+            operation="check", layout=layout,
+            layout_identity_sha256=host_protocol.layout_identity_sha256(layout),
+            model=None, auth_names=[], host_auth_opt_in=False,
+            timeout_ns=60_000_000_000, prompt_sha256=None, prompt_bytes=0,
+            check_id="unit-tests", check_argv_sha256=DIGEST)
+    request = host_protocol.validate_request(request_value)
+    run_id = "e" * 32 if mode == "provider" else "d" * 32
+    nonce = "f" * 64 if mode == "provider" else "c" * 64
+    request_sha256 = host_protocol.request_sha256_for(request, run_id, nonce)
+    context = {
+        "schema_version": 1, "run_id": run_id, "nonce": nonce,
+        "request": host_protocol.request_wire(request),
+        "request_sha256": request_sha256, "case_id": "case-a",
+        "condition": "CONTROL", "run_number": request.seed + 1,
+        "parent_run_request_sha256": DIGEST if mode == "check" else None,
+        "other_run_roots": [],
+    }
+    policy.validate_operation_context(context)
+    context_raw = _canonical_json(context)
+    context_sha256 = hashlib.sha256(context_raw).hexdigest()
+    expected_ids = tuple(
+        test_id for test_id in policy._QUALIFICATION_IDS
+        if mode == "check" or test_id != "check_network"
+    )
+    evidence = {}
+    bundles = []
+    observation_raws = []
+    for test_id in expected_ids:
+        detail_raw = f"synthetic detail for {mode}/{test_id}".encode()
+        detail_sha256 = hashlib.sha256(detail_raw).hexdigest()
+        evidence[detail_sha256] = detail_raw
+        bundle = {
+            "schema_version": 1, "test_id": test_id,
+            "observations": [{
+                "operation": "read", "target_role": "runtime", "target_id": "runtime",
+                "result": "allowed", "errno": None,
+                "before": {"kind": "file", "identity": _identity(),
+                           "bytes_sha256": DIGEST},
+                "after": {"kind": "file", "identity": _identity(),
+                          "bytes_sha256": DIGEST},
+                "detail_sha256": detail_sha256,
+            }],
+        }
+        bundles.append(bundle)
+        observation_raws.append(_canonical_json(bundle))
+    observations_container = {
+        "schema_version": 1, "run_id": run_id,
+        "request_sha256": request_sha256, "bundles": bundles,
+    }
+    observations_raw = _canonical_json(observations_container)
+    evidence[hashlib.sha256(observations_raw).hexdigest()] = observations_raw
+    receipt = {
+        "schema_version": 2, "scope": "offline_host_policy_probe",
+        "request_sha256": request_sha256, "deployment_sha256": DIGEST,
+        "policy_sha256": request.policy_sha256,
+        "runtime_inventory_sha256": DIGEST,
+        "layout_identity_sha256": request.layout_identity_sha256,
+        "probe_suite_sha256": DIGEST, "run_id": run_id,
+        "results": [{
+            "test_id": test_id, "status": "pass",
+            "evidence_sha256": policy.canonical_sha256(bundle),
+        } for test_id, bundle in zip(expected_ids, bundles)],
+        "auth_forwarded": False, "provider_dispatched": False,
+        "external_communication_observed": False,
+        "fixture_cleanup_complete": True, "passed": True,
+    }
+    receipt_raw = _canonical_json(receipt)
+    invocation_count = 26 if mode == "provider" else 27
+    suite_cleanup = {
+        "schema_version": 2, "run_id": run_id, "nonce": nonce,
+        "request_sha256": request_sha256,
+        "cleanup_sha256": [
+            hashlib.sha256(f"{mode}-cleanup-{i}".encode()).hexdigest()
+            for i in range(invocation_count)],
+        "invocation_evidence_sha256": [
+            hashlib.sha256(f"{mode}-invocation-{i}".encode()).hexdigest()
+            for i in range(invocation_count)],
+        "fixture_cleanup_complete": True, "protected_entries_restored": True,
+        "final_layout_identity_sha256": request.layout_identity_sha256,
+    }
+    suite_cleanup_raw = _canonical_json(suite_cleanup)
+    evidence[hashlib.sha256(suite_cleanup_raw).hexdigest()] = suite_cleanup_raw
+    transcript_raws = {
+        "c_to_s": f"synthetic C-to-S {mode}".encode(),
+        "s_to_c": f"synthetic S-to-C {mode}".encode(),
+    }
+    for raw in transcript_raws.values():
+        evidence[hashlib.sha256(raw).hexdigest()] = raw
+    observer_control_raw = f"synthetic observer control {mode}".encode()
+    observer_control_sha256 = hashlib.sha256(observer_control_raw).hexdigest()
+    evidence[observer_control_sha256] = observer_control_raw
+    completion = {
+        "schema_version": 2, "scope": "qualification",
+        "qualification_context_sha256": context_sha256,
+        "receipt": _blob(receipt_raw), "observations": _blob(observations_raw),
+        "suite_cleanup": _blob(suite_cleanup_raw),
+        "aggregate_session": {
+            "context_sha256": context_sha256,
+            "supervisor": {"pid": 42, "ppid": 1, "pgid": 42, "started_at": [1, 0]},
+            "c_to_s": _blob(transcript_raws["c_to_s"]),
+            "s_to_c": _blob(transcript_raws["s_to_c"]),
+            "started_at_ns": 1, "exited_at_ns": 2, "returncode": 0,
+            "stderr_bytes": 0, "stderr_diagnostic": "empty",
+            "pipe_drain_complete": True,
+        },
+        "observer_control_sha256": observer_control_sha256,
+        "machine_id_sha256": DIGEST, "boot_id": "synthetic-boot",
+        "completed_invocation_ids": [f"{i:08x}" for i in range(invocation_count)],
+        "failure_code": None, "secondary_codes": [],
+        "persistence_complete": True, "passed": True,
+    }
+    completion_raw = _canonical_json(completion)
+    review_row = {
+        "mode": mode, "profile_sha256": DIGEST, "suite_sha256": DIGEST,
+        "context": _artifact(f"{mode}-context", context_raw),
+        "receipt": _artifact(f"{mode}-receipt", receipt_raw),
+        "observations": [
+            _artifact(f"{mode}-observation-{test_id}", raw)
+            for test_id, raw in zip(expected_ids, observation_raws)],
+        "completion": _artifact(f"{mode}-completion", completion_raw),
+    }
+    return {
+        "review_row": review_row, "context_raw": context_raw,
+        "receipt": receipt, "receipt_raw": receipt_raw, "bundles": bundles,
+        "observation_raws": observation_raws,
+        "observations_container": observations_container,
+        "observations_raw": observations_raw, "suite_cleanup": suite_cleanup,
+        "suite_cleanup_raw": suite_cleanup_raw, "completion": completion,
+        "completion_raw": completion_raw, "evidence": evidence,
+    }
 
 
 def _schemas():
@@ -189,43 +342,22 @@ def _schemas():
             "normal_home", "normal_codex_home", "run_parent", "seed_repository",
             "seed_state_root", "seed_git")},
     }
-    observation = {
-        "schema_version": 1, "test_id": policy._QUALIFICATION_IDS[0],
-        "observations": [{"operation": "read", "target_role": "runtime",
-                           "target_id": "runtime", "result": "allowed", "errno": None,
-                           "before": {"kind": "file", "identity": _identity(),
-                                      "bytes_sha256": DIGEST},
-                           "after": {"kind": "file", "identity": _identity(),
-                                     "bytes_sha256": DIGEST},
-                           "detail_sha256": DIGEST}],
+    qualification_fixtures = {
+        mode: _qualification_fixture(mode) for mode in ("provider", "check")
     }
-    provider_ids = tuple(item for item in policy._QUALIFICATION_IDS
-                         if item != "check_network")
-    receipt = {"schema_version": 2, "scope": "offline_host_policy_probe",
-               "request_sha256": DIGEST, "deployment_sha256": DIGEST,
-               "policy_sha256": DIGEST, "runtime_inventory_sha256": DIGEST,
-               "layout_identity_sha256": DIGEST, "probe_suite_sha256": DIGEST,
-               "run_id": "e" * 32,
-               "results": [{"test_id": test_id, "status": "pass",
-                            "evidence_sha256": DIGEST} for test_id in provider_ids],
-               "auth_forwarded": False, "provider_dispatched": False,
-               "external_communication_observed": False,
-               "fixture_cleanup_complete": True, "passed": True}
+    provider_fixture = qualification_fixtures["provider"]
     monotonic = {"schema_version": 1, "platform": PLATFORM,
                  "runtime_inventory_sha256": DIGEST, "machine_id_sha256": DIGEST,
                  "boot_id": "synthetic-boot", "samples": [
                      {"controller_sent_ns": n, "supervisor_observed_ns": n + 1,
                       "controller_received_ns": n + 2} for n in (1, 4, 7)]}
-    review = {"schema_version": 1, "deployment_sha256": DIGEST,
+    review = {"schema_version": 2, "deployment_sha256": DIGEST,
               "source_inventory_sha256": DIGEST,
               "supervisor_manifest_sha256": DIGEST,
               "runtime_inventory_sha256": DIGEST, "closure_evidence_sha256": DIGEST,
               "config_review_sha256": DIGEST, "monotonic_evidence_sha256": DIGEST,
               "qualification": [
-                  {"mode": mode, "profile_sha256": DIGEST, "suite_sha256": DIGEST,
-                   "context": _ref(f"{mode}-context"),
-                   "receipt": _ref(f"{mode}-receipt"),
-                   "observations": [_ref(f"{mode}-observation-{n}") for n in range(2)]}
+                  qualification_fixtures[mode]["review_row"]
                   for mode in ("provider", "check")],
               }
     manifest = {"schema_version": 2, "implementation_version": "2.0.0",
@@ -248,10 +380,16 @@ def _schemas():
         "runtime": runtime, "deployment": deployment, "configuration": config,
         "inputs": inputs, "policy": policy_descriptor, "allowance": allowance,
         "config_manifest": config_manifest, "probe_suite": probe_suite,
-        "observation": observation, "receipt": receipt, "version": version_evidence,
+        "observation": provider_fixture["bundles"][0],
+        "receipt": provider_fixture["receipt"],
+        "completion": provider_fixture["completion"],
+        "observations_container": provider_fixture["observations_container"],
+        "suite_cleanup": provider_fixture["suite_cleanup"],
         "monotonic": monotonic, "review": review, "manifest": manifest,
-        "approval": approval, "allowance_review": allowance_review,
+        "approval": approval, "version": version_evidence,
+        "allowance_review": allowance_review,
         "config_discovery": config_discovery,
+        "qualification_fixtures": qualification_fixtures,
     }
 
 
@@ -279,6 +417,15 @@ def _schema_cases(docs):
         ("build provenance", docs["build_provenance"],
          lambda value: policy.validate_build_provenance(value, wheel_source)),
         ("monotonic evidence", docs["monotonic"], policy.validate_monotonic_evidence),
+        ("qualification completion", docs["completion"],
+         policy._validate_qualification_completion),
+        ("probe observations container", docs["observations_container"],
+         lambda value: policy._validate_probe_observations_container(
+             value, expected_result_ids=tuple(
+                 item for item in policy._QUALIFICATION_IDS
+                 if item != "check_network"))),
+        ("qualification suite cleanup", docs["suite_cleanup"],
+         policy._validate_qualification_suite_cleanup),
         ("review evidence", docs["review"], policy.validate_review_evidence),
         ("allowance review", docs["allowance_review"], policy._validate_allowance_review),
         ("config discovery evidence", docs["config_discovery"],
@@ -298,7 +445,7 @@ def test_each_stage2_closed_schema_accepts_synthetic_fixture(tmp_path):
             pytest.fail(f"{name} synthetic fixture rejected: {exc}")
 
 
-@pytest.mark.parametrize("schema_index", range(20))
+@pytest.mark.parametrize("schema_index", range(len(_schema_cases(_schemas()))))
 def test_each_stage2_closed_schema_rejects_unknown_and_missing_fields(
         tmp_path, schema_index):
     name, value, validate = _schema_cases(_schemas())[schema_index]
@@ -324,3 +471,89 @@ def test_nested_schema_fields_are_closed_and_semantically_typed():
     observation["observations"][0]["errno"] = True
     with pytest.raises(HostPolicyError):
         policy.validate_observation_bundle(observation)
+
+
+def test_review_evidence_v1_and_missing_completion_are_rejected():
+    review = copy.deepcopy(_schemas()["review"])
+    review["schema_version"] = 1
+    with pytest.raises(HostPolicyError, match="unsupported review evidence version"):
+        policy.validate_review_evidence(review)
+    review["schema_version"] = 2
+    review["qualification"][0].pop("completion")
+    with pytest.raises(HostPolicyError, match="invalid qualification schema"):
+        policy.validate_review_evidence(review)
+
+
+def test_completion_and_suite_cleanup_reject_old_or_inconsistent_records():
+    docs = _schemas()
+    completion = copy.deepcopy(docs["completion"])
+    completion["schema_version"] = 1
+    with pytest.raises(HostPolicyError, match="unsupported qualification completion version"):
+        policy._validate_qualification_completion(completion)
+    completion = copy.deepcopy(docs["completion"])
+    completion["aggregate_session"]["returncode"] = 1
+    with pytest.raises(HostPolicyError, match="pass lacks success evidence"):
+        policy._validate_qualification_completion(completion)
+    cleanup = copy.deepcopy(docs["suite_cleanup"])
+    cleanup["schema_version"] = 1
+    with pytest.raises(HostPolicyError, match="unsupported qualification suite cleanup version"):
+        policy._validate_qualification_suite_cleanup(cleanup)
+
+
+def _install_synthetic_qualification_reads(monkeypatch, docs):
+    artifacts = {}
+    evidence = {}
+    for fixture in docs["qualification_fixtures"].values():
+        row = fixture["review_row"]
+        artifacts[row["context"]["path"]] = fixture["context_raw"]
+        artifacts[row["receipt"]["path"]] = fixture["receipt_raw"]
+        artifacts[row["completion"]["path"]] = fixture["completion_raw"]
+        for ref, raw in zip(row["observations"], fixture["observation_raws"]):
+            artifacts[ref["path"]] = raw
+        evidence.update(fixture["evidence"])
+
+    def raw_for(reference, limit):
+        raw = artifacts[reference["path"]]
+        if (len(raw) > limit or len(raw) != reference["bytes"] or
+                hashlib.sha256(raw).hexdigest() != reference["sha256"]):
+            raise HostPolicyError("synthetic artifact reference mismatch")
+        return raw
+
+    monkeypatch.setattr(
+        policy, "_read_ref",
+        lambda reference, _label, limit, **_kwargs: (
+            raw_for(reference, limit), reference["sha256"]))
+    monkeypatch.setattr(
+        policy, "_read_json_ref",
+        lambda reference, _label, limit: (
+            raw_for(reference, limit), policy._decode_json(raw_for(reference, limit), limit)))
+    monkeypatch.setattr(
+        policy, "_read_evidence",
+        lambda _work_root, digest: evidence[digest])
+
+
+def test_synthetic_completion_closure_keeps_adoption_blocked(monkeypatch, tmp_path):
+    docs = _schemas()
+    _install_synthetic_qualification_reads(monkeypatch, docs)
+    blockers = []
+    policy._verify_qualification(
+        docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path, blockers)
+    assert blockers == [
+        "qualification_context_not_independently_bound",
+        "qualification_context_not_independently_bound",
+    ]
+
+
+def test_synthetic_completion_must_bind_review_receipt(monkeypatch, tmp_path):
+    docs = _schemas()
+    fixture = docs["qualification_fixtures"]["provider"]
+    completion = copy.deepcopy(fixture["completion"])
+    completion["receipt"]["sha256"] = "0" * 64
+    fixture["completion"] = completion
+    fixture["completion_raw"] = _canonical_json(completion)
+    fixture["review_row"]["completion"] = _artifact(
+        "provider-completion", fixture["completion_raw"])
+    _install_synthetic_qualification_reads(monkeypatch, docs)
+    with pytest.raises(HostPolicyError, match="completion receipt binding mismatch"):
+        policy._verify_qualification(
+            docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path, [])
