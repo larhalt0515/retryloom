@@ -644,7 +644,7 @@ def test_incomplete_wiring_refuses_supervisor_and_observer_spawns(monkeypatch):
     with pytest.raises(ProtocolError) as supervisor_error:
         hq._QualificationSupervisor.start(None, None, None, None, None, None)
     with pytest.raises(ProtocolError) as observer_error:
-        hq._sample(None, None, 1)
+        hq._sample(None, None, 1, audit=None)
     assert supervisor_error.value.code == "contract_unsupported"
     assert observer_error.value.code == "contract_unsupported"
     assert launches == []

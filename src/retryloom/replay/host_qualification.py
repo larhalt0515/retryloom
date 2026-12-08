@@ -235,7 +235,7 @@ class QualificationRegistry:
     __slots__ = ("_lock", "_candidate", "_request", "_mode", "_catalog", "_context",
                  "_context_raw", "_context_sha256", "_session", "_latch",
                  "_suite_deadline_ns", "_scenarios", "_records", "_drivers",
-                 "_run_ids", "_nonces", "_ran")
+                 "_run_ids", "_nonces", "_ran", "_observer_ledger")
 
     def __init__(self, candidate, request, *, case_id, condition, run_number,
                  parent_run_request_sha256, other_run_roots):
@@ -286,6 +286,7 @@ class QualificationRegistry:
             ("_suite_deadline_ns",
              time.monotonic_ns() + QUALIFICATION_SUITE_TIMEOUT_NS),
             ("_scenarios", {}), ("_records", {}), ("_drivers", {}),
+            ("_observer_ledger", host_probe.LaunchAuditLedger("observer")),
             ("_run_ids", {run_id}), ("_nonces", {nonce}), ("_ran", [False]),
         ):
             object.__setattr__(self, name, value)
@@ -931,14 +932,35 @@ def _read_fault_supervisor_cleanup(probe_fd, binding, cleanup_sha256, layout_ide
     return digest
 
 
-def _sample(candidate, control_session, pgid, *, complete_group=False):
+def _validate_fault_controller_cleanup(
+    probe_fd, binding, cleanup_sha256, layout_identity_sha256, controller_sha256,
+):
+    cleanup_record, _ = host_boundary._read_probe_record(
+        probe_fd, f"{binding['invocation_id']}.cleanup.json", cleanup_sha256,
+        require_ready=False)
+    cleanup = host_boundary._probe_record_payload(cleanup_record, **binding)
+    host_boundary._validate_probe_payload("cleanup", cleanup, phase="qualification")
+    observation, _ = host_boundary._read_probe_detail(
+        probe_fd, cleanup["cleanup_observation_sha256"])
+    if (cleanup["controller_sha256"] != controller_sha256 or
+            cleanup["fixture_cleanup_complete"] is not True or
+            cleanup["escrow_state"] != "not_used" or cleanup["failure_code"] is not None or
+            observation != {
+                "schema_version": 1, "invocation_id": binding["invocation_id"],
+                "after": [], "layout_identity_sha256": layout_identity_sha256,
+                "escrow_state": "not_used",
+            }):
+        raise ProtocolError("controller cleanup evidence mismatch", "cleanup_unverified")
+
+
+def _sample(candidate, control_session, pgid, *, audit, complete_group=False):
     raise ProtocolError("qualification observer evidence closure is unsupported",
                         "contract_unsupported")
     snapshot, members = host_boundary._controller_process_snapshot(
         pgid, complete_group=complete_group,
     )
     sample = host_boundary._run_controller_observer_sample(
-        candidate, control_session, pgid, members)
+        candidate, control_session, pgid, members, audit=audit)
     if sample["status"] != "clear":
         raise ProtocolError("probe group opened a network socket", "probe_failed")
     return snapshot, sample
@@ -1104,19 +1126,22 @@ def _following_dispatches(supervisor_pid: int) -> int:
 
 def _run_fault(registry, invocation, *, control_session, qualification_fd, probe_fd):
     registry.expected_fault_cause(invocation)
+    observer_audit = registry._observer_ledger.open(invocation[0])
     scenario = registry.issue_scenario(invocation[0])
     supervisor = _QualificationSupervisor.start(
         registry, control_session, qualification_fd, scenario.context_raw,
         scenario.session, invocation[0])
     try:
         _drive_fault(registry, scenario, supervisor, control_session=control_session,
-                     probe_fd=probe_fd)
+                     probe_fd=probe_fd, observer_audit=observer_audit)
+        observer_audit.seal()
     finally:
         supervisor.abort(send_cancel_on_failure=not (
             invocation[1] == "pgid_stop" and invocation[2] == "group"))
 
 
-def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
+def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
+                 observer_audit):
     request, candidate = registry._request, registry._candidate
     invocation = scenario.invocation
     invocation_id, test_id, variant, repetition = invocation
@@ -1151,7 +1176,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
     pgid = launch["pgid"]
     launch_sha = hashlib.sha256(launch_raw).hexdigest()
     deadline = invocation_deadline_ns(suite_deadline, launch["started_at_ns"])
-    snapshot, sample = _sample(candidate, control_session, pgid)
+    snapshot, sample = _sample(candidate, control_session, pgid, audit=observer_audit)
     leader = next((member for member in snapshot["members"]
                    if member["pid"] == pgid and member["pgid"] == pgid), None)
     if leader is None or leader["started_at"] != launch["leader"]["started_at"]:
@@ -1204,7 +1229,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
             raise ProtocolError("insufficient invocation time for clear sample",
                                 "probe_failed")
         clear_snapshot, clear_sample = _sample(
-            candidate, control_session, pgid, complete_group=True,
+            candidate, control_session, pgid, audit=observer_audit, complete_group=True,
         )
         if (clear_snapshot["complete"] is not True or
                 clear_snapshot["members"] != group_ready_snapshot["members"] or
@@ -1237,6 +1262,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
                                 "probe_failed")
         supervisor.cancel("caller_cancelled", deadline)
         triggered_at = time.monotonic_ns()
+        observer_audit.latch_fault(triggered_at)
         if triggered_at >= deadline:
             raise ProtocolError("group cancel reached the invocation deadline",
                                 "probe_failed")
@@ -1245,6 +1271,9 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         try:
             stopped_record, stopped_raw = host_boundary._read_probe_record(
                 probe_fd, f"{invocation_id}.stopped.json", None)
+            if triggered_at is None:
+                triggered_at = time.monotonic_ns()
+                observer_audit.latch_fault(triggered_at)
             break
         except ProtocolError as error:
             if getattr(error, "native_errno", None) != errno.ENOENT:
@@ -1252,9 +1281,8 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         now = time.monotonic_ns()
         if now >= deadline + QUALIFICATION_STOP_DRAIN_NS:
             raise ProtocolError("fault scenario stop was not reported", "probe_failed")
-        if (not (variant == "group" and triggered_at is not None) and
-                now >= next_sample_ns and len(samples) < 1024):
-            snapshot, sample = _sample(candidate, control_session, pgid)
+        if (triggered_at is None and now >= next_sample_ns and len(samples) < 1024):
+            snapshot, sample = _sample(candidate, control_session, pgid, audit=observer_audit)
             samples.append(sample)
             if len(snapshots) < 128:
                 snapshots.append(snapshot)
@@ -1283,6 +1311,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
             else:
                 supervisor.close_input()
             triggered_at = time.monotonic_ns()
+            observer_audit.latch_fault(triggered_at)
         time.sleep(0.002)
 
     stopped = host_boundary._probe_record_payload(
@@ -1292,6 +1321,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         raise ProtocolError("stopped record does not bind launch", "input_binding_mismatch")
     if stopped["stderr_sha256"] is None:
         raise ProtocolError("probe stderr raw evidence is unavailable", "probe_failed")
+    output_raw = host_boundary._read_probe_output(probe_fd, invocation_id)
     stderr_raw = host_boundary._read_probe_output(
         probe_fd, invocation_id, suffix=".stderr.bin")
     if (len(output_raw) != stopped["output_bytes"] or
@@ -1354,6 +1384,9 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd):
         })
     host_boundary._wait_probe_cleanup_validation(
         probe_fd, invocation_id, supervisor.process, suite_deadline)
+    _validate_fault_controller_cleanup(
+        probe_fd, binding, cleanup_record_sha, request.layout_identity_sha256,
+        controller_sha)
     _read_fault_supervisor_cleanup(
         probe_fd, binding, cleanup_record_sha, request.layout_identity_sha256)
     if supervisor.finish(time.monotonic_ns() + QUALIFICATION_STOP_DRAIN_NS) != 0:
@@ -1429,6 +1462,7 @@ def run_qualification_suite(registry: QualificationRegistry, *,
                     host_boundary._controller_hold_fixture_directories(
                         fixtures, control_session, probe_path, request.layout.identities)
                 try:
+                    observer_audit = registry._observer_ledger.open(invocation[0])
                     _, protected_escrow = host_boundary._controller_run_probe_invocation(
                         deployment=candidate, request=request, context=registry._context,
                         invocation=invocation, fixture_id=fixture_id,
@@ -1437,7 +1471,9 @@ def run_qualification_suite(registry: QualificationRegistry, *,
                         prepare_deadline_ns=registry.suite_deadline_ns,
                         protected_escrow=protected_escrow, escrow_holder=escrow_holder,
                         phase="qualification", qualification_supervisor=aggregate,
+                        observer_audit=observer_audit,
                     )
+                    observer_audit.seal()
                 finally:
                     fixtures.close()
                     fixtures = None
