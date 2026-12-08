@@ -41,20 +41,21 @@ commit `6054e358d55a7f6d9377f456064b3b17d227c1e9`は`host_probe.py`と`tests/tes
 
 Python `3.14.6`、Retryloom `0.1.0`、pytest `8.4.2`。
 
-直接影響する5-file suiteを最後のコード編集後に実行した:
+leaf validator追加後の5-file suiteを、後続のC phase guard追加前に実行した:
 
 ```text
 ./.venv/bin/python -m pytest -q tests/test_host_probe.py tests/test_host_qualification.py tests/test_host_boundary.py tests/test_host_supervisor_ipc.py tests/test_host_supervisor_macos.py
 367 passed in 12.65s; exit 0
+```
 
-phase guardを含む直接影響の`tests/test_host_boundary.py`を実行した:
+phase guard後の直接影響test:
 
 ```text
 ./.venv/bin/python -m pytest -q tests/test_host_boundary.py
 66 passed in 3.65s; exit 0
 ```
 
-追補6 §9.2の対象14ファイルと未追跡issuance testを実行した:
+追補6 §9.2の対象14ファイルと未追跡issuance testを最終candidateで実行した:
 
 ```text
 ./.venv/bin/python -m pytest -q tests/test_host_qualification.py tests/test_host_probe.py tests/test_host_boundary.py tests/test_host_policy.py tests/test_host_protocol.py tests/test_host_artifacts.py tests/test_host_supervisor_ipc.py tests/test_host_supervisor_macos.py tests/test_host_deployment_pin.py tests/test_host_phase3_runner.py tests/test_host_phase4.py tests/test_host_auth_environment.py tests/test_host_operation_issuance.py tests/test_cli.py
