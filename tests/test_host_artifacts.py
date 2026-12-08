@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from retryloom.replay import host_policy as policy, host_protocol
+from retryloom.replay import host_policy as policy, host_probe, host_protocol
 from retryloom.replay.host_policy import HostPolicyError
 import test_host_protocol as protocol_fixtures
 
@@ -43,7 +43,47 @@ def _artifact(name, raw):
     return {"path": f"/synthetic/{name}", **_blob(raw)}
 
 
-def _qualification_fixture(mode):
+def _synthetic_detail(invocation, context, context_sha256, evidence):
+    """Schema-valid Detail v1; its auxiliary Invocation edge stays untraversed."""
+    invocation_id, test_id, variant, repetition = invocation
+    detail = {
+        "schema_version": 1, "invocation_id": invocation_id, "ordinal": 0,
+        "child": None, "driver": None, "qualification_scenario_sha256": None,
+        "controller_before": None, "controller_after": None,
+        "supervisor_before": None, "supervisor_after": None,
+        "auxiliary_sha256": [hashlib.sha256(
+            f"untraversed-invocation-{invocation_id}".encode()).hexdigest()],
+    }
+    if test_id not in host_probe.QUALIFICATION_FAULT_TESTS:
+        detail["child"] = {
+            "operation": "read", "target_role": "runtime", "target_id": "runtime",
+            "result": "allowed", "errno": None, "read_bytes": 0,
+            "read_sha256": None, "fd_numbers": [], "env_names": [], "processes": [],
+        }
+        return detail
+    operation, role, target_id = host_probe.driver_observation_target(test_id, variant)
+    empty = hashlib.sha256(b"").hexdigest()
+    detail["driver"] = {
+        "operation": operation, "target_role": role, "target_id": target_id,
+        "result": "allowed", "errno": None, "stdout_bytes": 0, "stderr_bytes": 0,
+        "stdout_sha256": empty, "stderr_sha256": empty, "failure_code": None,
+        "stop": protocol_fixtures._stopped(), "pipe_drain_complete": True,
+        "following_dispatches": 0,
+    }
+    scenario_raw = _canonical_json({
+        "schema_version": 1, "qualification_context_sha256": context_sha256,
+        "qualification_request_sha256": context["request_sha256"],
+        "invocation_id": invocation_id, "test_id": test_id, "variant": variant,
+        "repetition": repetition, "context": context,
+        "fixture_plan_sha256": DIGEST,
+    })
+    scenario_sha256 = hashlib.sha256(scenario_raw).hexdigest()
+    evidence[scenario_sha256] = scenario_raw
+    detail["qualification_scenario_sha256"] = scenario_sha256
+    return detail
+
+
+def _qualification_fixture(mode, untyped=None):
     if mode == "provider":
         request_value = protocol_fixtures._request(
             operation="run", host_auth_opt_in=True,
@@ -78,8 +118,15 @@ def _qualification_fixture(mode):
     evidence = {}
     bundles = []
     observation_raws = []
+    catalog = host_probe._probe_invocations("qualification", mode)
     for test_id in expected_ids:
-        detail_raw = f"synthetic detail for {mode}/{test_id}".encode()
+        detail = _synthetic_detail(
+            next(item for item in catalog if item[1] == test_id),
+            context, context_sha256, evidence)
+        if untyped == "ordinal":
+            detail["ordinal"] = 1
+        detail_raw = (f"synthetic detail for {mode}/{test_id}".encode()
+                      if untyped == "detail" else _canonical_json(detail))
         detail_sha256 = hashlib.sha256(detail_raw).hexdigest()
         evidence[detail_sha256] = detail_raw
         bundle = {
@@ -139,7 +186,14 @@ def _qualification_fixture(mode):
     }
     for raw in transcript_raws.values():
         evidence[hashlib.sha256(raw).hexdigest()] = raw
-    observer_control_raw = f"synthetic observer control {mode}".encode()
+    observer_control_raw = f"synthetic observer control {mode}".encode() if (
+        untyped == "observer_control") else _canonical_json({
+        "schema_version": 2, "contract_id": host_probe.OBSERVER_CONTROL_CONTRACT_ID,
+        "qualification_context_sha256": context_sha256,
+        "runtime_inventory_sha256": DIGEST, "tool_sha256": DIGEST,
+        "trials": [hashlib.sha256(f"{mode}-trial-{i}".encode()).hexdigest()
+                   for i in range(3)],
+    })
     observer_control_sha256 = hashlib.sha256(observer_control_raw).hexdigest()
     evidence[observer_control_sha256] = observer_control_raw
     completion = {
@@ -183,7 +237,7 @@ def _qualification_fixture(mode):
     }
 
 
-def _schemas():
+def _schemas(untyped=None):
     tools = sorted(policy._TOOLS)
     files = []
     tool_rows = []
@@ -343,7 +397,7 @@ def _schemas():
             "seed_state_root", "seed_git")},
     }
     qualification_fixtures = {
-        mode: _qualification_fixture(mode) for mode in ("provider", "check")
+        mode: _qualification_fixture(mode, untyped) for mode in ("provider", "check")
     }
     provider_fixture = qualification_fixtures["provider"]
     monotonic = {"schema_version": 1, "platform": PLATFORM,
@@ -540,8 +594,26 @@ def test_synthetic_completion_closure_keeps_adoption_blocked(monkeypatch, tmp_pa
         docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path, blockers)
     assert blockers == [
         "qualification_context_not_independently_bound",
+        "qualification_evidence_closure_unsupported",
         "qualification_context_not_independently_bound",
+        "qualification_evidence_closure_unsupported",
     ]
+
+
+@pytest.mark.parametrize("untyped, message", [
+    ("observer_control", "invalid evidence record encoding"),
+    ("detail", "invalid evidence record encoding"),
+    ("ordinal", "detail does not match its test"),
+])
+def test_synthetic_completion_rejects_untyped_evidence_bytes(
+        monkeypatch, tmp_path, untyped, message):
+    docs = _schemas(untyped)
+    _install_synthetic_qualification_reads(monkeypatch, docs)
+    blockers = []
+    with pytest.raises(HostPolicyError, match=message):
+        policy._verify_qualification(
+            docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path, blockers)
+    assert "qualification_evidence_closure_unsupported" not in blockers
 
 
 def test_synthetic_completion_must_bind_review_receipt(monkeypatch, tmp_path):

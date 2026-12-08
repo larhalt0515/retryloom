@@ -2422,102 +2422,202 @@ def _verify_qualification(review: dict, suite_sha256: str,
                           deployment_sha256: str, runtime_sha256: str,
                           monotonic: dict, work_root: Path,
                           blockers: list[str]) -> None:
+    """Resolve every typed edge of the review qualification rows.
+
+    Each edge declared by the evidence registry is either resolved through its
+    registered validator or, when its traversal is deferred to the A6 §9.1
+    phase-4 verifier, recorded as `qualification_evidence_closure_unsupported`.
+    """
+    from . import host_evidence, host_probe
+
     for qualification in review["qualification"]:
         mode = qualification["mode"]
-        raw_context, _ = _read_ref(
-            qualification["context"], f"{mode} operation context", _MAX_REVIEW_BYTES)
-        try:
-            context = decode_operation_context(raw_context)
-        except HostPolicyError:
-            raise HostPolicyError("invalid qualification context") from None
-        context_sha256 = hashlib.sha256(raw_context).hexdigest()
-        blockers.append("qualification_context_not_independently_bound")
-
-        receipt_raw, receipt = _read_json_ref(
-            qualification["receipt"], f"{mode} probe receipt", _MAX_REVIEW_BYTES)
         expected_ids = tuple(
             item for item in _QUALIFICATION_IDS
             if mode == "check" or item != "check_network"
         )
-        validate_probe_receipt_v2(receipt, expected_result_ids=expected_ids)
-        request = context["request"]
-        if (receipt["deployment_sha256"] != deployment_sha256 or
-                receipt["runtime_inventory_sha256"] != runtime_sha256 or
-                receipt["probe_suite_sha256"] != suite_sha256 or
-                qualification["suite_sha256"] != suite_sha256 or
-                receipt["run_id"] != context["run_id"] or
-                receipt["request_sha256"] != context["request_sha256"] or
-                receipt["policy_sha256"] != request["policy_sha256"] or
-                (mode == "check") != (request["operation"] == "check") or
-                receipt["layout_identity_sha256"] != request["layout_identity_sha256"]):
-            raise HostPolicyError("qualification receipt binding mismatch")
-        _require_canonical_record(receipt_raw, receipt, "qualification receipt")
+        catalog = {item[0]: item for item in
+                   host_probe._probe_invocations("qualification", mode)}
+        state: dict = {"deferred": False}
 
-        completion_raw, completion = _read_json_ref(
-            qualification["completion"], f"{mode} qualification completion",
-            _MAX_COMPLETION_BYTES)
-        completion = _validate_qualification_completion(completion)
-        _require_canonical_record(completion_raw, completion, "qualification completion")
-        if (completion["qualification_context_sha256"] != context_sha256 or
-                completion["aggregate_session"]["context_sha256"] != context_sha256 or
-                completion["machine_id_sha256"] != monotonic["machine_id_sha256"] or
-                completion["boot_id"] != monotonic["boot_id"]):
-            raise HostPolicyError("qualification completion context binding mismatch")
-        _check_blob_bytes(
-            completion["receipt"], receipt_raw, "completion receipt")
-        for name in ("c_to_s", "s_to_c"):
-            _read_blob_evidence(
-                work_root, completion["aggregate_session"][name],
-                f"{mode} aggregate transcript {name}", 1 << 20)
-        observer_control = _read_evidence(
-            work_root, completion["observer_control_sha256"])
-        if len(observer_control) > 65_536:
-            raise HostPolicyError("observer control evidence exceeds size limit")
+        def visit(source, value, handlers):
+            if host_evidence.consume(source, value, handlers):
+                state["deferred"] = True
 
-        observations_raw = _read_blob_evidence(
-            work_root, completion["observations"],
-            f"{mode} qualification observations", _MAX_REVIEW_BYTES)
-        observations_container = _decode_json(observations_raw, _MAX_REVIEW_BYTES)
-        observations_container = _validate_probe_observations_container(
-            observations_container, expected_result_ids=expected_ids)
-        _require_canonical_record(
-            observations_raw, observations_container, "qualification observations")
-        if (observations_container["run_id"] != receipt["run_id"] or
-                observations_container["request_sha256"] != receipt["request_sha256"]):
-            raise HostPolicyError("qualification observations binding mismatch")
+        def json_artifact(edge_name, ref, label, limit, context=None):
+            edge = host_evidence._EDGES_BY_NAME[edge_name]
+            raw, _ = _read_ref(ref, label, limit)
+            _, value = host_evidence.resolve(edge, ref, raw, context or {})
+            return raw, value
 
-        suite_cleanup_raw = _read_blob_evidence(
-            work_root, completion["suite_cleanup"],
-            f"{mode} suite cleanup", _MAX_COMPLETION_BYTES)
-        suite_cleanup = _decode_json(suite_cleanup_raw, _MAX_COMPLETION_BYTES)
-        suite_cleanup = _validate_qualification_suite_cleanup(suite_cleanup)
-        _require_canonical_record(suite_cleanup_raw, suite_cleanup, "suite cleanup")
-        if (suite_cleanup["run_id"] != context["run_id"] or
-                suite_cleanup["nonce"] != context["nonce"] or
-                suite_cleanup["request_sha256"] != context["request_sha256"] or
-                suite_cleanup["final_layout_identity_sha256"] !=
-                request["layout_identity_sha256"]):
-            raise HostPolicyError("qualification suite cleanup binding mismatch")
+        def evidence_blob(edge_name, ref, label, limit):
+            raw = _read_blob_evidence(work_root, ref, label, limit)
+            host_evidence.check_binding(host_evidence._EDGES_BY_NAME[edge_name], ref, raw)
+            return raw
 
-        observation_refs = qualification["observations"]
-        if len(observation_refs) != len(expected_ids):
-            raise HostPolicyError("qualification observation set is incomplete")
-        review_bundles = []
-        for ref in observation_refs:
-            _raw, value = _read_json_ref(ref, "qualification observation",
-                                         _MAX_REVIEW_BYTES)
-            review_bundles.append(validate_observation_bundle(value))
-        bundles = observations_container["bundles"]
-        if (tuple(bundle["test_id"] for bundle in review_bundles) != expected_ids or
-                review_bundles != bundles):
-            raise HostPolicyError("qualification observation index mismatch")
-        for result, bundle in zip(receipt["results"], bundles):
-            if (result["test_id"] != bundle["test_id"] or
-                    result["evidence_sha256"] != canonical_sha256(bundle)):
-                raise HostPolicyError("qualification observation digest mismatch")
-            for observation in bundle["observations"]:
-                _read_evidence(work_root, observation["detail_sha256"])
+        def evidence_hfile(edge_name, digest, context):
+            edge = host_evidence._EDGES_BY_NAME[edge_name]
+            return host_evidence.resolve(edge, digest, _read_evidence(work_root, digest),
+                                         context)[1]
 
+        def context_edge(refs):
+            try:
+                raw, context = json_artifact(
+                    "ReviewQualification.context", refs[0],
+                    f"{mode} operation context", _MAX_REVIEW_BYTES)
+            except HostPolicyError:
+                raise HostPolicyError("invalid qualification context") from None
+            state["context"] = context
+            state["context_sha256"] = hashlib.sha256(raw).hexdigest()
+            blockers.append("qualification_context_not_independently_bound")
+
+        def receipt_edge(refs):
+            context = state["context"]
+            raw, receipt = json_artifact(
+                "ReviewQualification.receipt", refs[0], f"{mode} probe receipt",
+                _MAX_REVIEW_BYTES, {"expected_ids": expected_ids})
+            request = context["request"]
+            if (receipt["deployment_sha256"] != deployment_sha256 or
+                    receipt["runtime_inventory_sha256"] != runtime_sha256 or
+                    receipt["probe_suite_sha256"] != suite_sha256 or
+                    qualification["suite_sha256"] != suite_sha256 or
+                    receipt["run_id"] != context["run_id"] or
+                    receipt["request_sha256"] != context["request_sha256"] or
+                    receipt["policy_sha256"] != request["policy_sha256"] or
+                    (mode == "check") != (request["operation"] == "check") or
+                    receipt["layout_identity_sha256"] != request["layout_identity_sha256"]):
+                raise HostPolicyError("qualification receipt binding mismatch")
+            state["receipt_raw"], state["receipt"] = raw, receipt
+
+        def completion_edge(refs):
+            context_sha256 = state["context_sha256"]
+            _, completion = json_artifact(
+                "ReviewQualification.completion", refs[0],
+                f"{mode} qualification completion", _MAX_COMPLETION_BYTES)
+            if (completion["qualification_context_sha256"] != context_sha256 or
+                    completion["aggregate_session"]["context_sha256"] != context_sha256 or
+                    completion["machine_id_sha256"] != monotonic["machine_id_sha256"] or
+                    completion["boot_id"] != monotonic["boot_id"]):
+                raise HostPolicyError("qualification completion context binding mismatch")
+            state["completion"] = completion
+            visit(
+                "QualificationCompletion", completion, completion_handlers)
+
+        def completion_receipt(refs):
+            _check_blob_bytes(refs[0], state["receipt_raw"], "completion receipt")
+
+        def completion_observations(refs):
+            raw = evidence_blob("QualificationCompletion.observations", refs[0],
+                                f"{mode} qualification observations", _MAX_REVIEW_BYTES)
+            container = host_evidence.resolve(
+                host_evidence._EDGES_BY_NAME["QualificationCompletion.observations"],
+                refs[0], raw, {"expected_ids": expected_ids})[1]
+            receipt = state["receipt"]
+            if (container["run_id"] != receipt["run_id"] or
+                    container["request_sha256"] != receipt["request_sha256"]):
+                raise HostPolicyError("qualification observations binding mismatch")
+            state["bundles"] = container["bundles"]
+
+        def completion_suite_cleanup(refs):
+            context = state["context"]
+            raw = evidence_blob("QualificationCompletion.suite_cleanup", refs[0],
+                                f"{mode} suite cleanup", _MAX_COMPLETION_BYTES)
+            suite_cleanup = host_evidence.resolve(
+                host_evidence._EDGES_BY_NAME["QualificationCompletion.suite_cleanup"],
+                refs[0], raw, {})[1]
+            if (suite_cleanup["run_id"] != context["run_id"] or
+                    suite_cleanup["nonce"] != context["nonce"] or
+                    suite_cleanup["request_sha256"] != context["request_sha256"] or
+                    suite_cleanup["final_layout_identity_sha256"] !=
+                    context["request"]["layout_identity_sha256"] or
+                    len(suite_cleanup["invocation_evidence_sha256"]) !=
+                    len(state["completion"]["completed_invocation_ids"])):
+                raise HostPolicyError("qualification suite cleanup binding mismatch")
+            state["suite_cleanup"] = suite_cleanup
+            visit(
+                "QualificationSuiteCleanup", suite_cleanup, {})
+
+        def transcript(name):
+            def handler(refs):
+                evidence_blob(f"QualificationCompletion.aggregate_session.{name}", refs[0],
+                              f"{mode} aggregate transcript {name}", 1 << 20)
+            return handler
+
+        def observer_control(refs):
+            evidence = evidence_hfile(
+                "QualificationCompletion.observer_control_sha256", refs[0], {})
+            if (evidence["qualification_context_sha256"] != state["context_sha256"] or
+                    evidence["runtime_inventory_sha256"] != runtime_sha256):
+                raise HostPolicyError("observer control evidence binding mismatch")
+            visit(
+                "ObserverControlEvidence", evidence, {})
+
+        completion_handlers = {
+            "QualificationCompletion.receipt": completion_receipt,
+            "QualificationCompletion.observations": completion_observations,
+            "QualificationCompletion.suite_cleanup": completion_suite_cleanup,
+            "QualificationCompletion.aggregate_session.c_to_s": transcript("c_to_s"),
+            "QualificationCompletion.aggregate_session.s_to_c": transcript("s_to_c"),
+            "QualificationCompletion.observer_control_sha256": observer_control,
+        }
+
+        def detail_edge(test_id):
+            def handler(refs):
+                context = state["context"]
+                for ordinal, digest in enumerate(refs):
+                    raw = _read_evidence(work_root, digest)
+                    edge = host_evidence._EDGES_BY_NAME[
+                        "ObservationBundle.observations.[].detail_sha256"]
+                    _, value = host_evidence.decode_record(edge, digest, raw)
+                    invocation = catalog.get(value.get("invocation_id"))
+                    if (invocation is None or invocation[1] != test_id or
+                            value.get("ordinal") != ordinal):
+                        raise HostPolicyError("qualification detail does not match its test")
+                    detail = host_evidence.resolve(
+                        edge, digest, raw, {"invocation": invocation})[1]
+
+                    def scenario(scenario_refs, invocation=invocation):
+                        for scenario_digest in scenario_refs:
+                            evidence_hfile(
+                                "Detail.qualification_scenario_sha256", scenario_digest,
+                                {"invocation": invocation,
+                                 "qualification_context_sha256": state["context_sha256"],
+                                 "request_sha256": context["request_sha256"]})
+
+                    visit(
+                        "Detail", detail,
+                        {"Detail.qualification_scenario_sha256": scenario})
+            return handler
+
+        def observations_edge(refs):
+            if len(refs) != len(expected_ids):
+                raise HostPolicyError("qualification observation set is incomplete")
+            review_bundles = []
+            for ref in refs:
+                _, bundle = json_artifact("ReviewQualification.observations", ref,
+                                          "qualification observation", _MAX_REVIEW_BYTES)
+                review_bundles.append(bundle)
+            bundles = state["bundles"]
+            if (tuple(bundle["test_id"] for bundle in review_bundles) != expected_ids or
+                    review_bundles != bundles):
+                raise HostPolicyError("qualification observation index mismatch")
+            for result, bundle in zip(state["receipt"]["results"], bundles):
+                if (result["test_id"] != bundle["test_id"] or
+                        result["evidence_sha256"] != canonical_sha256(bundle)):
+                    raise HostPolicyError("qualification observation digest mismatch")
+                visit(
+                    "ObservationBundle", bundle,
+                    {"ObservationBundle.observations.[].detail_sha256":
+                     detail_edge(bundle["test_id"])})
+
+        visit("ReviewQualification", qualification, {
+            "ReviewQualification.context": context_edge,
+            "ReviewQualification.receipt": receipt_edge,
+            "ReviewQualification.completion": completion_edge,
+            "ReviewQualification.observations": observations_edge,
+        })
+        receipt, completion = state["receipt"], state["completion"]
+        suite_cleanup = state["suite_cleanup"]
         if completion["passed"]:
             expected_invocation_ids = tuple(
                 f"{index:08x}" for index in range(26 if mode == "provider" else 27))
@@ -2529,6 +2629,8 @@ def _verify_qualification(review: dict, suite_sha256: str,
                     suite_cleanup["fixture_cleanup_complete"] is not True or
                     suite_cleanup["protected_entries_restored"] is not True):
                 raise HostPolicyError("qualification completion pass lacks matrix evidence")
+        if state["deferred"]:
+            blockers.append("qualification_evidence_closure_unsupported")
         if any(result["status"] != "pass" for result in receipt["results"]):
             blockers.append(f"{mode}_qualification_not_passed")
         if receipt["passed"] is not True or completion["passed"] is not True:

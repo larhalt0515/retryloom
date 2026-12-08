@@ -8,7 +8,7 @@ import test_host_protocol as protocol_fixtures
 
 import pytest
 
-from retryloom.replay import host_policy, host_probe
+from retryloom.replay import host_evidence, host_policy, host_probe
 
 
 def _forged_deployment():
@@ -935,6 +935,131 @@ def test_qualification_leaf_evidence_binds_metadata_and_exact_content():
             content_evidence, metadata=file_metadata, metadata_sha256=file_sha,
             raw_content=content_raw + b"!", expected_content=content_raw,
         )
+
+    directory_raw = host_probe.host_protocol.canonical_bytes(directory_evidence) + b"\n"
+    directory_digest = hashlib.sha256(directory_raw).hexdigest()
+    aux_args = {
+        "snapshots": [("before", directory)],
+        "run_id": "1" * 32, "nonce": "2" * 64, "request_sha256": "3" * 64,
+        "invocation_id": "00000000", "observer": "controller",
+        "moments": ("before",), "raw_contents": {}, "expected_contents": {},
+    }
+    host_probe.validate_snapshot_auxiliary(
+        [directory_digest], {directory_digest: directory_raw}, **aux_args)
+    for references, records, overrides in (
+        ([], {}, {}),
+        ([directory_digest, directory_digest], {directory_digest: directory_raw}, {}),
+        ([directory_digest], {directory_digest: directory_raw}, {"observer": "supervisor"}),
+        ([directory_digest], {directory_digest: directory_raw + b" "}, {}),
+    ):
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.validate_snapshot_auxiliary(
+                references, records, **(aux_args | overrides))
+
+    content_record_raw = host_probe.host_protocol.canonical_bytes(content_evidence) + b"\n"
+    content_record_digest = hashlib.sha256(content_record_raw).hexdigest()
+    slot = ("fixture", "after", "node")
+    content_args = {
+        "snapshots": [("after", file_metadata)],
+        "run_id": "1" * 32, "nonce": "2" * 64, "request_sha256": "3" * 64,
+        "invocation_id": "00000000", "observer": "supervisor",
+        "moments": ("after",),
+        "raw_contents": {hashlib.sha256(content_raw).hexdigest(): content_raw},
+        "expected_contents": {slot: content_raw},
+    }
+    host_probe.validate_snapshot_auxiliary(
+        [content_record_digest], {content_record_digest: content_record_raw}, **content_args)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.validate_snapshot_auxiliary(
+            [content_record_digest], {content_record_digest: content_record_raw},
+            **(content_args | {"expected_contents": {slot: b"wrong"}}))
+
+
+def test_qualification_snapshot_chain_resolves_metadata_native_and_auxiliary():
+    import base64
+    import hashlib
+
+    session = {"run_id": "1" * 32, "nonce": "2" * 64, "request_sha256": "3" * 64}
+    content_raw = b"fixed non-secret fixture"
+    observed = {
+        "node": {"kind": "file", "bytes_sha256": hashlib.sha256(content_raw).hexdigest(),
+                 "identity": {"device": 4, "inode": 5, "owner": 3, "group": 4,
+                              "mode": 0o600}},
+        "parent": {"kind": "directory", "bytes_sha256": None,
+                   "identity": {"device": 4, "inode": 6, "owner": 3, "group": 4,
+                                "mode": 0o700}},
+    }
+    entries = [base64.b64encode(b"fixture").decode("ascii")]
+    acl = b"synthetic-a0"
+    natives = {}
+    for position in ("node", "parent"):
+        raw, digest = host_probe.serialize_native_metadata_record({
+            "schema_version": 1, "contract_id": host_probe.NATIVE_CONTRACT_ID,
+            "invocation_id": "00000000", "target_id": "fixture",
+            "observer": "supervisor", "moment": "after", "position": position,
+            "observed": observed[position], "file_flags": 0,
+            "acl_external_b64": base64.b64encode(acl).decode("ascii"), "xattrs": [],
+        })
+        natives[digest] = raw
+    metadata = {
+        "schema_version": 2, "target_id": "fixture",
+        "nodes": [{
+            "position": position, "observed": observed[position], "nlink": 1,
+            "size": len(content_raw) if position == "node" else 64,
+            "mtime_ns": 12, "ctime_ns": 13,
+            "acl_sha256": hashlib.sha256(acl).hexdigest(),
+            "xattrs_sha256": host_probe.xattrs_sha256((), ()),
+            "entries_sha256": (None if position == "node" else
+                               host_probe.host_protocol.canonical_sha256(entries)),
+        } for position in ("node", "parent")],
+        "native_metadata_sha256": list(natives),
+    }
+    metadata_raw, metadata_digest = host_probe.serialize_metadata_record(metadata)
+    leaf = dict(session, invocation_id="00000000", target_id="fixture",
+                observer="supervisor", moment="after", metadata_sha256=metadata_digest)
+    auxiliary = {}
+    for record in (
+        dict(leaf, schema_version=1, contract_id="qualification_snapshot_content_v1",
+             position="node", content={"sha256": hashlib.sha256(content_raw).hexdigest(),
+                                       "bytes": len(content_raw)}),
+        dict(leaf, schema_version=1, contract_id="qualification_directory_entries_v1",
+             position="parent", entries_b64=entries),
+    ):
+        raw = host_probe.host_protocol.canonical_bytes(record) + b"\n"
+        auxiliary[hashlib.sha256(raw).hexdigest()] = raw
+    snapshot = {"target_id": "fixture", "node": observed["node"],
+                "parent": observed["parent"], "peer": None, "peer_parent": None,
+                "metadata_sha256": metadata_digest}
+    source = ("SupervisorInvocationEvidence", {"before": [], "after": [snapshot]})
+    aux_source = ("SupervisorInvocationEvidence",
+                  {"snapshot_auxiliary_sha256": sorted(auxiliary)})
+    args = dict(session, invocation_id="00000000", observer="supervisor",
+                raw_contents={hashlib.sha256(content_raw).hexdigest(): content_raw},
+                expected_contents={("fixture", "after", "node"): content_raw})
+    host_evidence.validate_qualification_snapshot_chain(
+        [source], aux_source, {metadata_digest: metadata_raw}, natives, auxiliary, **args)
+
+    missing_native = dict(list(natives.items())[:1])
+    unsorted = ("SupervisorInvocationEvidence",
+                {"snapshot_auxiliary_sha256": sorted(auxiliary, reverse=True)})
+    controller_source = ("ControllerObservation", {"before": [], "after": [snapshot]})
+    for sources, aux, metadata_files, native_files, aux_files, overrides in (
+        ([source], aux_source, {metadata_digest: metadata_raw}, missing_native, auxiliary, {}),
+        ([source], aux_source, {}, natives, auxiliary, {}),
+        ([source], unsorted, {metadata_digest: metadata_raw}, natives, auxiliary, {}),
+        ([source], aux_source, {metadata_digest: metadata_raw}, natives,
+         dict(list(auxiliary.items())[:1]), {}),
+        ([controller_source], aux_source, {metadata_digest: metadata_raw}, natives,
+         auxiliary, {}),
+        ([source], aux_source, {metadata_digest: metadata_raw}, natives, auxiliary,
+         {"observer": "controller"}),
+        ([source], aux_source, {metadata_digest: metadata_raw}, natives, auxiliary,
+         {"expected_contents": {("fixture", "after", "node"): b"wrong"}}),
+    ):
+        with pytest.raises(host_policy.HostPolicyError):
+            host_evidence.validate_qualification_snapshot_chain(
+                sources, aux, metadata_files, native_files, aux_files,
+                **(args | overrides))
 
 
 def test_stop_snapshot_leaf_binds_process_identities_and_stop_hash():

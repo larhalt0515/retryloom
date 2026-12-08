@@ -727,20 +727,13 @@ def _observer_control_sample_raw_blobs(
 def _observer_control_stop_snapshot(
     value: object, *, trial: dict, run_id: str, nonce: str, request_sha256: str,
 ) -> None:
-    if (type(value) is not dict or value.keys() != _STOP_SNAPSHOT_FIELDS or
-            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
-            type(value["contract_id"]) is not str or
-            value["contract_id"] != _STOP_SNAPSHOT_CONTRACT_ID or
-            value["run_id"] != run_id or value["nonce"] != nonce or
-            value["request_sha256"] != request_sha256 or
-            type(value["invocation_id"]) is not str or
-            value["invocation_id"] != "observer-control" or
-            type(value["observer"]) is not str or value["observer"] != "controller" or
-            not _socket_u64(value["pgid"]) or
-            value["pgid"] > host_protocol.MAX_PID or
-            type(value["members"]) is not list or
-            not 1 <= len(value["members"]) <= 1024):
-        _observer_control_fail()
+    validate_stop_snapshot_evidence(
+        value, stop=trial["stop"],
+        expected={
+            "run_id": run_id, "nonce": nonce, "request_sha256": request_sha256,
+            "invocation_id": "observer-control", "observer": "controller",
+        },
+    )
     members = tuple(_observer_control_identity(member) for member in value["members"])
     member_pids = tuple(identity[0] for identity in members)
     helper_identity = _observer_control_identity(trial["fixture_leader"])
@@ -1885,6 +1878,92 @@ def validate_snapshot_content_evidence(
     if record["invocation_id"] == "observer-control":
         raise host_policy.HostPolicyError("snapshot content observer-control is unsupported")
     return record
+
+
+def validate_snapshot_auxiliary(
+    references: object, records: object, *, snapshots: object,
+    run_id: str, nonce: str, request_sha256: str, invocation_id: str,
+    observer: str, moments: tuple[str, ...], raw_contents: object,
+    expected_contents: object,
+) -> None:
+    """Resolve auxiliary Hfiles against independently supplied snapshot metadata."""
+    def fail():
+        raise host_policy.HostPolicyError("invalid qualification snapshot auxiliary")
+
+    if (type(references) is not list or len(references) > 1024 or
+            any(not _valid_digest(item) for item in references) or
+            references != sorted(set(references)) or type(records) is not dict or
+            set(records) != set(references) or type(snapshots) is not list or
+            type(raw_contents) is not dict or type(expected_contents) is not dict or
+            observer not in ("controller", "supervisor") or
+            type(moments) is not tuple or not moments or
+            any(type(moment) is not str or moment not in ("before", "after", "cleanup")
+                for moment in moments) or len(moments) != len(set(moments))):
+        fail()
+    slots = {}
+    for snapshot in snapshots:
+        if (type(snapshot) is not tuple or len(snapshot) != 2 or
+                snapshot[0] not in moments):
+            fail()
+        moment, metadata = snapshot
+        _, digest = serialize_metadata_record(metadata)
+        parsed = validate_metadata_record(metadata)
+        for node in parsed.nodes:
+            kind = node["observed"]["kind"]
+            if kind not in ("directory", "file"):
+                continue
+            slot = (parsed.target_id, moment, node["position"])
+            if slot in slots:
+                fail()
+            slots[slot] = (kind, metadata, digest)
+    consumed = set()
+    used_contents = set()
+    total = 0
+    for digest in references:
+        raw = records[digest]
+        if (type(raw) is not bytes or not 0 < len(raw) <= 65_536 or
+                hashlib.sha256(raw).hexdigest() != digest):
+            fail()
+        total += len(raw)
+        if total > 4 * 1024 * 1024:
+            fail()
+        try:
+            record = host_protocol.decode_json_document(raw, limit=65_536)
+            if host_protocol.canonical_bytes(record) + b"\n" != raw:
+                fail()
+        except host_protocol.ProtocolError:
+            fail()
+        if (type(record) is not dict or any(record.get(name) != expected for name, expected in (
+                ("run_id", run_id), ("nonce", nonce), ("request_sha256", request_sha256),
+                ("invocation_id", invocation_id), ("observer", observer)))):
+            fail()
+        slot = (record.get("target_id"), record.get("moment"), record.get("position"))
+        if any(type(item) is not str for item in slot) or slot not in slots or slot in consumed:
+            fail()
+        kind, metadata, metadata_sha256 = slots[slot]
+        contract = record.get("contract_id")
+        if kind == "directory" and contract == "qualification_directory_entries_v1":
+            validate_directory_entries_evidence(
+                record, metadata=metadata, metadata_sha256=metadata_sha256)
+        elif kind == "file" and contract == "qualification_snapshot_content_v1":
+            content = record.get("content")
+            if type(content) is not dict or not _valid_digest(content.get("sha256")):
+                fail()
+            content_digest = content["sha256"]
+            if content_digest not in raw_contents or slot not in expected_contents:
+                fail()
+            validate_snapshot_content_evidence(
+                record, metadata=metadata, metadata_sha256=metadata_sha256,
+                raw_content=raw_contents[content_digest],
+                expected_content=expected_contents[slot])
+            used_contents.add(content_digest)
+        else:
+            fail()
+        consumed.add(slot)
+    if (consumed != set(slots) or set(raw_contents) != used_contents or
+            set(expected_contents) != {slot for slot, item in slots.items()
+                                       if item[0] == "file"}):
+        fail()
 
 
 def validate_stop_snapshot_evidence(

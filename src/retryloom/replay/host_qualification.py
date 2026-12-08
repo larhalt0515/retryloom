@@ -24,7 +24,9 @@ import time
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from . import host_boundary, host_policy, host_probe, host_protocol, host_supervisor
+from . import (
+    host_boundary, host_evidence, host_policy, host_probe, host_protocol, host_supervisor,
+)
 from .host_boundary import _DispatchLatch
 from .host_protocol import ProtocolError, canonical_bytes
 
@@ -97,17 +99,17 @@ def _unsupported_catalog_reason(catalog: tuple) -> tuple[str, str | None] | None
 
 
 def _require_supported_catalog(registry) -> None:
+    """Spawn-zero preflight: recipe precedence, then the typed evidence registry."""
     reason = _unsupported_catalog_reason(registry.catalog)
-    if reason is None:
-        raise ProtocolError("qualification evidence contract unavailable",
-                            "contract_unsupported")
-    wire_code, private_reason = reason
-    error = ProtocolError(
-        "qualification catalog contains unsupported recipes", wire_code,
-    )
-    if private_reason is not None:
-        error.private_reason = private_reason
-    raise error
+    if reason is not None:
+        wire_code, private_reason = reason
+        error = ProtocolError(
+            "qualification catalog contains unsupported recipes", wire_code,
+        )
+        if private_reason is not None:
+            error.private_reason = private_reason
+        raise error
+    host_evidence.require_catalog_evidence_contract(registry.catalog)
 
 
 def invocation_deadline_ns(suite_deadline_ns: int, spawn_started_ns: int) -> int:
