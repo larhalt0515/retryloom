@@ -8,6 +8,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
@@ -879,6 +880,37 @@ def test_snapshot_process_group_includes_non_descendant_members(monkeypatch):
 
     assert tuple(item.pid for item in snapshots) == (100, 101, 102, 103)
     assert snapshots[-1].ppid not in {item.pid for item in snapshots}
+
+
+def test_group_ready_waits_for_complete_three_process_snapshot(monkeypatch):
+    leader = host_supervisor.ProcessIdentity(100, 10, 100, (1, 0))
+    child = host_supervisor.ProcessIdentity(101, 100, 100, (1, 0))
+    grandchild = host_supervisor.ProcessIdentity(102, 101, 100, (3, 0))
+    snapshots = [
+        host_supervisor._ProcessGroupSnapshotChanged("membership changed"),
+        (leader,), (leader, child), (leader, child, grandchild),
+    ]
+    calls = []
+    process = SimpleNamespace(pid=100, poll=lambda: None)
+
+    def snapshot(pgid):
+        assert pgid == 100
+        calls.append(pgid)
+        result = snapshots.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(host_supervisor, "snapshot_process_group", snapshot)
+    deadline_ns = time.monotonic_ns() + 1_000_000_000
+
+    observed, observed_at_ns = host_supervisor._wait_fixed_group_snapshot(
+        process, leader, {100: leader}, deadline_ns,
+    )
+
+    assert observed == (leader, child, grandchild)
+    assert observed_at_ns < deadline_ns
+    assert len(calls) == 4
 
 
 def test_snapshot_process_group_rejects_membership_change(monkeypatch):

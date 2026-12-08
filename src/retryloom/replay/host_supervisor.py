@@ -3349,22 +3349,10 @@ def _run_qualification_fault(
                         },
                     })
                 if variant == "group":
-                    if process.poll() is not None or time.monotonic_ns() >= deadline_ns:
-                        raise TimeoutError("group-ready snapshot deadline expired")
-                    group_snapshot = snapshot_process_group(process.pid)
-                    observed_at_ns = time.monotonic_ns()
+                    group_snapshot, observed_at_ns = _wait_fixed_group_snapshot(
+                        process, leader, identities, deadline_ns,
+                    )
                     group_map = {item.pid: item for item in group_snapshot}
-                    if (observed_at_ns >= deadline_ns or process.poll() is not None or
-                            len(group_snapshot) != 3 or len(group_map) != 3 or
-                            tuple(item.pid for item in group_snapshot) !=
-                            tuple(sorted(group_map)) or
-                            any(item.pgid != process.pid for item in group_snapshot) or
-                            not _has_fixed_group_chain(group_map, process.pid) or
-                            group_map.get(process.pid) != leader or
-                            any(item.pid in identities and
-                                identities[item.pid].started_at != item.started_at
-                                for item in group_snapshot)):
-                        raise ValueError("group-ready process snapshot is incomplete")
                     identities.update(group_map)
                     group_ready_identities = group_snapshot
                     _write_probe_record(probe_fd, f"{invocation_id}.group-ready.json", {
@@ -3785,6 +3773,10 @@ def snapshot_process_tree(root_pid: int) -> tuple[ProcessIdentity, ...]:
                 pending.append(child)
     return tuple(found[pid] for pid in sorted(found))
 
+class _ProcessGroupSnapshotChanged(RuntimeError):
+    pass
+
+
 def snapshot_process_group(pgid: int) -> tuple[ProcessIdentity, ...]:
     """Capture every currently listed member of a PGID with stable identities."""
     if type(pgid) is not int or not 1 <= pgid <= 2_147_483_647:
@@ -3797,14 +3789,73 @@ def snapshot_process_group(pgid: int) -> tuple[ProcessIdentity, ...]:
     for pid in pids:
         identity = _process_info(lib, pid)
         if identity is None or identity.pgid != pgid:
-            raise RuntimeError("process group changed during snapshot")
+            raise _ProcessGroupSnapshotChanged("process group changed during snapshot")
         identities.append(identity)
     if _pid_list(lib.proc_listpgrppids, pgid) != pids:
-        raise RuntimeError("process group changed during snapshot")
+        raise _ProcessGroupSnapshotChanged("process group changed during snapshot")
     for expected in identities:
         if _process_info(lib, expected.pid) != expected:
-            raise RuntimeError("process identity changed during snapshot")
+            raise _ProcessGroupSnapshotChanged("process identity changed during snapshot")
     return tuple(identities)
+
+
+def _has_fixed_group_snapshot_chain(
+    members: tuple[ProcessIdentity, ...], pgid: int,
+) -> bool:
+    if len(members) != 3 or len({item.pid for item in members}) != 3:
+        return False
+    by_pid = {item.pid: item for item in members}
+    leader = by_pid.get(pgid)
+    if leader is None:
+        return False
+    children = [item for item in members if item.ppid == leader.pid]
+    if len(children) != 1:
+        return False
+    grandchildren = [
+        item for item in members if item.ppid == children[0].pid
+    ]
+    return len(grandchildren) == 1
+
+
+def _wait_fixed_group_snapshot(
+    process, leader: ProcessIdentity, identities: dict[int, ProcessIdentity],
+    deadline_ns: int,
+) -> tuple[tuple[ProcessIdentity, ...], int]:
+    """Wait only within the invocation deadline for the fixed live PGID chain."""
+    while True:
+        if process.poll() is not None:
+            raise ValueError("group leader exited before a complete snapshot")
+        if time.monotonic_ns() >= deadline_ns:
+            raise TimeoutError("group-ready snapshot deadline expired")
+        try:
+            group_snapshot = snapshot_process_group(process.pid)
+        except _ProcessGroupSnapshotChanged:
+            group_snapshot = ()
+        observed_at_ns = time.monotonic_ns()
+        if observed_at_ns >= deadline_ns or process.poll() is not None:
+            raise TimeoutError("group-ready snapshot deadline expired")
+        if len(group_snapshot) > 3:
+            raise ValueError("group-ready snapshot has extra members")
+        if len(group_snapshot) == 3:
+            group_map = {item.pid: item for item in group_snapshot}
+            if (len(group_map) != 3 or
+                    tuple(item.pid for item in group_snapshot) !=
+                    tuple(sorted(group_map)) or
+                    any(item.pgid != process.pid for item in group_snapshot) or
+                    not _has_fixed_group_snapshot_chain(
+                        group_snapshot, process.pid,
+                    ) or
+                    group_map.get(process.pid) != leader or
+                    any(item.pid in identities and
+                        identities[item.pid].started_at != item.started_at
+                        for item in group_snapshot)):
+                raise ValueError("group-ready process snapshot is invalid")
+            return group_snapshot, observed_at_ns
+        remaining_ns = deadline_ns - time.monotonic_ns()
+        if remaining_ns <= 0:
+            raise TimeoutError("group-ready snapshot deadline expired")
+        time.sleep(min(0.001, remaining_ns / 1_000_000_000))
+
 
 def _group_members(lib, pgid: int) -> tuple[int, ...]:
     pids = _pid_list(lib.proc_listpgrppids, pgid)
