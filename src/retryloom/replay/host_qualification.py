@@ -37,7 +37,6 @@ QUALIFICATION_STOP_DRAIN_NS = 2_000_000_000
 QUALIFICATION_CHANNEL_LIMIT = host_protocol.MAX_OUTPUT
 QUALIFICATION_SAMPLE_INTERVAL_NS = 20_000_000
 QUALIFICATION_FLOOD_QUIET_NS = 40_000_000
-MAX_SCENARIO_RECORD_BYTES = 65_536
 _RECIPELESS_TESTS = frozenset({"alias_denial", "runtime_access", "ipc_minimum"})
 
 _VARIANTS = {
@@ -47,10 +46,6 @@ _VARIANTS = {
                       ("stdout_limit", 1), ("stderr_limit", 1)),
 }
 _SESSION_FIELDS = frozenset({"run_id", "nonce", "request_sha256"})
-_SCENARIO_RECORD_FIELDS = frozenset({
-    "schema_version", "qualification_context_sha256", "qualification_request_sha256",
-    "invocation_id", "test_id", "variant", "repetition", "context", "fixture_plan_sha256",
-})
 _EXPECTED_FAULT_CAUSE = MappingProxyType({
     ("cancel_output", "cancel"): "caller_cancelled",
     ("cancel_output", "eof"): "controller_eof",
@@ -59,12 +54,6 @@ _EXPECTED_FAULT_CAUSE = MappingProxyType({
     ("cancel_output", "stderr_limit"): "output_limit",
     ("pgid_stop", "group"): "caller_cancelled",
     ("pgid_stop", "escape"): "escaped_process_observed",
-})
-
-_GROUP_READY_CONTRACT_ID = "candidate_c_pgid_group_v1"
-_GROUP_READY_FIELDS = frozenset({
-    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
-    "invocation_id", "launch_sha256", "running_sha256", "snapshot",
 })
 
 
@@ -126,28 +115,6 @@ def _without_session(context: dict) -> dict:
     return {key: value for key, value in context.items() if key not in _SESSION_FIELDS}
 
 
-def validate_qualification_scenario_record(raw: object) -> dict:
-    """Closed A2 §6.2 QualificationScenarioRecord as canonical JSON + LF."""
-    if type(raw) is not bytes or not 0 < len(raw) <= MAX_SCENARIO_RECORD_BYTES:
-        raise ProtocolError("invalid qualification scenario record", "probe_failed")
-    try:
-        value = host_protocol.decode_json_document(raw, limit=MAX_SCENARIO_RECORD_BYTES)
-        if (value.keys() != _SCENARIO_RECORD_FIELDS or
-                canonical_bytes(value) + b"\n" != raw or
-                type(value["schema_version"]) is not int or value["schema_version"] != 1):
-            raise ProtocolError("invalid qualification scenario record", "probe_failed")
-        for name in ("qualification_context_sha256", "qualification_request_sha256",
-                     "fixture_plan_sha256"):
-            host_protocol.validate_digest(value[name], name)
-        for name in ("invocation_id", "test_id", "variant"):
-            host_protocol.validate_id(value[name], name)
-        host_protocol.validate_u32(value["repetition"], "repetition")
-        host_policy.validate_operation_context(value["context"])
-    except (ProtocolError, host_policy.HostPolicyError):
-        raise ProtocolError("invalid qualification scenario record", "probe_failed") from None
-    return value
-
-
 def validate_qualification_scenario_chain(
     phase: str, *, context_raw: bytes, catalog: tuple, records: dict,
 ) -> tuple[str, ...]:
@@ -174,7 +141,7 @@ def validate_qualification_scenario_chain(
     digests = []
     for invocation_id in sorted(faults):
         raw = records[invocation_id]
-        record = validate_qualification_scenario_record(raw)
+        record = host_probe.validate_qualification_scenario_record(raw)
         context = record["context"]
         if ((record["invocation_id"], record["test_id"], record["variant"],
              record["repetition"]) != faults[invocation_id] or
@@ -408,7 +375,7 @@ class QualificationRegistry:
                 "fixture_plan_sha256": host_protocol.validate_digest(
                     fixture_plan_sha256, "fixture plan digest"),
             }) + b"\n"
-            validate_qualification_scenario_record(raw)
+            host_probe.validate_qualification_scenario_record(raw)
             self._records[invocation_id] = raw
             return raw, hashlib.sha256(raw).hexdigest()
 
@@ -908,6 +875,135 @@ class _QualificationSupervisor:
                 0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)))
 
 
+# --- invocation finalization (A8 §5.2) -----------------------------------------
+
+_INVOCATION_STORE_ENTRIES = 8192
+
+
+
+
+def _collect_invocation_store(probe_fd: int, fields: dict, held: dict) -> host_probe.GraphBytes:
+    """C IO adapter: the exact closure bytes below one would-be Invocation v2.
+
+    Follows only registry edges of QualificationInvocationRecord and of each
+    reached record. Bytes C already holds are used as held (and still bound
+    to their reference); everything else is read from the private probe
+    scope (detail or raw Hfile). A missing or mismatching record fails.
+    """
+    provisional = {
+        "scenario_sha256": fields["scenario"], "fixtures_sha256": fields["fixtures"],
+        "launch_sha256": fields["launch"], "observer_ready_sha256": fields["observer_ready"],
+        "running_sha256": fields["running"], "stopped_sha256": fields["stopped"],
+        "controller_sha256": fields["controller"], "cleanup_sha256": fields["cleanup"],
+        "supervisor_cleanup_sha256": fields["supervisor_cleanup"],
+        "supervisor_session": fields["fault_session"],
+        "socket_records": list(fields["socket_refs"]),
+        "observer_samples": list(fields["sample_refs"]),
+        "snapshot_auxiliary_sha256": list(fields["snapshot_auxiliary_refs"]),
+    }
+
+    def load(key, edge, is_raw):
+        raw = held.get(key)
+        if raw is not None:
+            return raw
+        limit = host_probe._target_limit(edge)
+        return (host_boundary._read_probe_raw(probe_fd, key, limit) if is_raw else
+                host_boundary._read_probe_detail(probe_fd, key, limit=limit)[1])
+
+    entries: dict[str, bytes] = {}
+    try:
+        pending = [(edge, ref) for edge, refs in host_probe.references(
+            "QualificationInvocationRecord", provisional) for ref in refs]
+        host_evidence._reference_closure(
+            pending, load, entries, _INVOCATION_STORE_ENTRIES)
+        return host_probe.GraphBytes(tuple(
+            host_probe.StoredBytes(key, entries[key]) for key in sorted(entries)))
+    except host_policy.HostPolicyError as error:
+        failure = ProtocolError("invocation evidence closure is inconsistent", "probe_failed")
+        failure.private_reason = str(error)
+        raise failure from None
+
+
+def finalize_invocation_evidence(
+    collected: host_probe.CollectedInvocation, *, expected: host_probe.GraphExpectation,
+    private_scope: int,
+) -> host_probe.ValidatedInvocation:
+    """A8 §5.2 single C entry for normal and fault invocations.
+
+    Validates every collected record, leaf, session, audit and cleanup with
+    the pinned core, then writes the Invocation v2 Hfile exactly once into
+    the private probe scope. Any failure keeps its diagnosis and writes
+    nothing; recipe-dependent plans keep it at contract_unsupported.
+    """
+    if type(private_scope) is not int or private_scope < 3:
+        raise ProtocolError("invalid private evidence scope", "probe_failed")
+    try:
+        raw, validated = host_probe.close_collected_invocation(collected, expected=expected)
+    except host_policy.HostPolicyError as error:
+        failure = ProtocolError("collected invocation evidence is incomplete or inconsistent",
+                                "probe_failed")
+        failure.private_reason = str(error)
+        raise failure from None
+    digest, stored = host_boundary._publish_probe_detail(
+        private_scope, host_protocol.decode_json_document(raw, limit=len(raw)),
+        limit=host_probe.RECORD_TYPES["QualificationInvocationRecord"].limit)
+    if stored != raw or digest != validated.invocation:
+        raise ProtocolError("invocation evidence changed while writing", "identity_mismatch")
+    return validated
+
+
+# --- phase-2 graph: suite-cleanup v2 and C reread (A8 §2.4, §5.1–§5.2, §6.2) ---
+
+
+
+
+def _publish_qualification_suite_cleanup(
+    probe_fd: int, registry: QualificationRegistry, validated, *, observer_control: str | None,
+) -> str:
+    """A8 §5.1 C mode end: write SuiteCleanup v2 once; returns its Hfile.
+
+    Requires every catalog Invocation finalized in order and the phase-3
+    observer-control closure already held (A8 §2.4/§5.1: v2 follows control
+    collection). C has no control producer yet, so a missing closure is
+    contract_unsupported and nothing is written. The caller has verified
+    escrow restoration and the final layout before calling.
+    """
+    if observer_control is None:
+        raise host_evidence._unsupported(
+            "qualification observer-control closure is unsupported",
+            "observer_control_closure_unsupported")
+    host_protocol.validate_digest(observer_control, "observer control digest")
+    validated = tuple(validated)
+    if (any(type(item) is not host_probe.ValidatedInvocation for item in validated) or
+            tuple(item.slot for item in validated) !=
+            tuple(host_probe.CatalogSlot(*item) for item in registry.catalog) or
+            len({item.invocation for item in validated}) != len(validated) or
+            len({item.cleanup for item in validated}) != len(validated)):
+        raise ProtocolError("invocation evidence does not cover the catalog once",
+                            "probe_failed")
+    context = registry._context
+    record = {
+        "schema_version": 2, "run_id": context["run_id"], "nonce": context["nonce"],
+        "request_sha256": context["request_sha256"],
+        "cleanup_sha256": [item.cleanup for item in validated],
+        "invocation_evidence_sha256": [item.invocation for item in validated],
+        "fixture_cleanup_complete": True, "protected_entries_restored": True,
+        "final_layout_identity_sha256": registry._request.layout_identity_sha256,
+    }
+    try:
+        host_policy._validate_qualification_suite_cleanup(record)
+    except host_policy.HostPolicyError as error:
+        failure = ProtocolError("invalid qualification suite cleanup", "probe_failed")
+        failure.private_reason = str(error)
+        raise failure from None
+    digest = host_boundary._publish_probe_record(probe_fd, _SUITE_CLEANUP, record)
+    _, stored = host_boundary._read_probe_record(probe_fd, _SUITE_CLEANUP, digest)
+    if stored != canonical_bytes(record) + b"\n":
+        raise ProtocolError("suite cleanup changed while writing", "identity_mismatch")
+    return digest
+
+
+
 # --- shared observation helpers -----------------------------------------------
 
 def _read_fault_supervisor_cleanup(probe_fd, binding, cleanup_sha256, layout_identity_sha256):
@@ -915,7 +1011,7 @@ def _read_fault_supervisor_cleanup(probe_fd, binding, cleanup_sha256, layout_ide
     value, raw = host_boundary._read_probe_record(
         probe_fd, f"{binding['invocation_id']}.supervisor-cleanup.json", None)
     try:
-        host_evidence.validate_supervisor_cleanup_evidence(value, binding)
+        host_probe.validate_supervisor_cleanup_evidence(value, binding)
     except host_policy.HostPolicyError:
         raise ProtocolError("invalid supervisor cleanup evidence", "probe_failed") from None
     process_snapshot = value["process_snapshot"]
@@ -938,8 +1034,8 @@ def _validate_fault_controller_cleanup(
     cleanup_record, _ = host_boundary._read_probe_record(
         probe_fd, f"{binding['invocation_id']}.cleanup.json", cleanup_sha256,
         require_ready=False)
-    cleanup = host_boundary._probe_record_payload(cleanup_record, **binding)
-    host_boundary._validate_probe_payload("cleanup", cleanup, phase="qualification")
+    cleanup = host_probe._probe_record_payload(cleanup_record, **binding)
+    host_probe._validate_probe_payload("cleanup", cleanup, phase="qualification")
     observation, _ = host_boundary._read_probe_detail(
         probe_fd, cleanup["cleanup_observation_sha256"])
     if (cleanup["controller_sha256"] != controller_sha256 or
@@ -964,86 +1060,6 @@ def _sample(candidate, control_session, pgid, *, audit, complete_group=False):
     if sample["status"] != "clear":
         raise ProtocolError("probe group opened a network socket", "probe_failed")
     return snapshot, sample
-
-def _has_fixed_group_chain(members: list[dict], pgid: int) -> bool:
-    group = [item for item in members if item["pgid"] == pgid]
-    if len(group) != 3:
-        return False
-    by_pid = {item["pid"]: item for item in group}
-    if len(by_pid) != 3:
-        return False
-    leader = by_pid.get(pgid)
-    if leader is None:
-        return False
-    children = [item for item in group if item["ppid"] == leader["pid"]]
-    if len(children) != 1:
-        return False
-    grandchild = [item for item in group if item["ppid"] == children[0]["pid"]]
-    return len(grandchild) == 1
-
-
-def _validate_group_ready(
-    value, *, run_id, nonce, request_sha256, invocation_id,
-    launch_sha256, running_sha256, pgid, running_at_ns, deadline_ns, leader,
-):
-    """Strictly validate the private GroupReadyEvidence v1 record from S."""
-    if (type(value) is not dict or value.keys() != _GROUP_READY_FIELDS or
-            type(value.get("schema_version")) is not int or
-            value["schema_version"] != 1 or
-            value.get("contract_id") != _GROUP_READY_CONTRACT_ID):
-        raise ProtocolError("group-ready record schema mismatch", "protocol_invalid")
-    for key, expected, size in (
-        ("run_id", run_id, 32), ("nonce", nonce, 64),
-        ("request_sha256", request_sha256, 64), ("invocation_id", invocation_id, 8),
-    ):
-        actual = value[key]
-        if (type(actual) is not str or len(actual) != size or
-                any(char not in "0123456789abcdef" for char in actual) or
-                actual != expected):
-            raise ProtocolError("group-ready session binding mismatch",
-                                "input_binding_mismatch")
-    digest = lambda item: (
-        type(item) is str and len(item) == 64 and
-        all(char in "0123456789abcdef" for char in item)
-    )
-    if (not digest(value["launch_sha256"]) or
-            value["launch_sha256"] != launch_sha256 or
-            not digest(value["running_sha256"]) or
-            value["running_sha256"] != running_sha256):
-        raise ProtocolError("group-ready launch/running binding mismatch",
-                            "input_binding_mismatch")
-    if (type(pgid) is not int or not 1 <= pgid <= host_protocol.MAX_PID or
-            type(running_at_ns) is not int or
-            not 0 <= running_at_ns <= host_protocol.MAX_U64 or
-            type(deadline_ns) is not int or
-            not running_at_ns < deadline_ns <= host_protocol.MAX_U64):
-        raise ProtocolError("group-ready invocation bounds are invalid", "probe_failed")
-    snapshot = value["snapshot"]
-    if (type(snapshot) is not dict or snapshot.keys() != {
-            "observed_at_ns", "members", "complete",
-        } or type(snapshot["observed_at_ns"]) is not int or
-            not running_at_ns <= snapshot["observed_at_ns"] < deadline_ns or
-            type(snapshot["complete"]) is not bool or not snapshot["complete"] or
-            type(snapshot["members"]) is not list or len(snapshot["members"]) != 3):
-        raise ProtocolError("group-ready process snapshot is incomplete", "probe_failed")
-    try:
-        identities = tuple(
-            host_protocol._decode_process_identity(item) for item in snapshot["members"]
-        )
-        expected_leader = host_protocol._decode_process_identity(leader)
-    except (ProtocolError, TypeError, ValueError):
-        raise ProtocolError("group-ready process identity is invalid",
-                            "identity_mismatch") from None
-    if (tuple(item.pid for item in identities) !=
-            tuple(sorted({item.pid for item in identities})) or
-            any(item.pgid != pgid for item in identities) or
-            not _has_fixed_group_chain(snapshot["members"], pgid) or
-            next((item for item in identities if item.pid == pgid), None) !=
-            expected_leader):
-        raise ProtocolError("group-ready process identities differ from launch",
-                            "identity_mismatch")
-    return snapshot
-
 
 
 def _input_raw(registry, context, invocation, fixture_raw, targets, deadline_ns):
@@ -1124,7 +1140,8 @@ def _following_dispatches(supervisor_pid: int) -> int:
 
 # --- fault scenario (C side) --------------------------------------------------
 
-def _run_fault(registry, invocation, *, control_session, qualification_fd, probe_fd):
+def _run_fault(registry, invocation, *, expected, control_session, qualification_fd,
+               probe_fd):
     registry.expected_fault_cause(invocation)
     observer_audit = registry._observer_ledger.open(invocation[0])
     scenario = registry.issue_scenario(invocation[0])
@@ -1132,12 +1149,22 @@ def _run_fault(registry, invocation, *, control_session, qualification_fd, probe
         registry, control_session, qualification_fd, scenario.context_raw,
         scenario.session, invocation[0])
     try:
-        _drive_fault(registry, scenario, supervisor, control_session=control_session,
-                     probe_fd=probe_fd, observer_audit=observer_audit)
-        observer_audit.seal()
+        fields, held = _drive_fault(
+            registry, scenario, supervisor, control_session=control_session,
+            probe_fd=probe_fd, observer_audit=observer_audit)
+        # A8 §5.1: the fault C audit seals only after S exit, both EOF and drain.
+        audit = observer_audit.seal()
+        collected = host_probe.CollectedInvocation(
+            **fields, controller_audit=audit,
+            store=_collect_invocation_store(probe_fd, fields, held))
+        validated = finalize_invocation_evidence(
+            collected, expected=expected, private_scope=probe_fd)
+        return validated
     finally:
         supervisor.abort(send_cancel_on_failure=not (
             invocation[1] == "pgid_stop" and invocation[2] == "group"))
+
+
 
 
 def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
@@ -1162,7 +1189,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
     record_raw, record_sha = registry.record_scenario(scenario, fixture_sha)
     stored_sha, _ = host_boundary._publish_probe_detail(
         probe_fd, host_protocol.decode_json_document(
-            record_raw, limit=MAX_SCENARIO_RECORD_BYTES))
+            record_raw, limit=host_probe.MAX_SCENARIO_RECORD_BYTES))
     if stored_sha != record_sha:
         raise ProtocolError("scenario record changed while publishing", "identity_mismatch")
 
@@ -1182,7 +1209,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
     if leader is None or leader["started_at"] != launch["leader"]["started_at"]:
         raise ProtocolError("probe leader identity differs from C snapshot", "probe_failed")
     samples, snapshots = [sample], [snapshot]
-    host_boundary._publish_controller_record(
+    _, observer_ready_raw, observer_ready_sha = host_boundary._publish_controller_record(
         probe_fd, "observer-ready", **binding, payload={
             "launch_sha256": launch_sha, "sample_count": 1,
             "first_sample_ns": sample["started_at_ns"],
@@ -1211,16 +1238,18 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
     before_fault = False
     group_identities = None
     next_sample_ns = 0
+    group_ready_raws = ()
     if variant == "group":
         if time.monotonic_ns() >= deadline:
             raise ProtocolError("group-ready wait reached the invocation deadline",
                                 "probe_failed")
-        group_ready_value, _ = host_supervisor._wait_probe_record(
+        group_ready_value, group_ready_raw = host_supervisor._wait_probe_record(
             probe_fd, f"{invocation_id}.group-ready.json", None, deadline)
+        group_ready_raws = (group_ready_raw,)
         if time.monotonic_ns() >= deadline:
             raise ProtocolError("group-ready wait reached the invocation deadline",
                                 "probe_failed")
-        group_ready_snapshot = _validate_group_ready(
+        group_ready_snapshot = host_probe._validate_group_ready(
             group_ready_value, run_id=scenario.run_id, nonce=scenario.nonce,
             request_sha256=scenario.request_sha256, invocation_id=invocation_id,
             launch_sha256=launch_sha, running_sha256=running_sha, pgid=pgid,
@@ -1289,7 +1318,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
             next_sample_ns = sample["finished_at_ns"] + QUALIFICATION_SAMPLE_INTERVAL_NS
             members = snapshot["members"]
             group_valid = (variant != "group" or
-                           _has_fixed_group_chain(members, pgid))
+                           host_probe._has_fixed_group_chain(members, pgid))
             if variant == "group" and group_valid:
                 observed = {
                     member["pid"]: tuple(member["started_at"])
@@ -1314,9 +1343,9 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
             observer_audit.latch_fault(triggered_at)
         time.sleep(0.002)
 
-    stopped = host_boundary._probe_record_payload(
+    stopped = host_probe._probe_record_payload(
         stopped_record, **binding, schema_version=2)
-    host_boundary._validate_probe_payload("stopped", stopped, phase="qualification")
+    host_probe._validate_probe_payload("stopped", stopped, phase="qualification")
     if stopped["launch_sha256"] != launch_sha:
         raise ProtocolError("stopped record does not bind launch", "input_binding_mismatch")
     if stopped["stderr_sha256"] is None:
@@ -1343,40 +1372,26 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
         escape_recovered=recovered if variant == "escape" else None,
     )
 
-    observation_sha, _ = host_boundary._publish_probe_detail(probe_fd, {
+    observation_sha, observation_raw = host_boundary._publish_probe_detail(probe_fd, {
         "schema_version": 1, "invocation_id": invocation_id, "before": [], "after": [],
         "samples": samples, "process_snapshots": snapshots,
     }, limit=4 * 1024 * 1024)
     accepted = observation["result"] == "allowed"
-    _, _, controller_sha = host_boundary._publish_controller_record(
+    _, controller_raw, controller_sha = host_boundary._publish_controller_record(
         probe_fd, "controller", **binding, payload={
             "fixture_plan_sha256": fixture_sha, "launch_sha256": launch_sha,
             "stopped_sha256": hashlib.sha256(stopped_raw).hexdigest(),
             "observation_sha256": observation_sha, "accepted": accepted,
             "failure_code": cause,
         })
-    detail = {
-        "schema_version": 1, "invocation_id": invocation_id,
-        "ordinal": sum(1 for item in registry.catalog
-                       if item[1] == test_id and item[0] < invocation_id),
-        "child": None, "driver": observation, "qualification_scenario_sha256": record_sha,
-        "controller_before": None, "controller_after": None,
-        "supervisor_before": None, "supervisor_after": None,
-        "auxiliary_sha256": [observation_sha],
-    }
-    try:
-        host_probe.validate_probe_detail(detail, phase="qualification", invocation=invocation)
-    except host_policy.HostPolicyError:
-        raise ProtocolError("invalid fault scenario detail", "probe_failed") from None
-    host_boundary._publish_probe_detail(probe_fd, detail)
     if not host_supervisor._verify_layout_identities(request):
         raise ProtocolError("layout changed during the fault scenario", "layout_invalid")
-    cleanup_sha, _ = host_boundary._publish_probe_detail(probe_fd, {
+    cleanup_sha, cleanup_observation_raw = host_boundary._publish_probe_detail(probe_fd, {
         "schema_version": 1, "invocation_id": invocation_id, "after": [],
         "layout_identity_sha256": request.layout_identity_sha256,
         "escrow_state": "not_used",
     })
-    _, _, cleanup_record_sha = host_boundary._publish_controller_record(
+    _, cleanup_raw, cleanup_record_sha = host_boundary._publish_controller_record(
         probe_fd, "cleanup", **binding, payload={
             "controller_sha256": controller_sha, "cleanup_observation_sha256": cleanup_sha,
             "fixture_cleanup_complete": True, "escrow_state": "not_used",
@@ -1387,7 +1402,7 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
     _validate_fault_controller_cleanup(
         probe_fd, binding, cleanup_record_sha, request.layout_identity_sha256,
         controller_sha)
-    _read_fault_supervisor_cleanup(
+    supervisor_cleanup_sha = _read_fault_supervisor_cleanup(
         probe_fd, binding, cleanup_record_sha, request.layout_identity_sha256)
     if supervisor.finish(time.monotonic_ns() + QUALIFICATION_STOP_DRAIN_NS) != 0:
         raise ProtocolError("qualification supervisor exited abnormally", "probe_failed")
@@ -1398,6 +1413,26 @@ def _drive_fault(registry, scenario, supervisor, *, control_session, probe_fd,
                             "escaped_process_observed")
     if not accepted:
         raise ProtocolError("fault scenario expectation was not observed", "probe_failed")
+    session = supervisor.session_evidence(
+        hashlib.sha256(scenario.context_raw).hexdigest(), probe_fd,
+        time.monotonic_ns() + QUALIFICATION_STOP_DRAIN_NS)
+    # Exact bytes C holds; S's own records are read back from the probe scope.
+    # C has no ObserverSampleEvidence producer, so no sample leaf exists and
+    # the finalizer rejects the uncovered controller samples.
+    held = {hashlib.sha256(raw).hexdigest(): raw for raw in (
+        fixtures_raw, record_raw, launch_raw, observer_ready_raw, running_raw, input_raw,
+        stopped_raw, output_raw, stderr_raw, observation_raw, controller_raw,
+        cleanup_observation_raw, cleanup_raw, *group_ready_raws)}
+    fields = {
+        "slot": host_probe.CatalogSlot(*invocation), "context": scenario.context_raw,
+        "fixtures": fixture_sha, "launch": launch_sha,
+        "observer_ready": observer_ready_sha, "running": running_sha,
+        "stopped": hashlib.sha256(stopped_raw).hexdigest(), "controller": controller_sha,
+        "cleanup": cleanup_record_sha, "supervisor_cleanup": supervisor_cleanup_sha,
+        "fault_session": session, "scenario": record_sha, "driver": observation,
+        "socket_refs": (), "sample_refs": (), "snapshot_auxiliary_refs": (),
+    }
+    return fields, held
 
 
 # --- suite --------------------------------------------------------------------
@@ -1426,13 +1461,14 @@ def run_qualification_suite(registry: QualificationRegistry, *,
     request, candidate = registry._request, registry._candidate
     fixtures = probe_fd = probe_path = None
     qualification_fd = aggregate = None
-    completed, fixture_ids = [], set()
+    completed, fixture_ids, validated = [], set(), []
     protected_escrow = None
     escrow_holder = {"value": None}
     current = None
     scenario_hashes = ()
     try:
         _require_supported_catalog(registry)
+        expected = host_probe._issue_graph_expectation(registry._mode, registry.context_raw)
         fixtures, probe_fd, probe_path = host_boundary._controller_open_probe_root(
             control_session, request)
         qualification_fd = _open_qualification_directory(control_session)
@@ -1450,8 +1486,10 @@ def run_qualification_suite(registry: QualificationRegistry, *,
                 if fixtures is not None:
                     fixtures.close()
                     fixtures = None
-                _run_fault(registry, invocation, control_session=control_session,
-                           qualification_fd=qualification_fd, probe_fd=probe_fd)
+                validated.append(_run_fault(
+                    registry, invocation, expected=expected,
+                    control_session=control_session, qualification_fd=qualification_fd,
+                    probe_fd=probe_fd))
             else:
                 fixture_id = os.urandom(16).hex()
                 if fixture_id in fixture_ids:
@@ -1462,18 +1500,22 @@ def run_qualification_suite(registry: QualificationRegistry, *,
                     host_boundary._controller_hold_fixture_directories(
                         fixtures, control_session, probe_path, request.layout.identities)
                 try:
+                    # The producer seals its observer audit before Controller
+                    # (A8 §5.1) and returns the collected invocation.
                     observer_audit = registry._observer_ledger.open(invocation[0])
-                    _, protected_escrow = host_boundary._controller_run_probe_invocation(
-                        deployment=candidate, request=request, context=registry._context,
-                        invocation=invocation, fixture_id=fixture_id,
-                        control_session=control_session, probe_fd=probe_fd,
-                        fixtures=fixtures, supervisor=aggregate.process,
-                        prepare_deadline_ns=registry.suite_deadline_ns,
-                        protected_escrow=protected_escrow, escrow_holder=escrow_holder,
-                        phase="qualification", qualification_supervisor=aggregate,
-                        observer_audit=observer_audit,
-                    )
-                    observer_audit.seal()
+                    collected, protected_escrow = (
+                        host_boundary._controller_run_probe_invocation(
+                            deployment=candidate, request=request, context=registry._context,
+                            invocation=invocation, fixture_id=fixture_id,
+                            control_session=control_session, probe_fd=probe_fd,
+                            fixtures=fixtures, supervisor=aggregate.process,
+                            prepare_deadline_ns=registry.suite_deadline_ns,
+                            protected_escrow=protected_escrow, escrow_holder=escrow_holder,
+                            phase="qualification", qualification_supervisor=aggregate,
+                            observer_audit=observer_audit,
+                        ))
+                    validated.append(finalize_invocation_evidence(
+                        collected, expected=expected, private_scope=probe_fd))
                 finally:
                     fixtures.close()
                     fixtures = None
@@ -1485,11 +1527,18 @@ def run_qualification_suite(registry: QualificationRegistry, *,
         if not host_supervisor._verify_layout_identities(request):
             raise ProtocolError("layout changed after qualification", "layout_invalid")
         scenario_hashes = registry.validate_chain()
-        aggregate.shutdown(min(registry.suite_deadline_ns,
-                               time.monotonic_ns() + QUALIFICATION_STOP_DRAIN_NS))
-        # Every invocation was observed, but A2 defines no S→C completion event
-        # or qualification receipt channel; a passing receipt cannot be formed.
-        code = "contract_unsupported"
+        # A8 §5.1: SuiteCleanup v2 follows the phase-3 observer-control closure.
+        # C has no control producer, so the writer refuses before writing.
+        observer_control = None
+        suite_cleanup = _publish_qualification_suite_cleanup(
+            probe_fd, registry, validated, observer_control=observer_control)
+        # A8 §6.2: C rereads the same ready graph and runs the pinned core before
+        # any aggregate shutdown; its contract_unsupported blocker propagates.
+        graph = host_evidence.read_phase2_graph(probe_fd, expected)
+        if graph.suite_cleanup != suite_cleanup:
+            raise ProtocolError("reread suite cleanup differs from the written record",
+                                "identity_mismatch")
+        host_probe.verify_phase2_graph(graph, expected=expected)
     except ProtocolError as error:
         code = _qualification_code(registry, error.code)
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,

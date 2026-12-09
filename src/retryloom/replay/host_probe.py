@@ -13,12 +13,186 @@ import os
 import signal
 import stat
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import cast
+from typing import NoReturn, cast
 
 from . import host_policy, host_protocol
+
+@dataclass(frozen=True, slots=True)
+class StoredBytes:
+    hfile: str
+    raw: bytes
+
+    def __post_init__(self):
+        if (not _valid_digest(self.hfile) or type(self.raw) is not bytes or
+                len(self.raw) > 4 * 1024 * 1024 or
+                hashlib.sha256(self.raw).hexdigest() != self.hfile):
+            raise host_policy.HostPolicyError("invalid stored evidence bytes")
+
+
+@dataclass(frozen=True, slots=True)
+class GraphBytes:
+    entries: tuple[StoredBytes, ...]
+
+    def __post_init__(self):
+        if (type(self.entries) is not tuple or
+                any(type(entry) is not StoredBytes for entry in self.entries)):
+            raise host_policy.HostPolicyError("invalid evidence store")
+        digests = tuple(entry.hfile for entry in self.entries)
+        if (digests != tuple(sorted(set(digests))) or
+                sum(len(entry.raw) for entry in self.entries) > 512 * 1024 * 1024):
+            raise host_policy.HostPolicyError("invalid evidence store inventory")
+
+
+@dataclass(frozen=True, slots=True)
+class GraphBlobRef:
+    sha256: str
+    bytes: int
+
+    def __post_init__(self):
+        if (not _valid_digest(self.sha256) or type(self.bytes) is not int or
+                not 0 <= self.bytes <= 4 * 1024 * 1024):
+            raise host_policy.HostPolicyError("invalid graph blob reference")
+
+
+def _graph_input(store, *roots):
+    if type(store) is not GraphBytes or any(not _valid_digest(root) for root in roots):
+        raise host_policy.HostPolicyError("invalid graph input")
+
+
+@dataclass(frozen=True, slots=True)
+class Phase2GraphInput:
+    context: str
+    suite_cleanup: str
+    store: GraphBytes
+
+    def __post_init__(self):
+        _graph_input(self.store, self.context, self.suite_cleanup)
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateGraphInput:
+    context: str
+    suite_cleanup: str
+    observations: GraphBlobRef
+    receipt: GraphBlobRef
+    store: GraphBytes
+
+    def __post_init__(self):
+        _graph_input(self.store, self.context, self.suite_cleanup)
+        if type(self.observations) is not GraphBlobRef or type(self.receipt) is not GraphBlobRef:
+            raise host_policy.HostPolicyError("invalid aggregate graph input")
+
+
+@dataclass(frozen=True, slots=True)
+class Phase4GraphInput:
+    context: str
+    receipt: str
+    completion: str
+    review_bundles: tuple[str, ...]
+    store: GraphBytes
+
+    def __post_init__(self):
+        _graph_input(self.store, self.context, self.receipt, self.completion)
+        if (type(self.review_bundles) is not tuple or
+                any(not _valid_digest(item) for item in self.review_bundles) or
+                len(set(self.review_bundles)) != len(self.review_bundles)):
+            raise host_policy.HostPolicyError("invalid review bundle index")
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogSlot:
+    invocation_id: str
+    test_id: str
+    variant: str
+    repetition: int
+
+    def __post_init__(self):
+        if (not _graph_invocation_id(self.invocation_id) or
+                type(self.repetition) is not int or
+                not 0 <= self.repetition <= host_protocol.MAX_U32):
+            raise host_policy.HostPolicyError("invalid catalog slot")
+        host_policy._id(self.test_id, "catalog test id")
+        host_policy._id(self.variant, "catalog variant")
+
+
+def _graph_invocation_id(value):
+    return (type(value) is str and len(value) == 8 and
+            all(c in "0123456789abcdef" for c in value))
+
+
+def _graph_slot(session, invocation, target):
+    if (not _valid_digest(session) or not _graph_invocation_id(invocation) or
+            type(target) is not str):
+        raise host_policy.HostPolicyError("invalid graph slot")
+    host_policy._id(target, "graph target id")
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotSlot:
+    session_context_hfile: str
+    invocation_id: str
+    actor: str
+    moment: str
+    target_id: str
+    position: str
+
+    def __post_init__(self):
+        _graph_slot(self.session_context_hfile, self.invocation_id, self.target_id)
+        if (self.actor not in ("C", "S") or
+                self.moment not in ("before", "after", "cleanup") or
+                self.position not in ("node", "parent", "peer", "peer_parent")):
+            raise host_policy.HostPolicyError("invalid snapshot slot")
+
+
+@dataclass(frozen=True, slots=True)
+class SocketSlot:
+    session_context_hfile: str
+    invocation_id: str
+    actor: str
+    target_id: str
+    moment: str
+
+    def __post_init__(self):
+        _graph_slot(self.session_context_hfile, self.invocation_id, self.target_id)
+        if (self.actor not in ("C", "S") or
+                self.moment not in ("setup", "before_input", "after_stop", "cleanup")):
+            raise host_policy.HostPolicyError("invalid socket slot")
+
+
+@dataclass(frozen=True, slots=True)
+class SampleSlot:
+    session_context_hfile: str
+    invocation_id: str
+    sample_index: int
+
+    def __post_init__(self):
+        if (not _valid_digest(self.session_context_hfile) or
+                not (_graph_invocation_id(self.invocation_id) or
+                     self.invocation_id == "observer-control") or
+                type(self.sample_index) is not int or
+                not 0 <= self.sample_index < 1024 or
+                (self.invocation_id == "observer-control" and self.sample_index >= 6)):
+            raise host_policy.HostPolicyError("invalid sample slot")
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedInvocation:
+    slot: CatalogSlot
+    invocation: str
+    cleanup: str
+    supervisor_cleanup: str
+    session_context: str
+
+    def __post_init__(self):
+        if (type(self.slot) is not CatalogSlot or
+                any(not _valid_digest(item) for item in
+                    (self.invocation, self.cleanup, self.supervisor_cleanup,
+                     self.session_context))):
+            raise host_policy.HostPolicyError("invalid validated invocation")
+
 
 SOCKET_EVIDENCE_CONTRACT_ID = "candidate_c_socket_evidence_v1"
 _SOCKET_RECORD_FIELDS = frozenset({
@@ -699,11 +873,11 @@ def _observer_control_sample_value(
     return started_at_ns, finished_at_ns, pgid, returncode, tuple(pids), status
 
 
-def _observer_control_add_sample_blob(
-    value: object, requirements: dict[str, int],
+def _observer_control_add_blob(
+    value: object, requirements: dict[str, int], *, limit: int,
 ) -> dict:
     ref = _observer_control_blob_ref(value)
-    if ref["bytes"] >= 65_536:
+    if ref["bytes"] > limit:
         _observer_control_fail()
     previous = requirements.get(ref["sha256"])
     if previous is not None and previous != ref["bytes"]:
@@ -712,9 +886,10 @@ def _observer_control_add_sample_blob(
     return ref
 
 
-def _observer_control_sample_raw_blobs(
+def _observer_control_raw_blobs(
     value: object, requirements: dict[str, int],
-) -> dict[str, bytes]:
+) -> Mapping[str, bytes]:
+    """Exactly the raw bytes every trial/sample BlobRef names, no more."""
     if (type(value) is not dict or
             any(not _valid_digest(digest) for digest in value) or
             set(value) != set(requirements)):
@@ -725,6 +900,55 @@ def _observer_control_sample_raw_blobs(
                 hashlib.sha256(raw).hexdigest() != digest):
             _observer_control_fail()
     return value
+
+
+_CONTROL_HELPER_START_LIMIT_NS = 5_000_000_000
+
+
+def _observer_control_helper_raw(
+    trial: dict, raw_blobs: Mapping[str, bytes], *,
+    run_id: str, nonce: str, request_sha256: str, suite_deadline_ns: int,
+) -> None:
+    """A6 §1.2–1.3 / A8 §3.7: trial input, ready and stderr are the helper's exact bytes.
+
+    The input is one closed JSON line plus EOF: whitespace inside the line is
+    the helper's to parse, but the decoded schema and values must equal the
+    fixed session/trial values exactly. The deadline is not a free measured
+    value: it is the 5 s start bound from the single spawn attempt shortened
+    by the independently supplied suite deadline. Ready is canonical JSON+LF
+    echoing the hash of the exact input bytes the helper read.
+    """
+    input_raw = raw_blobs[trial["input"]["sha256"]]
+    if not input_raw.endswith(b"\n"):
+        _observer_control_fail()
+    try:
+        # One LF only, at the end; no CR/BOM, duplicate key, float or constant.
+        helper_input = host_protocol.decode_json_document(input_raw, limit=65_536)
+        expected_deadline_ns = min(
+            trial["launch_attempt_at_ns"] + _CONTROL_HELPER_START_LIMIT_NS, suite_deadline_ns)
+        expected_input = host_protocol.canonical_bytes({
+            "schema_version": 1, "contract_id": OBSERVER_CONTROL_CONTRACT_ID,
+            "run_id": run_id, "nonce": nonce, "request_sha256": request_sha256,
+            "fixture_id": trial["fixture_id"], "trial": trial["trial"],
+            "listener_fd": trial["inherited_fds"][0] if trial["inherited_fds"] else None,
+            "deadline_ns": expected_deadline_ns,
+        })
+        # canonical_bytes keeps JSON types apart (true is not 1).
+        actual_input = host_protocol.canonical_bytes(helper_input)
+    except host_protocol.ProtocolError:
+        _observer_control_fail()
+    # The helper waits until its deadline; C stops it (SIGKILL) before then.
+    if (actual_input != expected_input or
+            not _socket_u64(expected_deadline_ns) or
+            not trial["stop_started_at_ns"] < expected_deadline_ns):
+        _observer_control_fail()
+    expected_ready = host_protocol.canonical_bytes({
+        "schema_version": 1, "input_sha256": hashlib.sha256(input_raw).hexdigest(),
+        "fixture_id": trial["fixture_id"],
+    }) + b"\n"
+    if (raw_blobs[trial["ready"]["sha256"]] != expected_ready or
+            raw_blobs[trial["stderr"]["sha256"]] != b""):
+        _observer_control_fail()
 
 
 def _observer_control_stop_snapshot(
@@ -756,14 +980,20 @@ def validate_observer_control_closure(
     evidence: object, trial_records: Sequence[object],
     socket_record_hfiles: Sequence[Sequence[bytes]],
     observer_sample_hfiles: Sequence[bytes],
-    sample_raw_blobs: Mapping[str, bytes],
+    raw_blobs: Mapping[str, bytes],
     stop_snapshot_hfiles: Sequence[bytes], *,
     run_id: str, nonce: str, request_sha256: str,
     expected_qualification_context_sha256: str | None = None,
     expected_runtime_inventory_sha256: str | None = None,
     expected_tool_sha256: str | None = None,
+    expected_suite_deadline_ns: int | None = None,
 ) -> dict:
-    """Validate observer-control trials, samples, raw outputs, and stop snapshots."""
+    """Validate observer-control trials, samples, helper/observer raw, and stop snapshots.
+
+    `expected_suite_deadline_ns` is the suite deadline from the trusted run
+    registry; without it the helper deadline cannot be checked and the
+    closure is rejected.
+    """
     if type(trial_records) not in (list, tuple) or len(trial_records) != 3:
         _observer_control_fail()
     trials = tuple(trial_records)
@@ -774,7 +1004,8 @@ def validate_observer_control_closure(
             evidence["qualification_context_sha256"] !=
             expected_qualification_context_sha256 or
             evidence["runtime_inventory_sha256"] != expected_runtime_inventory_sha256 or
-            evidence["tool_sha256"] != expected_tool_sha256):
+            evidence["tool_sha256"] != expected_tool_sha256 or
+            not _socket_u64(expected_suite_deadline_ns)):
         _observer_control_fail()
     if (type(run_id) is not str or len(run_id) != 32 or
             any(char not in "0123456789abcdef" for char in run_id) or
@@ -794,6 +1025,8 @@ def validate_observer_control_closure(
     expected_outputs = []
     for trial_index, trial in enumerate(trials):
         helper_identity = _observer_control_identity(trial["fixture_leader"])
+        for field in ("input", "ready", "stderr"):
+            _observer_control_add_blob(trial[field], raw_requirements, limit=65_536)
         previous_finished_at_ns = None
         for slot in range(2):
             sample_index = trial_index * 2 + slot
@@ -852,8 +1085,10 @@ def validate_observer_control_closure(
                 _observer_control_fail()
             previous_finished_at_ns = finished_at_ns
 
-            stdout_ref = _observer_control_add_sample_blob(sample["stdout"], raw_requirements)
-            stderr_ref = _observer_control_add_sample_blob(sample["stderr"], raw_requirements)
+            stdout_ref = _observer_control_add_blob(
+                sample["stdout"], raw_requirements, limit=65_535)
+            stderr_ref = _observer_control_add_blob(
+                sample["stderr"], raw_requirements, limit=65_535)
             if trial["trial"] == "clear":
                 expected_returncode, expected_status, expected_pids = 1, "clear", ()
                 expected_stdout = b""
@@ -872,10 +1107,15 @@ def validate_observer_control_closure(
             expected_outputs.append((stdout_ref["sha256"], expected_stdout,
                                      stderr_ref["sha256"], expected_stderr))
 
-    raw_blobs = _observer_control_sample_raw_blobs(sample_raw_blobs, raw_requirements)
+    retained = _observer_control_raw_blobs(raw_blobs, raw_requirements)
     for stdout_digest, stdout, stderr_digest, stderr in expected_outputs:
-        if raw_blobs[stdout_digest] != stdout or raw_blobs[stderr_digest] != stderr:
+        if retained[stdout_digest] != stdout or retained[stderr_digest] != stderr:
             _observer_control_fail()
+    for trial in trials:
+        _observer_control_helper_raw(
+            trial, retained, run_id=run_id, nonce=nonce, request_sha256=request_sha256,
+            suite_deadline_ns=expected_suite_deadline_ns,
+        )
 
     seen_stop_digests = set()
     for trial, raw in zip(trials, stop_snapshot_hfiles):
@@ -1221,10 +1461,13 @@ def validate_probe_detail(value: object, *, phase: str, invocation: tuple) -> di
     try:
         host_protocol.validate_u32(value["ordinal"], "detail ordinal")
         auxiliary = value["auxiliary_sha256"]
-        if type(auxiliary) is not list or len(auxiliary) > 128:
+        if (type(auxiliary) is not list or len(auxiliary) > 128 or
+                (phase == "qualification" and len(auxiliary) != 3)):
             raise host_policy.HostPolicyError("invalid detail auxiliary list")
         for digest in auxiliary:
             host_protocol.validate_digest(digest, "detail auxiliary digest")
+        if phase == "qualification" and len(set(auxiliary)) != 3:
+            raise host_policy.HostPolicyError("duplicate detail auxiliary reference")
         scenario = value["qualification_scenario_sha256"]
         if scenario is not None:
             host_protocol.validate_digest(scenario, "qualification scenario digest")
@@ -1803,28 +2046,18 @@ def _qualification_leaf_record_size(value: dict) -> None:
         raise host_policy.HostPolicyError("qualification leaf exceeds its size limit")
 
 
-def validate_directory_entries_evidence(
-    value: object, *, metadata: object, metadata_sha256: str,
-) -> dict:
-    """Validate one DirectoryEntriesEvidence v1 against its metadata position."""
-    record = _qualification_leaf_header(
-        value, _QUALIFICATION_DIRECTORY_ENTRIES_FIELDS,
-        "qualification_directory_entries_v1",
-    )
-    _qualification_leaf_record_size(record)
-    if (record["observer"] not in ("controller", "supervisor") or
-            record["moment"] not in ("before", "after", "cleanup") or
-            record["position"] not in _POSITIONS or
-            type(record["target_id"]) is not str or not record["target_id"] or
-            len(record["target_id"]) > 128 or
-            record["metadata_sha256"] != metadata_sha256 or
-            not _valid_digest(record["metadata_sha256"])):
-        raise host_policy.HostPolicyError("directory evidence binding invalid")
-    node = _qualification_leaf_metadata(
-        metadata, target_id=record["target_id"], position=record["position"],
-        metadata_sha256=metadata_sha256, kind="directory",
-    )
-    entries = record["entries_b64"]
+def _qualification_leaf_slot(record: dict) -> bool:
+    """Closed observer/moment/position/target/metadata-digest fields of one leaf."""
+    return (record["observer"] in ("controller", "supervisor") and
+            record["moment"] in ("before", "after", "cleanup") and
+            record["position"] in _POSITIONS and
+            type(record["target_id"]) is str and bool(record["target_id"]) and
+            len(record["target_id"]) <= 128 and
+            _valid_digest(record["metadata_sha256"]))
+
+
+def _directory_entry_names(entries: object) -> list:
+    """Canonical base64 names, strictly ascending, without NUL, '/', '.' or '..'."""
     if type(entries) is not list:
         raise host_policy.HostPolicyError("directory entries evidence list invalid")
     previous = None
@@ -1840,6 +2073,26 @@ def validate_directory_entries_evidence(
                 (previous is not None and name <= previous)):
             raise host_policy.HostPolicyError("directory entries are invalid or unordered")
         previous = name
+    return entries
+
+
+def validate_directory_entries_evidence(
+    value: object, *, metadata: object, metadata_sha256: str,
+) -> dict:
+    """Validate one DirectoryEntriesEvidence v1 against its metadata position."""
+    record = _qualification_leaf_header(
+        value, _QUALIFICATION_DIRECTORY_ENTRIES_FIELDS,
+        "qualification_directory_entries_v1",
+    )
+    _qualification_leaf_record_size(record)
+    if (not _qualification_leaf_slot(record) or
+            record["metadata_sha256"] != metadata_sha256):
+        raise host_policy.HostPolicyError("directory evidence binding invalid")
+    node = _qualification_leaf_metadata(
+        metadata, target_id=record["target_id"], position=record["position"],
+        metadata_sha256=metadata_sha256, kind="directory",
+    )
+    entries = _directory_entry_names(record["entries_b64"])
     if (record["invocation_id"] == "observer-control" or
             host_protocol.canonical_sha256(entries) != node["entries_sha256"]):
         raise host_policy.HostPolicyError("directory entries digest or actor invalid")
@@ -1856,13 +2109,8 @@ def validate_snapshot_content_evidence(
         "qualification_snapshot_content_v1",
     )
     _qualification_leaf_record_size(record)
-    if (record["observer"] not in ("controller", "supervisor") or
-            record["moment"] not in ("before", "after", "cleanup") or
-            record["position"] not in _POSITIONS or
-            type(record["target_id"]) is not str or not record["target_id"] or
-            len(record["target_id"]) > 128 or
+    if (not _qualification_leaf_slot(record) or
             record["metadata_sha256"] != metadata_sha256 or
-            not _valid_digest(record["metadata_sha256"]) or
             type(raw_content) is not bytes or type(expected_content) is not bytes or
             len(raw_content) > 256 or len(expected_content) > 256 or
             raw_content != expected_content):
@@ -3298,3 +3546,2336 @@ def probe_child_program_bytes() -> bytes:
     if not 1 <= len(raw) <= 24_576 or b"\0" in raw:
         raise host_policy.HostPolicyError("fixed probe child program exceeds its bound")
     return raw
+
+
+# --------------------------------------------------------------------------
+# Typed qualification evidence/reference registry (A6 §4.3–4.5, A8 §3, §6.1).
+#
+# Only declared fields are references; Hobj values, content hashes and other
+# comparison digests are listed separately and are never opened as files.
+# A registered validator is a strict schema/binding check. It is not evidence
+# that the producer exists or that native qualification ran.
+
+HostPolicyError = host_policy.HostPolicyError
+ProtocolError = host_protocol.ProtocolError
+canonical_bytes = host_protocol.canonical_bytes
+
+# --------------------------------------------------------------------------
+# Pure rendezvous envelope / scenario / group-ready validators (A8 §6.1).
+
+def _probe_record_payload(record, *, run_id, nonce, request_sha256,
+                          invocation_id, schema_version=1):
+    if (type(schema_version) is not int or schema_version not in (1, 2) or
+            type(record) is not dict or set(record) != {
+                "schema_version", "run_id", "nonce", "request_sha256",
+                "invocation_id", "payload",
+            } or type(record["schema_version"]) is not int or
+            record["schema_version"] != schema_version or
+            record["run_id"] != run_id or record["nonce"] != nonce or
+            record["request_sha256"] != request_sha256 or
+            record["invocation_id"] != invocation_id or type(record["payload"]) is not dict):
+        raise ProtocolError("probe record session mismatch", "input_binding_mismatch")
+    return record["payload"]
+
+
+def _validate_probe_payload(name, payload, *, phase="prepare"):
+    if phase not in ("prepare", "qualification"):
+        raise ProtocolError("invalid probe record phase", "probe_failed")
+
+    digest = lambda value: (
+        type(value) is str and len(value) == 64 and
+        all(char in "0123456789abcdef" for char in value)
+    )
+    schemas = {
+        "fixtures": {"phase", "mode", "test_id", "variant", "repetition",
+                     "fixture_id", "targets", "before"},
+        "launch": {"fixture_plan_sha256", "leader", "pgid", "argv_sha256",
+                   "started_at_ns"},
+        "observer-ready": {"launch_sha256", "sample_count", "first_sample_ns"},
+        "running": {"launch_sha256", "input_sha256", "begin_received_at_ns"},
+        "stopped": (
+            {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
+             "output_sha256", "output_bytes", "stderr_bytes", "stderr_diagnostic"}
+            if phase == "prepare" else
+            {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
+             "output_sha256", "output_bytes", "stderr_sha256", "stderr_bytes",
+             "stderr_diagnostic", "evidence_sha256"}
+        ),
+        "controller": {"fixture_plan_sha256", "launch_sha256", "stopped_sha256",
+                       "observation_sha256", "accepted", "failure_code"},
+        "cleanup": {"controller_sha256", "cleanup_observation_sha256",
+                    "fixture_cleanup_complete", "escrow_state", "failure_code"},
+    }
+    if type(payload) is not dict or set(payload) != schemas.get(name):
+        raise ProtocolError("probe record payload schema mismatch", "probe_failed")
+    for key in (
+            "fixture_plan_sha256", "launch_sha256", "input_sha256", "output_sha256",
+            "stopped_sha256", "observation_sha256", "controller_sha256",
+            "cleanup_observation_sha256", "argv_sha256", "evidence_sha256"):
+        if key in payload and not digest(payload[key]):
+            raise ProtocolError("probe record digest is invalid", "probe_failed")
+    if ("stderr_sha256" in payload and payload["stderr_sha256"] is not None and
+            not digest(payload["stderr_sha256"])):
+        raise ProtocolError("probe stderr digest is invalid", "probe_failed")
+    if name == "fixtures":
+        if (payload["phase"] not in ("prepare", "qualification") or
+                payload["mode"] not in ("provider", "check") or
+                type(payload["test_id"]) is not str or
+                type(payload["variant"]) is not str or
+                type(payload["repetition"]) is not int or payload["repetition"] < 1 or
+                type(payload["fixture_id"]) is not str or len(payload["fixture_id"]) != 32 or
+                any(char not in "0123456789abcdef" for char in payload["fixture_id"]) or
+                type(payload["targets"]) is not list or len(payload["targets"]) > 128 or
+                type(payload["before"]) is not list or len(payload["before"]) > 128):
+            raise ProtocolError("probe fixture record is invalid", "probe_failed")
+    elif name == "launch":
+        leader = payload["leader"]
+        if (type(leader) is not dict or set(leader) != {
+                "pid", "ppid", "pgid", "started_at",
+            } or type(leader["pid"]) is not int or leader["pid"] < 1 or
+                type(leader["ppid"]) is not int or leader["ppid"] < 1 or
+                type(leader["pgid"]) is not int or leader["pgid"] != leader["pid"] or
+                type(leader["started_at"]) is not list or len(leader["started_at"]) != 2 or
+                any(type(value) is not int or value < 0 for value in leader["started_at"]) or
+                payload["pgid"] != leader["pgid"] or
+                type(payload["started_at_ns"]) is not int or payload["started_at_ns"] < 0):
+            raise ProtocolError("probe launch record is invalid", "probe_failed")
+    elif name == "observer-ready":
+        if (type(payload["sample_count"]) is not int or
+                not 1 <= payload["sample_count"] <= 0xffffffff or
+                type(payload["first_sample_ns"]) is not int or
+                payload["first_sample_ns"] < 0):
+            raise ProtocolError("probe observer record is invalid", "probe_failed")
+    elif name == "running":
+        if type(payload["begin_received_at_ns"]) is not int or payload["begin_received_at_ns"] < 0:
+            raise ProtocolError("probe running record is invalid", "probe_failed")
+    elif name == "stopped":
+        if (payload["child_returncode"] is not None and
+                (type(payload["child_returncode"]) is not int or
+                 not -127 <= payload["child_returncode"] <= 255)):
+            raise ProtocolError("probe child result is invalid", "probe_failed")
+        host_protocol.validate_stop(payload["stop"])
+        if (type(payload["pipe_drain_complete"]) is not bool or
+                type(payload["output_bytes"]) is not int or
+                not 0 <= payload["output_bytes"] <= host_protocol.MAX_OUTPUT or
+                type(payload["stderr_bytes"]) is not int or
+                not 0 <= payload["stderr_bytes"] <= (
+                    host_protocol.MAX_OUTPUT
+                    if payload["stderr_diagnostic"] == "qualification_flood" else 4096) or
+                payload["stderr_diagnostic"] not in (
+                    "empty", "probe_input_invalid", "probe_internal_error",
+                    "invalid", "qualification_flood",
+                )):
+            raise ProtocolError("probe stopped record is invalid", "probe_failed")
+        if phase == "qualification" and (
+                (payload["stderr_diagnostic"] in ("empty", "qualification_flood")) !=
+                (payload["stderr_sha256"] is not None) or
+                (payload["stderr_diagnostic"] == "empty" and payload["stderr_bytes"] != 0) or
+                (payload["stderr_diagnostic"] == "qualification_flood" and
+                 payload["stderr_bytes"] == 0)):
+            raise ProtocolError("stderr raw evidence does not match its diagnostic",
+                                "probe_failed")
+    elif name == "controller":
+        if (type(payload["accepted"]) is not bool or
+                (payload["failure_code"] is not None and
+                 (type(payload["failure_code"]) is not str or
+                  payload["failure_code"] not in host_protocol.FAILURE_CODES))):
+            raise ProtocolError("controller record is invalid", "probe_failed")
+    elif (type(payload["fixture_cleanup_complete"]) is not bool or
+          type(payload["escrow_state"]) is not str or
+          payload["escrow_state"] not in ("not_used", "held", "restored") or
+          (payload["failure_code"] is not None and
+           (type(payload["failure_code"]) is not str or
+            payload["failure_code"] not in host_protocol.FAILURE_CODES))):
+        raise ProtocolError("controller cleanup record is invalid", "probe_failed")
+
+
+
+MAX_SCENARIO_RECORD_BYTES = 65_536
+_SCENARIO_RECORD_FIELDS = frozenset({
+    "schema_version", "qualification_context_sha256", "qualification_request_sha256",
+    "invocation_id", "test_id", "variant", "repetition", "context", "fixture_plan_sha256",
+})
+
+
+def validate_qualification_scenario_record(raw: object) -> dict:
+    """Closed A2 §6.2 QualificationScenarioRecord as canonical JSON + LF."""
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_SCENARIO_RECORD_BYTES:
+        raise ProtocolError("invalid qualification scenario record", "probe_failed")
+    try:
+        value = host_protocol.decode_json_document(raw, limit=MAX_SCENARIO_RECORD_BYTES)
+        if (value.keys() != _SCENARIO_RECORD_FIELDS or
+                canonical_bytes(value) + b"\n" != raw or
+                type(value["schema_version"]) is not int or value["schema_version"] != 1):
+            raise ProtocolError("invalid qualification scenario record", "probe_failed")
+        for name in ("qualification_context_sha256", "qualification_request_sha256",
+                     "fixture_plan_sha256"):
+            host_protocol.validate_digest(value[name], name)
+        for name in ("invocation_id", "test_id", "variant"):
+            host_protocol.validate_id(value[name], name)
+        host_protocol.validate_u32(value["repetition"], "repetition")
+        host_policy.validate_operation_context(value["context"])
+    except (ProtocolError, host_policy.HostPolicyError):
+        raise ProtocolError("invalid qualification scenario record", "probe_failed") from None
+    return value
+
+
+
+
+_GROUP_READY_CONTRACT_ID = "candidate_c_pgid_group_v1"
+_GROUP_READY_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "launch_sha256", "running_sha256", "snapshot",
+})
+
+def _has_fixed_group_chain(members: list[dict], pgid: int) -> bool:
+    group = [item for item in members if item["pgid"] == pgid]
+    if len(group) != 3:
+        return False
+    by_pid = {item["pid"]: item for item in group}
+    if len(by_pid) != 3:
+        return False
+    leader = by_pid.get(pgid)
+    if leader is None:
+        return False
+    children = [item for item in group if item["ppid"] == leader["pid"]]
+    if len(children) != 1:
+        return False
+    grandchild = [item for item in group if item["ppid"] == children[0]["pid"]]
+    return len(grandchild) == 1
+
+
+def _validate_group_ready(
+    value, *, run_id, nonce, request_sha256, invocation_id,
+    launch_sha256, running_sha256, pgid, running_at_ns, deadline_ns, leader,
+):
+    """Strictly validate the private GroupReadyEvidence v1 record from S."""
+    if (type(value) is not dict or value.keys() != _GROUP_READY_FIELDS or
+            type(value.get("schema_version")) is not int or
+            value["schema_version"] != 1 or
+            value.get("contract_id") != _GROUP_READY_CONTRACT_ID):
+        raise ProtocolError("group-ready record schema mismatch", "protocol_invalid")
+    for key, expected, size in (
+        ("run_id", run_id, 32), ("nonce", nonce, 64),
+        ("request_sha256", request_sha256, 64), ("invocation_id", invocation_id, 8),
+    ):
+        actual = value[key]
+        if (type(actual) is not str or len(actual) != size or
+                any(char not in "0123456789abcdef" for char in actual) or
+                actual != expected):
+            raise ProtocolError("group-ready session binding mismatch",
+                                "input_binding_mismatch")
+    digest = lambda item: (
+        type(item) is str and len(item) == 64 and
+        all(char in "0123456789abcdef" for char in item)
+    )
+    if (not digest(value["launch_sha256"]) or
+            value["launch_sha256"] != launch_sha256 or
+            not digest(value["running_sha256"]) or
+            value["running_sha256"] != running_sha256):
+        raise ProtocolError("group-ready launch/running binding mismatch",
+                            "input_binding_mismatch")
+    if (type(pgid) is not int or not 1 <= pgid <= host_protocol.MAX_PID or
+            type(running_at_ns) is not int or
+            not 0 <= running_at_ns <= host_protocol.MAX_U64 or
+            type(deadline_ns) is not int or
+            not running_at_ns < deadline_ns <= host_protocol.MAX_U64):
+        raise ProtocolError("group-ready invocation bounds are invalid", "probe_failed")
+    snapshot = value["snapshot"]
+    if (type(snapshot) is not dict or snapshot.keys() != {
+            "observed_at_ns", "members", "complete",
+        } or type(snapshot["observed_at_ns"]) is not int or
+            not running_at_ns <= snapshot["observed_at_ns"] < deadline_ns or
+            type(snapshot["complete"]) is not bool or not snapshot["complete"] or
+            type(snapshot["members"]) is not list or len(snapshot["members"]) != 3):
+        raise ProtocolError("group-ready process snapshot is incomplete", "probe_failed")
+    try:
+        identities = tuple(
+            host_protocol._decode_process_identity(item) for item in snapshot["members"]
+        )
+        expected_leader = host_protocol._decode_process_identity(leader)
+    except (ProtocolError, TypeError, ValueError):
+        raise ProtocolError("group-ready process identity is invalid",
+                            "identity_mismatch") from None
+    if (tuple(item.pid for item in identities) !=
+            tuple(sorted({item.pid for item in identities})) or
+            any(item.pgid != pgid for item in identities) or
+            not _has_fixed_group_chain(snapshot["members"], pgid) or
+            next((item for item in identities if item.pid == pgid), None) !=
+            expected_leader):
+        raise ProtocolError("group-ready process identities differ from launch",
+                            "identity_mismatch")
+    return snapshot
+
+
+
+_JSON_LIMIT = 65_536
+_MODE_DETAIL_LIMIT = 4 * 1024 * 1024
+_HEX = frozenset("0123456789abcdef")
+
+# Producer status values. None means an implemented producer exists for that
+# writer; any other value is the unsupported reason reported by preflight.
+_C_S_V2 = "c_s_v2_producer_unimplemented"            # §9.1 phase 2
+_OBSERVER_CONTROL = "observer_control_helper_unimplemented"  # §9.1 phase 3
+_AGGREGATE = "aggregate_closure_publication_unimplemented"   # §9.1 phase 4
+
+
+@dataclass(frozen=True, slots=True)
+class RecordType:
+    name: str
+    schema_version: int | None
+    contract_id: str | None
+    discriminator: frozenset[str]
+    storage: str                      # artifact | hfile | blob | embedded | raw
+    limit: int
+    producers: Mapping[str, str | None]
+    comparisons: tuple[str, ...] = ()
+    embeds: tuple[str, ...] = ()      # embedded record types (not reference edges)
+
+
+@dataclass(frozen=True, slots=True)
+class Edge:
+    name: str
+    source: str
+    path: tuple[str, ...]
+    kind: str                         # artifact_ref | blob_ref | hfile
+    targets: tuple[str, ...]
+    actor: str                        # writer of the target: C | S | review
+    many: bool = False
+    minimum: int = 0
+    maximum: int = 1
+    order: str = "one"                # one | given | unique | sorted_unique
+    nullable: bool = False
+    condition: str | None = None      # fault | ordinary | group | network
+    verifier_deferred: bool = False   # phase-4 traversal not implemented
+
+
+def _type(name, version, *, contract=None, keys=(), storage="hfile",
+          limit=_JSON_LIMIT, producers, comparisons=(), embeds=()):
+    return RecordType(name, version, contract, frozenset(keys), storage, limit,
+                      MappingProxyType(dict(producers)), tuple(comparisons), tuple(embeds))
+
+
+_TYPE_DEFINITIONS = (
+    _type("ReviewEvidence", 2, keys=("qualification",), storage="artifact",
+          limit=4 << 20, producers={"review": None}, embeds=("ReviewQualification",)),
+    _type("ReviewQualification", None, keys=("mode", "completion"), storage="embedded",
+          limit=4 << 20, producers={"review": None},
+          comparisons=("profile_sha256", "suite_sha256")),
+    _type("OperationContext", 1, keys=("request", "run_id"), storage="artifact",
+          limit=4 << 20, producers={"C": None}),
+    _type("ProbeReceipt", 2, keys=("scope", "results"), storage="blob", limit=4 << 20,
+          producers={"S": _AGGREGATE},
+          comparisons=("results[].evidence_sha256", "deployment_sha256", "policy_sha256",
+                       "runtime_inventory_sha256", "layout_identity_sha256",
+                       "probe_suite_sha256", "request_sha256")),
+    _type("ProbeObservations", 1, keys=("bundles",), storage="blob", limit=4 << 20,
+          producers={"S": _AGGREGATE}, embeds=("ObservationBundle",)),
+    _type("ObservationBundle", 1, keys=("test_id", "observations"), storage="artifact",
+          limit=4 << 20, producers={"S": _AGGREGATE},
+          comparisons=("observations[].before.bytes_sha256",
+                       "observations[].after.bytes_sha256")),
+    _type("QualificationCompletion", 2, keys=("scope", "aggregate_session"),
+          storage="artifact", producers={"C": _AGGREGATE},
+          comparisons=("qualification_context_sha256", "machine_id_sha256",
+                       "aggregate_session.context_sha256")),
+    _type("QualificationSuiteCleanup", 2, keys=("invocation_evidence_sha256",),
+          storage="blob", producers={"C": _C_S_V2},
+          comparisons=("request_sha256", "final_layout_identity_sha256")),
+    _type("AggregateTranscript", None, storage="raw", limit=1 << 20,
+          producers={"C": _AGGREGATE}),
+    _type("ObserverControlEvidence", 2, contract=OBSERVER_CONTROL_CONTRACT_ID,
+          keys=("trials",), producers={"C": _OBSERVER_CONTROL},
+          comparisons=("qualification_context_sha256", "runtime_inventory_sha256",
+                       "tool_sha256")),
+    _type("ObserverControlTrial", 1, contract=OBSERVER_CONTROL_CONTRACT_ID,
+          keys=("trial", "fixture_id"), producers={"C": _OBSERVER_CONTROL},
+          comparisons=("qualification_context_sha256", "helper_program_sha256",
+                       "helper_argv_sha256", "stop.snapshot_sha256",
+                       "launch_audit.entries[].argv_sha256")),
+    _type("Detail", 1, keys=("ordinal", "auxiliary_sha256"), producers={"S": _AGGREGATE},
+          comparisons=("driver.stdout_sha256", "driver.stderr_sha256",
+                       "driver.stop.snapshot_sha256", "child.read_sha256")),
+    _type("QualificationScenarioRecord", 1, keys=("fixture_plan_sha256", "context"),
+          producers={"C": None},
+          comparisons=("qualification_context_sha256", "qualification_request_sha256",
+                       "fixture_plan_sha256")),
+    _type("QualificationInvocationRecord", 2, keys=("controller_sha256", "stopped_sha256"),
+          producers={"C": _C_S_V2}, comparisons=("qualification_context_sha256",
+                                                 "launch_audit.entries[].argv_sha256")),
+    _type("FixturesRecord", 1, keys=("payload",), producers={"C": None},
+          comparisons=("request_sha256",)),
+    _type("LaunchRecord", 1, keys=("payload",), producers={"S": None},
+          comparisons=("payload.argv_sha256",)),
+    _type("ObserverReadyRecord", 1, keys=("payload",), producers={"C": None}),
+    _type("RunningRecord", 1, keys=("payload",), producers={"S": None},
+          comparisons=("payload.input_sha256",)),
+    _type("StoppedRecord", 2, keys=("payload",), producers={"S": _C_S_V2},
+          comparisons=("payload.output_sha256", "payload.stderr_sha256",
+                       "payload.stop.snapshot_sha256")),
+    _type("ControllerRecord", 1, keys=("payload",), producers={"C": None}),
+    _type("CleanupRecord", 1, keys=("payload",), producers={"C": None}),
+    _type("ControllerObservation", 1, keys=("samples", "process_snapshots"),
+          limit=4 << 20, producers={"C": None}),
+    _type("CleanupObservation", 1, keys=("escrow_state", "layout_identity_sha256"),
+          producers={"C": None}, comparisons=("layout_identity_sha256",)),
+    _type("SupervisorInvocationEvidence", 2, contract="qualification_private_evidence_v1",
+          keys=("stop_snapshot_sha256",), producers={"S": _C_S_V2}),
+    _type("SupervisorCleanupEvidence", 2, keys=("observed_at_ns", "process_snapshot"),
+          producers={"S": _C_S_V2}, comparisons=("layout_identity_sha256",)),
+    _type("GroupReadyRecord", 1, contract="candidate_c_pgid_group_v1",
+          keys=("snapshot",), producers={"S": None}),
+    _type("SocketEvidenceRecord", 1, contract=SOCKET_EVIDENCE_CONTRACT_ID,
+          keys=("calls",), producers={"C": None, "S": _C_S_V2}),
+    _type("ObserverSampleEvidence", 1, contract="lsof_pgid_tcp_sampling_v1",
+          keys=("sample_index",), producers={"C": _C_S_V2},
+          comparisons=("tool_sha256", "argv_sha256")),
+    _type("MetadataRecord", 2, keys=("nodes", "native_metadata_sha256"),
+          producers={"C": _C_S_V2, "S": _C_S_V2},
+          comparisons=("nodes[].observed.bytes_sha256", "nodes[].acl_sha256",
+                       "nodes[].xattrs_sha256", "nodes[].entries_sha256")),
+    _type("NativeMetadataRecord", 1, contract=NATIVE_CONTRACT_ID,
+          keys=("acl_external_b64",), producers={"C": _C_S_V2, "S": _C_S_V2}),
+    _type("DirectoryEntriesEvidence", 1, contract="qualification_directory_entries_v1",
+          keys=("entries_b64",), producers={"C": _C_S_V2, "S": _C_S_V2},
+          comparisons=("metadata_sha256",)),
+    _type("SnapshotContentEvidence", 1, contract="qualification_snapshot_content_v1",
+          keys=("content",), producers={"C": _C_S_V2, "S": _C_S_V2},
+          comparisons=("metadata_sha256",)),
+    _type("StopSnapshotEvidence", 1, contract="qualification_stop_snapshot_v1",
+          keys=("members",), producers={"C": _OBSERVER_CONTROL, "S": _C_S_V2}),
+    _type("RawBlob", None, storage="raw", limit=1 << 20,
+          producers={"C": _C_S_V2, "S": _C_S_V2}),
+)
+_TYPES: Mapping[str, RecordType] = MappingProxyType(
+    {item.name: item for item in _TYPE_DEFINITIONS})
+
+
+def _edge(source, field, kind, targets, actor, **options):
+    path = tuple(field.split("."))
+    targets = (targets,) if type(targets) is str else tuple(targets)
+    return Edge(f"{source}.{field}", source, path, kind, targets, actor, **options)
+
+
+_DIRECTORY_OR_CONTENT = ("DirectoryEntriesEvidence", "SnapshotContentEvidence")
+_EDGES = (
+    # ReviewEvidence v2 -> mode context, receipt, Completion, per-test bundles.
+    _edge("ReviewQualification", "context", "artifact_ref", "OperationContext", "C"),
+    _edge("ReviewQualification", "receipt", "artifact_ref", "ProbeReceipt", "S"),
+    _edge("ReviewQualification", "completion", "artifact_ref",
+          "QualificationCompletion", "C"),
+    _edge("ReviewQualification", "observations", "artifact_ref", "ObservationBundle", "S",
+          many=True, minimum=1, maximum=128, order="given"),
+    # Completion v2 -> receipt, observations container, suite-cleanup, transcripts,
+    # observer control.
+    _edge("QualificationCompletion", "receipt", "blob_ref", "ProbeReceipt", "S"),
+    _edge("QualificationCompletion", "observations", "blob_ref", "ProbeObservations", "S"),
+    _edge("QualificationCompletion", "suite_cleanup", "blob_ref",
+          "QualificationSuiteCleanup", "C"),
+    _edge("QualificationCompletion", "aggregate_session.c_to_s", "blob_ref",
+          "AggregateTranscript", "C"),
+    _edge("QualificationCompletion", "aggregate_session.s_to_c", "blob_ref",
+          "AggregateTranscript", "C"),
+    _edge("QualificationCompletion", "observer_control_sha256", "hfile",
+          "ObserverControlEvidence", "C"),
+    # suite-cleanup v2 -> catalog-ordered cleanup.json and Invocation v2.
+    _edge("QualificationSuiteCleanup", "cleanup_sha256", "hfile", "CleanupRecord", "C",
+          many=True, maximum=128, order="unique", verifier_deferred=True),
+    _edge("QualificationSuiteCleanup", "invocation_evidence_sha256", "hfile",
+          "QualificationInvocationRecord", "C", many=True, maximum=128, order="unique",
+          verifier_deferred=True),
+    # bundle -> Detail -> scenario + typed auxiliary.
+    _edge("ObservationBundle", "observations.[].detail_sha256", "hfile", "Detail", "S"),
+    _edge("Detail", "qualification_scenario_sha256", "hfile",
+          "QualificationScenarioRecord", "C", nullable=True, condition="fault"),
+    _edge("Detail", "auxiliary_sha256", "hfile",
+          ("QualificationInvocationRecord", "ControllerObservation", "CleanupObservation"),
+          "C", many=True, minimum=3, maximum=3, order="unique", verifier_deferred=True),
+    _edge("QualificationScenarioRecord", "fixture_plan_sha256", "hfile",
+          "FixturesRecord", "C"),
+    # Invocation v2 -> scenario/context, fixtures/launch/observer-ready/running/
+    # stopped, controller/cleanup/S-cleanup, C socket/sample/raw/auxiliary.
+    _edge("QualificationInvocationRecord", "scenario_sha256", "hfile",
+          "QualificationScenarioRecord", "C", nullable=True, condition="fault"),
+    _edge("QualificationInvocationRecord", "fixtures_sha256", "hfile", "FixturesRecord", "C"),
+    _edge("QualificationInvocationRecord", "launch_sha256", "hfile", "LaunchRecord", "S"),
+    _edge("QualificationInvocationRecord", "observer_ready_sha256", "hfile",
+          "ObserverReadyRecord", "C"),
+    _edge("QualificationInvocationRecord", "running_sha256", "hfile", "RunningRecord", "S"),
+    _edge("QualificationInvocationRecord", "stopped_sha256", "hfile", "StoppedRecord", "S"),
+    _edge("QualificationInvocationRecord", "controller_sha256", "hfile",
+          "ControllerRecord", "C"),
+    _edge("QualificationInvocationRecord", "cleanup_sha256", "hfile", "CleanupRecord", "C"),
+    _edge("QualificationInvocationRecord", "supervisor_cleanup_sha256", "hfile",
+          "SupervisorCleanupEvidence", "S"),
+    _edge("QualificationInvocationRecord", "supervisor_session.c_to_s", "blob_ref",
+          "AggregateTranscript", "C", nullable=True, condition="fault"),
+    _edge("QualificationInvocationRecord", "supervisor_session.s_to_c", "blob_ref",
+          "AggregateTranscript", "C", nullable=True, condition="fault"),
+    _edge("QualificationInvocationRecord", "socket_records", "hfile",
+          "SocketEvidenceRecord", "C", many=True, maximum=128, order="given",
+          condition="network"),
+    _edge("QualificationInvocationRecord", "observer_samples", "hfile",
+          "ObserverSampleEvidence", "C", many=True, maximum=1024, order="unique"),
+    _edge("QualificationInvocationRecord", "snapshot_auxiliary_sha256", "hfile",
+          _DIRECTORY_OR_CONTENT, "C", many=True, maximum=1024, order="sorted_unique",
+          condition="ordinary"),
+    # A2 rendezvous chain.
+    _edge("FixturesRecord", "payload.before.[].metadata_sha256", "hfile",
+          "MetadataRecord", "C", nullable=True, condition="ordinary"),
+    _edge("LaunchRecord", "payload.fixture_plan_sha256", "hfile", "FixturesRecord", "C"),
+    _edge("ObserverReadyRecord", "payload.launch_sha256", "hfile", "LaunchRecord", "S"),
+    _edge("RunningRecord", "payload.launch_sha256", "hfile", "LaunchRecord", "S"),
+    _edge("StoppedRecord", "payload.launch_sha256", "hfile", "LaunchRecord", "S"),
+    _edge("StoppedRecord", "payload.evidence_sha256", "hfile",
+          "SupervisorInvocationEvidence", "S"),
+    _edge("ControllerRecord", "payload.fixture_plan_sha256", "hfile", "FixturesRecord", "C"),
+    _edge("ControllerRecord", "payload.launch_sha256", "hfile", "LaunchRecord", "S"),
+    _edge("ControllerRecord", "payload.stopped_sha256", "hfile", "StoppedRecord", "S"),
+    _edge("ControllerRecord", "payload.observation_sha256", "hfile",
+          "ControllerObservation", "C"),
+    _edge("CleanupRecord", "payload.controller_sha256", "hfile", "ControllerRecord", "C"),
+    _edge("CleanupRecord", "payload.cleanup_observation_sha256", "hfile",
+          "CleanupObservation", "C"),
+    _edge("ControllerObservation", "before.[].metadata_sha256", "hfile",
+          "MetadataRecord", "C", nullable=True, condition="ordinary"),
+    _edge("ControllerObservation", "after.[].metadata_sha256", "hfile",
+          "MetadataRecord", "C", nullable=True, condition="ordinary"),
+    _edge("CleanupObservation", "after.[].metadata_sha256", "hfile",
+          "MetadataRecord", "C", nullable=True, condition="ordinary"),
+    # stopped -> S-invocation v2 -> S snapshots/native/directory/content/stop/raw/group.
+    _edge("SupervisorInvocationEvidence", "input", "blob_ref", "RawBlob", "S"),
+    _edge("SupervisorInvocationEvidence", "stdout", "blob_ref", "RawBlob", "S"),
+    _edge("SupervisorInvocationEvidence", "stderr", "blob_ref", "RawBlob", "S"),
+    _edge("SupervisorInvocationEvidence", "before.[].metadata_sha256", "hfile",
+          "MetadataRecord", "S", nullable=True, condition="ordinary"),
+    _edge("SupervisorInvocationEvidence", "after.[].metadata_sha256", "hfile",
+          "MetadataRecord", "S", nullable=True, condition="ordinary"),
+    _edge("SupervisorInvocationEvidence", "socket_records", "hfile",
+          "SocketEvidenceRecord", "S", many=True, maximum=128, order="given",
+          condition="network"),
+    _edge("SupervisorInvocationEvidence", "snapshot_auxiliary_sha256", "hfile",
+          _DIRECTORY_OR_CONTENT, "S", many=True, maximum=1024, order="sorted_unique",
+          condition="ordinary"),
+    _edge("SupervisorInvocationEvidence", "stop_snapshot_sha256", "hfile",
+          "StopSnapshotEvidence", "S"),
+    _edge("SupervisorInvocationEvidence", "group_ready_sha256", "hfile",
+          "GroupReadyRecord", "S", nullable=True, condition="group"),
+    # S-cleanup -> S cleanup snapshots/native/directory/content/socket.
+    _edge("SupervisorCleanupEvidence", "cleanup_sha256", "hfile", "CleanupRecord", "C"),
+    _edge("SupervisorCleanupEvidence", "after.[].metadata_sha256", "hfile",
+          "MetadataRecord", "S", nullable=True, condition="ordinary"),
+    _edge("SupervisorCleanupEvidence", "socket_records", "hfile",
+          "SocketEvidenceRecord", "S", many=True, maximum=128, order="given",
+          condition="network"),
+    _edge("SupervisorCleanupEvidence", "snapshot_auxiliary_sha256", "hfile",
+          _DIRECTORY_OR_CONTENT, "S", many=True, maximum=1024, order="sorted_unique",
+          condition="ordinary"),
+    _edge("GroupReadyRecord", "launch_sha256", "hfile", "LaunchRecord", "S"),
+    _edge("GroupReadyRecord", "running_sha256", "hfile", "RunningRecord", "S"),
+    # metadata -> native; leaf raw content.
+    _edge("MetadataRecord", "native_metadata_sha256", "hfile", "NativeMetadataRecord", "C|S",
+          many=True, maximum=4, order="given", nullable=True),
+    _edge("SnapshotContentEvidence", "content", "blob_ref", "RawBlob", "C|S"),
+    # observer control -> trials -> socket/sample/helper raw/stop snapshot.
+    _edge("ObserverControlEvidence", "trials", "hfile", "ObserverControlTrial", "C",
+          many=True, minimum=3, maximum=3, order="unique", verifier_deferred=True),
+    _edge("ObserverControlTrial", "input", "blob_ref", "RawBlob", "C"),
+    _edge("ObserverControlTrial", "ready", "blob_ref", "RawBlob", "C"),
+    _edge("ObserverControlTrial", "stderr", "blob_ref", "RawBlob", "C"),
+    _edge("ObserverControlTrial", "socket_records", "hfile", "SocketEvidenceRecord", "C",
+          many=True, maximum=4, order="unique"),
+    _edge("ObserverControlTrial", "samples", "hfile", "ObserverSampleEvidence", "C",
+          many=True, minimum=2, maximum=2, order="unique"),
+    _edge("ObserverControlTrial", "stop_snapshot_sha256", "hfile",
+          "StopSnapshotEvidence", "C"),
+    _edge("ObserverSampleEvidence", "stdout", "blob_ref", "RawBlob", "C"),
+    _edge("ObserverSampleEvidence", "stderr", "blob_ref", "RawBlob", "C"),
+)
+EDGES = _EDGES
+RECORD_TYPES = MappingProxyType(_TYPES)
+_EDGES_BY_SOURCE: Mapping[str, tuple[Edge, ...]] = MappingProxyType({
+    source: tuple(edge for edge in _EDGES if edge.source == source)
+    for source in dict.fromkeys(edge.source for edge in _EDGES)
+})
+_EDGES_BY_NAME: Mapping[str, Edge] = MappingProxyType({edge.name: edge for edge in _EDGES})
+
+
+def edges_from(source: str) -> tuple[Edge, ...]:
+    """Declared reference edges of one record type, in registry order."""
+    return _EDGES_BY_SOURCE.get(source, ())
+
+
+def _fail(message: str) -> NoReturn:
+    raise HostPolicyError(message)
+
+
+def _digest(value: object) -> bool:
+    return type(value) is str and len(value) == 64 and set(value) <= _HEX
+
+
+def _hex(value: object, size: int) -> bool:
+    return type(value) is str and len(value) == size and set(value) <= _HEX
+
+
+def _u64(value: object) -> bool:
+    return type(value) is int and 0 <= value <= host_protocol.MAX_U64
+
+
+def _ref_value(edge: Edge, value: object, limit: int) -> object:
+    if edge.kind == "hfile":
+        if not _digest(value):
+            _fail(f"invalid evidence reference {edge.name}")
+        return value
+    fields = {"sha256", "bytes"} if edge.kind == "blob_ref" else {"path", "sha256", "bytes"}
+    if (type(value) is not dict or value.keys() != fields or not _digest(value["sha256"]) or
+            type(value["bytes"]) is not int or not 0 <= value["bytes"] <= limit):
+        _fail(f"invalid evidence reference {edge.name}")
+    if edge.kind == "artifact_ref":
+        host_policy._reference(value, limit, edge.name)
+    return value
+
+
+def _ref_key(edge: Edge, ref: object) -> str:
+    return ref if edge.kind == "hfile" else ref["sha256"]
+
+
+def _target_limit(edge: Edge) -> int:
+    return max(_TYPES[name].limit for name in edge.targets)
+
+
+def _walk(value: object, path: tuple[str, ...], edge: Edge) -> list:
+    """Return the leaf values of one declared path, preserving order."""
+    if not path:
+        return [value]
+    head, rest = path[0], path[1:]
+    if head == "[]":
+        if type(value) is not list:
+            _fail(f"invalid evidence list for {edge.name}")
+        return [leaf for item in value for leaf in _walk(item, rest, edge)]
+    if value is None and edge.nullable:
+        return []
+    if type(value) is not dict or head not in value:
+        _fail(f"missing evidence reference field {edge.name}")
+    return _walk(value[head], rest, edge)
+
+
+def _edge_refs(edge: Edge, value: object) -> tuple:
+    """Strictly extract one declared reference field, preserving slot order."""
+    limit = _target_limit(edge)
+    refs = []
+    leaves = _walk(value, edge.path, edge)
+    if edge.many:
+        for leaf in leaves:
+            if type(leaf) is not list or not edge.minimum <= len(leaf) <= edge.maximum:
+                _fail(f"invalid evidence reference list {edge.name}")
+            present = [_ref_value(edge, item, limit) for item in leaf
+                       if item is not None or not edge.nullable]
+            keys = [_ref_key(edge, item) for item in present]
+            if len(set(keys)) != len(keys):
+                _fail(f"duplicate evidence reference slot {edge.name}")
+            if edge.order == "sorted_unique" and keys != sorted(keys):
+                _fail(f"unordered evidence reference list {edge.name}")
+            refs.extend(present)
+        return tuple(refs)
+
+    present = []
+    for leaf in leaves:
+        if leaf is None:
+            if not edge.nullable:
+                _fail(f"missing evidence reference {edge.name}")
+        else:
+            present.append(_ref_value(edge, leaf, limit))
+    if "[]" in edge.path:
+        keys = [_ref_key(edge, item) for item in present]
+        if len(set(keys)) != len(keys):
+            _fail(f"duplicate evidence reference slot {edge.name}")
+    return tuple(present)
+
+
+def references(source: str, value: object) -> tuple[tuple[Edge, tuple], ...]:
+    """Extract every declared reference of `source`, strictly, in edge order."""
+    if source not in _TYPES or type(value) is not dict:
+        _fail("unregistered evidence source")
+    return tuple((edge, _edge_refs(edge, value)) for edge in _EDGES_BY_SOURCE.get(source, ()))
+
+
+def consume(source: str, value: object,
+            handlers: Mapping[str, Callable[[tuple], None]]) -> None:
+    """Dispatch every declared edge, including edges formerly deferred."""
+    declared = {edge.name for edge in _EDGES_BY_SOURCE.get(source, ())}
+    if not set(handlers) <= declared:
+        _fail("handler for an undeclared evidence edge")
+    for edge, refs in references(source, value):
+        handler = handlers.get(edge.name)
+        if handler is None:
+            _fail(f"unconsumed evidence edge {edge.name}")
+        handler(refs)
+
+
+def check_binding(edge: Edge, ref: object, raw: bytes) -> None:
+    """Bind one reference to the exact retained bytes (Hfile / BlobRef / ArtifactRef)."""
+    if type(raw) is not bytes or len(raw) > _target_limit(edge):
+        _fail(f"evidence bytes exceed the limit of {edge.name}")
+    if hashlib.sha256(raw).hexdigest() != _ref_key(edge, ref):
+        _fail(f"evidence digest mismatch for {edge.name}")
+    if edge.kind != "hfile" and ref["bytes"] != len(raw):
+        _fail(f"evidence byte count mismatch for {edge.name}")
+
+
+def decode_record(edge: Edge, ref: object, raw: bytes) -> tuple[str, dict]:
+    """Bind, canonical-decode and type-dispatch one JSON target of `edge`."""
+    check_binding(edge, ref, raw)
+    if any(_TYPES[name].storage == "raw" for name in edge.targets):
+        _fail("raw evidence target is not a JSON record")
+    try:
+        value = host_protocol.decode_json_document(raw, limit=_target_limit(edge))
+        canonical = host_protocol.canonical_bytes(value) + b"\n"
+    except ProtocolError:
+        _fail(f"invalid evidence record encoding for {edge.name}")
+    if canonical != raw or type(value) is not dict:
+        _fail(f"evidence record is not canonical for {edge.name}")
+    matches = [name for name in edge.targets if _matches(_TYPES[name], value)]
+    if len(matches) != 1:
+        _fail(f"evidence record type is unknown or ambiguous for {edge.name}")
+    return matches[0], value
+
+
+def _matches(record_type: RecordType, value: dict) -> bool:
+    version = value.get("schema_version")
+    return (type(version) is int and version == record_type.schema_version and
+            (record_type.contract_id is None and "contract_id" not in value or
+             value.get("contract_id") == record_type.contract_id) and
+            record_type.discriminator <= value.keys())
+
+
+def resolve(edge: Edge, ref: object, raw: bytes, context: Mapping[str, object]):
+    """Resolve one reference through the validator registered for its target type."""
+    if len(edge.targets) == 1 and _TYPES[edge.targets[0]].storage == "raw":
+        check_binding(edge, ref, raw)
+        return edge.targets[0], raw
+    name, value = decode_record(edge, ref, raw)
+    validator = VALIDATORS.get(name)
+    if validator is None:
+        _fail(f"no validator is registered for {name}")
+    try:
+        validator(value, context)
+    except ProtocolError as error:
+        raise HostPolicyError(f"invalid {name}: {error}") from None
+    except KeyError:
+        raise HostPolicyError(f"missing validation context for {name}") from None
+    return name, value
+
+
+# --------------------------------------------------------------------------
+# Strict validators for confirmed schemas without an existing parser.
+
+_TARGET_SNAPSHOT_FIELDS = frozenset({
+    "target_id", "node", "parent", "peer", "peer_parent", "metadata_sha256",
+})
+
+
+def validate_target_snapshot(value: object) -> dict:
+    """A2 TargetSnapshot: filesystem (node+parent+metadata) or non-filesystem (all null)."""
+    if type(value) is not dict or value.keys() != _TARGET_SNAPSHOT_FIELDS:
+        _fail("invalid target snapshot")
+    host_policy._id(value["target_id"], "target snapshot id")
+    nodes = [value[name] for name in ("node", "parent", "peer", "peer_parent")]
+    for name, node in zip(("node", "parent", "peer", "peer_parent"), nodes):
+        if node is not None:
+            host_policy._validate_observed_node(node, f"target snapshot {name}")
+    metadata = value["metadata_sha256"]
+    if metadata is not None and not _digest(metadata):
+        _fail("invalid target snapshot metadata reference")
+    filesystem = nodes[0] is not None
+    if (filesystem != (nodes[1] is not None) or filesystem != (metadata is not None) or
+            (nodes[2] is None) != (nodes[3] is None) or
+            (not filesystem and nodes[2] is not None)):
+        _fail("target snapshot position set is inconsistent")
+    return value
+
+
+def _target_snapshots(value: object, label: str) -> list:
+    if type(value) is not list or len(value) > 128:
+        _fail(f"invalid {label} target snapshots")
+    for item in value:
+        validate_target_snapshot(item)
+    ids = [item["target_id"] for item in value]
+    if len(ids) != len(set(ids)):
+        _fail(f"duplicate {label} target snapshot")
+    return value
+
+
+def _process_snapshot(value: object) -> tuple[int, tuple]:
+    if type(value) is not dict or value.keys() != {"observed_at_ns", "members", "complete"}:
+        _fail("invalid process snapshot")
+    if (not _u64(value["observed_at_ns"]) or value["complete"] is not True or
+            type(value["members"]) is not list or len(value["members"]) > 1024):
+        _fail("incomplete process snapshot")
+    try:
+        members = tuple(host_protocol._decode_process_identity(item)
+                        for item in value["members"])
+    except ProtocolError:
+        _fail("invalid process snapshot member")
+    if len({item.pid for item in members}) != len(members):
+        _fail("duplicate process snapshot member")
+    return value["observed_at_ns"], members
+
+
+def _socket_sample(value: object) -> dict:
+    if type(value) is not dict or value.keys() != {
+            "started_at_ns", "finished_at_ns", "pgid", "returncode", "pids", "status"}:
+        _fail("invalid socket sample")
+    pids = value["pids"]
+    if (not _u64(value["started_at_ns"]) or not _u64(value["finished_at_ns"]) or
+            value["finished_at_ns"] < value["started_at_ns"] or
+            type(value["pgid"]) is not int or
+            not 1 <= value["pgid"] <= host_protocol.MAX_PID or
+            (value["returncode"] is not None and type(value["returncode"]) is not int) or
+            type(pids) is not list or len(pids) > 1024 or
+            any(type(pid) is not int or not 1 <= pid <= host_protocol.MAX_PID
+                for pid in pids) or len(set(pids)) != len(pids) or
+            value["status"] not in ("clear", "detected", "unknown") or
+            (value["status"] == "clear" and (value["returncode"] != 1 or pids)) or
+            (value["status"] == "detected" and (value["returncode"] != 0 or not pids))):
+        _fail("invalid socket sample value")
+    return value
+
+
+def _blob(value: object, limit: int, label: str) -> dict:
+    if (type(value) is not dict or value.keys() != {"sha256", "bytes"} or
+            not _digest(value["sha256"]) or type(value["bytes"]) is not int or
+            not 0 <= value["bytes"] <= limit):
+        _fail(f"invalid {label} blob reference")
+    return value
+
+
+def validate_launch_audit(value: object, *, role: str) -> dict:
+    """A5 LaunchAudit: each actor's own spawn attempts in ordinal order."""
+    if (type(value) is not dict or value.keys() != {"entries", "fault_at_ns", "sealed_at_ns"} or
+            type(value["entries"]) is not list or len(value["entries"]) > 128 or
+            not _u64(value["sealed_at_ns"]) or
+            (value["fault_at_ns"] is not None and not _u64(value["fault_at_ns"]))):
+        _fail("invalid launch audit")
+    previous = 0
+    identities = set()
+    for ordinal, entry in enumerate(value["entries"]):
+        if (type(entry) is not dict or entry.keys() != {
+                "ordinal", "role", "attempted_at_ns", "result", "identity", "argv_sha256"} or
+                type(entry["ordinal"]) is not int or entry["ordinal"] != ordinal or
+                entry["role"] != role or not _u64(entry["attempted_at_ns"]) or
+                entry["attempted_at_ns"] < previous or
+                entry["attempted_at_ns"] > value["sealed_at_ns"] or
+                entry["result"] not in ("spawned", "spawn_failed") or
+                (entry["result"] == "spawned") != (entry["identity"] is not None) or
+                not _digest(entry["argv_sha256"])):
+            _fail("invalid launch audit entry")
+        previous = entry["attempted_at_ns"]
+        if value["fault_at_ns"] is not None and previous > value["fault_at_ns"]:
+            _fail("launch audit attempt follows the fault latch")
+        if entry["identity"] is not None:
+            try:
+                identity = host_protocol._decode_process_identity(entry["identity"])
+            except ProtocolError:
+                _fail("invalid launch audit identity")
+            key = (identity.pid, identity.started_at)
+            if key in identities:
+                _fail("duplicate launch audit identity")
+            identities.add(key)
+    if value["fault_at_ns"] is not None and value["fault_at_ns"] > value["sealed_at_ns"]:
+        _fail("launch audit fault latch follows its seal")
+    return value
+
+
+def _session(value: dict, context: Mapping[str, object]) -> None:
+    if (not _hex(value["run_id"], 32) or not _hex(value["nonce"], 64) or
+            not _digest(value["request_sha256"])):
+        _fail("invalid evidence session")
+    for name in ("run_id", "nonce", "request_sha256"):
+        if name in context and value[name] != context[name]:
+            _fail("evidence session binding mismatch")
+
+
+def _invocation_id(value: object, context: Mapping[str, object]) -> None:
+    if not _hex(value, 8):
+        _fail("invalid evidence invocation id")
+    invocation = context.get("invocation")
+    if invocation is not None and value != invocation[0]:
+        _fail("evidence invocation binding mismatch")
+
+
+def _auxiliary_list(value: object) -> None:
+    if (type(value) is not list or len(value) > 1024 or
+            any(not _digest(item) for item in value) or value != sorted(set(value))):
+        _fail("invalid snapshot auxiliary list")
+
+
+def _digest_list(value: object, maximum: int, label: str, *, minimum: int = 0) -> None:
+    if (type(value) is not list or not minimum <= len(value) <= maximum or
+            any(not _digest(item) for item in value) or len(set(value)) != len(value)):
+        _fail(f"invalid {label} list")
+
+
+def _record_size(value: dict, limit: int = _JSON_LIMIT) -> None:
+    try:
+        raw = host_protocol.canonical_bytes(value) + b"\n"
+    except ProtocolError:
+        _fail("evidence record encoding invalid")
+    if len(raw) > limit:
+        _fail("evidence record exceeds its size limit")
+
+
+_INVOCATION_RECORD_FIELDS = frozenset({
+    "schema_version", "qualification_context_sha256", "invocation_id", "test_id",
+    "variant", "repetition", "scenario_sha256", "fixtures_sha256", "launch_sha256",
+    "observer_ready_sha256", "running_sha256", "stopped_sha256", "controller_sha256",
+    "cleanup_sha256", "supervisor_cleanup_sha256", "launch_audit", "supervisor_session",
+    "driver", "socket_records", "observer_samples", "snapshot_auxiliary_sha256",
+})
+
+
+def validate_qualification_invocation_record(
+    value: object, context: Mapping[str, object] = MappingProxyType({}),
+) -> dict:
+    """A5 QualificationInvocationRecord + A6 v2 snapshot_auxiliary_sha256 (C writer)."""
+    if (type(value) is not dict or value.keys() != _INVOCATION_RECORD_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 2 or
+            not _digest(value["qualification_context_sha256"])):
+        _fail("invalid qualification invocation record")
+    _record_size(value)
+    _invocation_id(value["invocation_id"], context)
+    host_policy._id(value["test_id"], "invocation test id")
+    host_policy._id(value["variant"], "invocation variant")
+    host_policy._u32(value["repetition"], "invocation repetition")
+    tuple_value = (value["invocation_id"], value["test_id"], value["variant"],
+                   value["repetition"])
+    invocation = context.get("invocation", tuple_value)
+    if tuple_value != invocation:
+        _fail("invocation record does not match its catalog slot")
+    if ("qualification_context_sha256" in context and
+            value["qualification_context_sha256"] != context["qualification_context_sha256"]):
+        _fail("invocation record context binding mismatch")
+    singles = ("fixtures_sha256", "launch_sha256", "observer_ready_sha256",
+               "running_sha256", "stopped_sha256", "controller_sha256", "cleanup_sha256",
+               "supervisor_cleanup_sha256")
+    if any(not _digest(value[name]) for name in singles):
+        _fail("invalid invocation record reference")
+    linked = [value[name] for name in singles]
+    if value["scenario_sha256"] is not None:
+        if not _digest(value["scenario_sha256"]):
+            _fail("invalid invocation scenario reference")
+        linked.append(value["scenario_sha256"])
+    if len(set(linked)) != len(linked):
+        _fail("invocation record reuses one record for two slots")
+    validate_launch_audit(value["launch_audit"], role="observer")
+    fault = value["test_id"] in QUALIFICATION_FAULT_TESTS
+    present = (value["scenario_sha256"] is not None,
+               value["supervisor_session"] is not None, value["driver"] is not None)
+    if present != (fault, fault, fault):
+        _fail("invocation fault evidence set is inconsistent")
+    if fault:
+        host_policy._validate_aggregate_session(value["supervisor_session"])
+        validate_driver_observation(
+            value["driver"], test_id=value["test_id"], variant=value["variant"])
+    _digest_list(value["socket_records"], 128, "invocation socket records")
+    _digest_list(value["observer_samples"], 1024, "invocation observer samples")
+    _auxiliary_list(value["snapshot_auxiliary_sha256"])
+    return value
+
+
+def build_qualification_invocation_record(
+    fields: Mapping[str, object], context: Mapping[str, object] = MappingProxyType({}),
+) -> tuple[bytes, str]:
+    """C QualificationInvocationRecord v2 Hfile, written once after cleanup.
+
+    C socket records stay in catalog order as given; snapshot auxiliary Hfiles
+    are stored ascending and unique. The record is strictly re-validated.
+    """
+    if not isinstance(fields, Mapping) or "schema_version" in fields:
+        _fail("invalid qualification invocation record fields")
+    value = {"schema_version": 2, **fields}
+    auxiliary = value.get("snapshot_auxiliary_sha256")
+    if type(auxiliary) in (list, tuple):
+        if len(set(auxiliary)) != len(auxiliary):
+            _fail("invalid snapshot auxiliary list")
+        value["snapshot_auxiliary_sha256"] = sorted(auxiliary)
+    validate_qualification_invocation_record(value, context)
+    raw = host_protocol.canonical_bytes(value) + b"\n"
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+_SUPERVISOR_INVOCATION_FIELDS = frozenset({
+    "schema_version", "contract_id", "run_id", "nonce", "request_sha256",
+    "invocation_id", "input", "stdout", "stderr", "before", "after",
+    "process_snapshots", "launch_audit", "socket_records", "cause", "trigger_at_ns",
+    "stop_started_at_ns", "stop_finished_at_ns", "drain_finished_at_ns",
+    "snapshot_auxiliary_sha256", "stop_snapshot_sha256", "group_ready_sha256",
+})
+
+
+def validate_supervisor_invocation_evidence(
+    value: object, context: Mapping[str, object] = MappingProxyType({}),
+) -> dict:
+    """A5 SupervisorInvocationEvidence + A6 v2 fields (S writer)."""
+    if (type(value) is not dict or value.keys() != _SUPERVISOR_INVOCATION_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 2 or
+            value["contract_id"] != "qualification_private_evidence_v1"):
+        _fail("invalid supervisor invocation evidence")
+    _record_size(value)
+    _session(value, context)
+    _invocation_id(value["invocation_id"], context)
+    invocation = context.get("invocation")
+    stderr_limit = (host_protocol.MAX_OUTPUT if invocation is None or
+                    invocation[1:3] == ("cancel_output", "stderr_limit") else 4095)
+    _blob(value["input"], 65_536, "supervisor input")
+    _blob(value["stdout"], host_protocol.MAX_OUTPUT, "supervisor stdout")
+    _blob(value["stderr"], stderr_limit, "supervisor stderr")
+    _target_snapshots(value["before"], "supervisor before")
+    _target_snapshots(value["after"], "supervisor after")
+    if type(value["process_snapshots"]) is not list or len(value["process_snapshots"]) > 128:
+        _fail("invalid supervisor process snapshots")
+    previous = 0
+    for snapshot in value["process_snapshots"]:
+        observed_at, _ = _process_snapshot(snapshot)
+        if observed_at < previous:
+            _fail("supervisor process snapshots are out of order")
+        previous = observed_at
+    validate_launch_audit(value["launch_audit"], role="probe")
+    _digest_list(value["socket_records"], 128, "supervisor socket records")
+    if value["cause"] is not None and value["cause"] not in host_protocol.FAILURE_CODES:
+        _fail("invalid supervisor cause")
+    times = (value["stop_started_at_ns"], value["stop_finished_at_ns"],
+             value["drain_finished_at_ns"])
+    trigger = value["trigger_at_ns"]
+    if (any(not _u64(item) for item in times) or tuple(sorted(times)) != times or
+            (trigger is not None and (not _u64(trigger) or trigger > times[0]))):
+        _fail("supervisor stop timeline is invalid")
+    if not launch_audit_timeline_ok(
+            value["launch_audit"], trigger_at_ns=trigger, stop_started_at_ns=times[0],
+            drain_finished_at_ns=times[2]):
+        _fail("supervisor launch audit is not ordered with its stop timeline")
+    _auxiliary_list(value["snapshot_auxiliary_sha256"])
+    group = value["group_ready_sha256"]
+    if not _digest(value["stop_snapshot_sha256"]) or (group is not None and not _digest(group)):
+        _fail("invalid supervisor stop/group reference")
+    if invocation is not None and (group is not None) != (
+            invocation[1:3] == ("pgid_stop", "group")):
+        _fail("group-ready reference does not match the invocation recipe")
+    return value
+
+
+_SUPERVISOR_CLEANUP_FIELDS = frozenset({
+    "schema_version", "run_id", "nonce", "request_sha256", "invocation_id",
+    "cleanup_sha256", "observed_at_ns", "after", "socket_records", "process_snapshot",
+    "layout_identity_sha256", "snapshot_auxiliary_sha256",
+})
+
+
+def validate_supervisor_cleanup_evidence(
+    value: object, context: Mapping[str, object] = MappingProxyType({}),
+) -> dict:
+    """A5 SupervisorCleanupEvidence + A6 v2 snapshot_auxiliary_sha256 (S writer)."""
+    if (type(value) is not dict or value.keys() != _SUPERVISOR_CLEANUP_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 2 or
+            not _digest(value["cleanup_sha256"]) or not _u64(value["observed_at_ns"]) or
+            not _digest(value["layout_identity_sha256"])):
+        _fail("invalid supervisor cleanup evidence")
+    _record_size(value)
+    _session(value, context)
+    _invocation_id(value["invocation_id"], context)
+    _target_snapshots(value["after"], "supervisor cleanup")
+    _digest_list(value["socket_records"], 128, "supervisor cleanup socket records")
+    observed_at, _ = _process_snapshot(value["process_snapshot"])
+    if observed_at > value["observed_at_ns"]:
+        _fail("supervisor cleanup process snapshot is after the cleanup observation")
+    _auxiliary_list(value["snapshot_auxiliary_sha256"])
+    return value
+
+
+def validate_controller_observation(
+    value: object, context: Mapping[str, object] = MappingProxyType({}),
+) -> dict:
+    """A2 ControllerObservation (C writer, ≤4 MiB)."""
+    if (type(value) is not dict or value.keys() != {
+            "schema_version", "invocation_id", "before", "after", "samples",
+            "process_snapshots"} or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            type(value["samples"]) is not list or len(value["samples"]) > 1024 or
+            type(value["process_snapshots"]) is not list or
+            len(value["process_snapshots"]) > 128):
+        _fail("invalid controller observation")
+    _record_size(value, 4 << 20)
+    _invocation_id(value["invocation_id"], context)
+    _target_snapshots(value["before"], "controller before")
+    _target_snapshots(value["after"], "controller after")
+    previous = 0
+    for sample in value["samples"]:
+        _socket_sample(sample)
+        if sample["started_at_ns"] < previous:
+            _fail("controller samples overlap or are out of order")
+        previous = sample["finished_at_ns"]
+    previous = 0
+    for snapshot in value["process_snapshots"]:
+        observed_at, _ = _process_snapshot(snapshot)
+        if observed_at < previous:
+            _fail("controller process snapshots are out of order")
+        previous = observed_at
+    return value
+
+
+def validate_cleanup_observation(
+    value: object, context: Mapping[str, object] = MappingProxyType({}),
+) -> dict:
+    """A2 CleanupObservation (C writer)."""
+    if (type(value) is not dict or value.keys() != {
+            "schema_version", "invocation_id", "after", "layout_identity_sha256",
+            "escrow_state"} or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            not _digest(value["layout_identity_sha256"]) or
+            value["escrow_state"] not in ("not_used", "held", "restored")):
+        _fail("invalid cleanup observation")
+    _record_size(value)
+    _invocation_id(value["invocation_id"], context)
+    _target_snapshots(value["after"], "cleanup")
+    return value
+
+
+
+def validate_observer_sample_evidence(
+    value: object, context: Mapping[str, object] = MappingProxyType({}),
+) -> dict:
+    """A5 ObserverSampleEvidence v1 (C writer); complete evidence only."""
+    if (type(value) is not dict or value.keys() != _OBSERVER_SAMPLE_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            value["contract_id"] != "lsof_pgid_tcp_sampling_v1" or
+            type(value["sample_index"]) is not int or
+            not 0 <= value["sample_index"] <= 0xFFFFFFFF or
+            not _digest(value["tool_sha256"]) or not _digest(value["argv_sha256"]) or
+            value["observer_reaped"] is not True or value["pipe_drain_complete"] is not True):
+        _fail("invalid observer sample evidence")
+    _record_size(value)
+    _session(value, context)
+    if value["invocation_id"] != "observer-control":
+        _invocation_id(value["invocation_id"], context)
+    try:
+        observer = host_protocol._decode_process_identity(value["observer"])
+    except ProtocolError:
+        _fail("invalid observer identity")
+    target_at, members = _process_snapshot(value["target_snapshot"])
+    sample = _socket_sample(value["sample"])
+    stdout = _blob(value["stdout"], 65_535, "observer stdout")
+    stderr = _blob(value["stderr"], 65_535, "observer stderr")
+    if (observer.pid in {member.pid for member in members} or
+            sample["started_at_ns"] < target_at or
+            any(member.pgid != sample["pgid"] for member in members) or
+            (sample["status"] != "unknown" and stderr["bytes"] != 0) or
+            (sample["status"] == "clear" and stdout["bytes"] != 0) or
+            (sample["status"] == "detected" and stdout["bytes"] == 0)):
+        _fail("observer sample evidence is inconsistent")
+    return value
+
+
+# --------------------------------------------------------------------------
+# Validator registry: type -> strict validator(value, context).
+
+def _scenario(value, context):
+    raw = canonical_bytes(value) + b"\n"
+    record = validate_qualification_scenario_record(raw)
+    invocation = context.get("invocation")
+    if (invocation is not None and
+            (record["invocation_id"], record["test_id"], record["variant"],
+             record["repetition"]) != tuple(invocation)):
+        _fail("scenario does not match its catalog slot")
+    for name, key in (("qualification_context_sha256", "qualification_context_sha256"),
+                      ("qualification_request_sha256", "request_sha256")):
+        if key in context and record[name] != context[key]:
+            _fail("scenario does not bind the aggregate context")
+
+
+def _envelope(name: str, version: int):
+    def validate(value, context):
+        payload = _probe_record_payload(
+            value, run_id=context["run_id"], nonce=context["nonce"],
+            request_sha256=context["request_sha256"],
+            invocation_id=context["invocation"][0], schema_version=version)
+        if name == "stopped" and ("evidence_sha256" not in payload or
+                                  not _digest(payload["evidence_sha256"])):
+            _fail("stopped v2 lacks its supervisor evidence reference")
+        _validate_probe_payload(name, payload, phase="qualification")
+        if name == "fixtures":
+            _target_snapshots(payload["before"], "fixtures")
+        _record_size(value)
+    return validate
+
+
+def _group_ready(value, context):
+    _validate_group_ready(value, **context["group_ready"])
+
+
+def _stop_snapshot(value, context):
+    validate_stop_snapshot_evidence(
+        value, stop=context["stop"], expected=dict(context["stop_expected"]))
+
+
+def _directory(value, context):
+    validate_directory_entries_evidence(
+        value, metadata=context["metadata"], metadata_sha256=context["metadata_sha256"])
+
+
+def _content(value, context):
+    validate_snapshot_content_evidence(
+        value, metadata=context["metadata"], metadata_sha256=context["metadata_sha256"],
+        raw_content=context["raw_content"], expected_content=context["expected_content"])
+
+
+def _socket(value, context):
+    # The reserved observer-control ID is accepted only inside the v2 control
+    # closure context (A6 §1.4); ordinary records keep the 8-hex invocation ID.
+    _validate_socket_evidence_record(
+        value, require_complete=True,
+        allow_observer_control=context.get("observer_control") is True)
+    _session(value, context)
+    if value["invocation_id"] != "observer-control":
+        _invocation_id(value["invocation_id"], context)
+    if "observer" in context and value["observer"] != context["observer"]:
+        _fail("socket evidence actor mismatch")
+
+
+def _observer_control(value, context):
+    closure = context.get("closure")
+    if closure is None:
+        validate_observer_control_evidence(value)
+    else:
+        validate_observer_control_closure(value, **closure)
+
+
+def _detail(value, context):
+    validate_probe_detail(value, phase="qualification",
+                                     invocation=tuple(context["invocation"]))
+
+
+VALIDATORS: Mapping[str, Callable[[dict, Mapping[str, object]], object]] = MappingProxyType({
+    "ReviewEvidence": lambda value, _ctx: host_policy.validate_review_evidence(value),
+    "OperationContext": lambda value, _ctx: host_policy.validate_operation_context(value),
+    "ProbeReceipt": lambda value, ctx: host_policy.validate_probe_receipt_v2(
+        value, expected_result_ids=ctx["expected_ids"]),
+    "ProbeObservations": lambda value, ctx: host_policy._validate_probe_observations_container(
+        value, expected_result_ids=ctx["expected_ids"]),
+    "ObservationBundle": lambda value, _ctx: host_policy.validate_observation_bundle(value),
+    "QualificationCompletion": lambda value, _ctx:
+        host_policy._validate_qualification_completion(value),
+    "QualificationSuiteCleanup": lambda value, _ctx:
+        host_policy._validate_qualification_suite_cleanup(value),
+    "ObserverControlEvidence": _observer_control,
+    "ObserverControlTrial": lambda value, _ctx: validate_observer_control_trial(value),
+    "Detail": _detail,
+    "QualificationScenarioRecord": _scenario,
+    "QualificationInvocationRecord": validate_qualification_invocation_record,
+    "FixturesRecord": _envelope("fixtures", 1),
+    "LaunchRecord": _envelope("launch", 1),
+    "ObserverReadyRecord": _envelope("observer-ready", 1),
+    "RunningRecord": _envelope("running", 1),
+    "StoppedRecord": _envelope("stopped", 2),
+    "ControllerRecord": _envelope("controller", 1),
+    "CleanupRecord": _envelope("cleanup", 1),
+    "ControllerObservation": validate_controller_observation,
+    "CleanupObservation": validate_cleanup_observation,
+    "SupervisorInvocationEvidence": validate_supervisor_invocation_evidence,
+    "SupervisorCleanupEvidence": validate_supervisor_cleanup_evidence,
+    "GroupReadyRecord": _group_ready,
+    "SocketEvidenceRecord": _socket,
+    "ObserverSampleEvidence": validate_observer_sample_evidence,
+    "MetadataRecord": lambda value, _ctx: validate_metadata_record(value),
+    "NativeMetadataRecord": lambda value, _ctx:
+        validate_native_metadata_record(value),
+    "DirectoryEntriesEvidence": _directory,
+    "SnapshotContentEvidence": _content,
+    "StopSnapshotEvidence": _stop_snapshot,
+})
+
+
+# Closed schemas of the leaf types whose full validator needs a recipe join
+# (snapshot metadata position, group-ready launch/running bounds). A deferred
+# leaf is checked against these plus its session/invocation; the join stays
+# with its uncompiled plan and the verifier still ends `contract_unsupported`.
+
+def _deferred_directory(value, context):
+    record = _qualification_leaf_header(
+        value, _QUALIFICATION_DIRECTORY_ENTRIES_FIELDS, "qualification_directory_entries_v1")
+    _qualification_leaf_record_size(record)
+    if not _qualification_leaf_slot(record):
+        _fail("directory evidence binding invalid")
+    _directory_entry_names(record["entries_b64"])
+    _session(record, context)
+    _invocation_id(record["invocation_id"], context)
+
+
+def _deferred_content(value, context):
+    record = _qualification_leaf_header(
+        value, _QUALIFICATION_SNAPSHOT_CONTENT_FIELDS, "qualification_snapshot_content_v1")
+    _qualification_leaf_record_size(record)
+    if not _qualification_leaf_slot(record):
+        _fail("snapshot content binding invalid")
+    _blob(record["content"], 256, "snapshot content")
+    _session(record, context)
+    _invocation_id(record["invocation_id"], context)
+
+
+def _deferred_group_ready(value, context):
+    if (type(value) is not dict or value.keys() != _GROUP_READY_FIELDS or
+            type(value["schema_version"]) is not int or value["schema_version"] != 1 or
+            value["contract_id"] != _GROUP_READY_CONTRACT_ID or
+            not _digest(value["launch_sha256"]) or not _digest(value["running_sha256"])):
+        _fail("invalid group-ready record")
+    _session(value, context)
+    _invocation_id(value["invocation_id"], context)
+    _, members = _process_snapshot(value["snapshot"])
+    if (len(members) != 3 or
+            [item.pid for item in members] != sorted(item.pid for item in members) or
+            len({item.pgid for item in members}) != 1 or
+            not _has_fixed_group_chain(value["snapshot"]["members"], members[0].pgid)):
+        _fail("group-ready process snapshot is not one fixed group chain")
+
+
+_DEFERRED_SCHEMAS: Mapping[str, Callable[[dict, Mapping[str, object]], object]] = (
+    MappingProxyType({
+        "DirectoryEntriesEvidence": _deferred_directory,
+        "SnapshotContentEvidence": _deferred_content,
+        "GroupReadyRecord": _deferred_group_ready,
+    }))
+
+
+# --------------------------------------------------------------------------
+# Recipe preflight.
+
+def registry_shape_errors() -> tuple[str, ...]:
+    """Reject inconsistent schema and edge declarations before qualification."""
+    errors = []
+    seen_types = set()
+    seen_types = set()
+    for record_type in _TYPE_DEFINITIONS:
+        if type(record_type.name) is not str or not record_type.name:
+            errors.append("invalid_record_type_name")
+            continue
+        if record_type.name in seen_types:
+            errors.append(f"duplicate_record_type:{record_type.name}")
+        seen_types.add(record_type.name)
+        valid_embeds = (type(record_type.embeds) is tuple and
+                        all(type(name) is str and name
+                            for name in record_type.embeds))
+        if (type(record_type.storage) is not str or
+                record_type.storage not in ("artifact", "blob", "embedded", "hfile", "raw") or
+                (record_type.schema_version is not None and
+                 (type(record_type.schema_version) is not int or
+                  record_type.schema_version < 1)) or
+                type(record_type.limit) is not int or record_type.limit < 0 or
+                not isinstance(record_type.producers, Mapping) or
+                not record_type.producers or
+                not set(record_type.producers) <= {"C", "S", "review"} or
+                any(value is not None and
+                    (type(value) is not str or not value)
+                    for value in record_type.producers.values()) or
+                type(record_type.discriminator) is not frozenset or
+                any(type(key) is not str or not key
+                    for key in record_type.discriminator) or
+                not valid_embeds or
+                type(record_type.comparisons) is not tuple or
+                any(type(name) is not str or not name for name in record_type.comparisons) or
+                (record_type.contract_id is not None and
+                 (type(record_type.contract_id) is not str or
+                  not record_type.contract_id))):
+            errors.append(f"invalid_record_type:{record_type.name}")
+        if valid_embeds:
+            if len(set(record_type.embeds)) != len(record_type.embeds):
+                errors.append(f"duplicate_embedded_type:{record_type.name}")
+            errors.extend(f"undefined_embedded:{record_type.name}:{name}"
+                          for name in record_type.embeds if name not in _TYPES)
+        if (record_type.storage not in ("raw", "embedded") and
+                record_type.name not in VALIDATORS):
+            errors.append(f"validator_missing:{record_type.name}")
+
+    seen_edges = set()
+    for edge in _EDGES:
+        if type(edge.name) is not str or not edge.name:
+            errors.append("invalid_edge_name")
+            continue
+        if edge.name in seen_edges:
+            errors.append(f"duplicate_edge:{edge.name}")
+        seen_edges.add(edge.name)
+        if (type(edge.source) is not str or edge.source not in _TYPES or
+                type(edge.path) is not tuple or not edge.path or
+                any(type(part) is not str or not part for part in edge.path) or
+                edge.name != f"{edge.source}.{'.'.join(edge.path)}" or
+                type(edge.kind) is not str or
+                edge.kind not in ("artifact_ref", "blob_ref", "hfile") or
+                type(edge.targets) is not tuple or not edge.targets or
+                any(type(target) is not str or not target for target in edge.targets) or
+                len(set(edge.targets)) != len(edge.targets) or
+                type(edge.actor) is not str or not edge.actor or
+                type(edge.order) is not str or
+                edge.order not in ("one", "given", "unique", "sorted_unique") or
+                type(edge.many) is not bool or type(edge.nullable) is not bool or
+                type(edge.verifier_deferred) is not bool or
+                (edge.condition is not None and
+                 edge.condition not in ("fault", "ordinary", "group", "network"))):
+            errors.append(f"invalid_edge:{edge.name}")
+            continue
+        actors = edge.actor.split("|")
+        actor_set = set(actors)
+        if (len(actors) != len(actor_set) or
+                any(actor not in ("C", "S", "review") for actor in actors)):
+            errors.append(f"invalid_edge_actor:{edge.name}")
+        if (type(edge.minimum) is not int or type(edge.maximum) is not int or
+                edge.minimum < 0 or edge.maximum < edge.minimum or
+                (edge.many and
+                 (edge.maximum < 1 or edge.order == "one")) or
+                (not edge.many and
+                 (edge.minimum != 0 or edge.maximum != 1 or edge.order != "one"))):
+            errors.append(f"invalid_edge_cardinality:{edge.name}")
+        for target in edge.targets:
+            if target not in _TYPES:
+                errors.append(f"undefined_target:{edge.name}:{target}")
+            elif not actor_set <= set(_TYPES[target].producers):
+                errors.append(f"undefined_actor:{edge.name}:{target}")
+    return tuple(errors)
+
+
+
+# --------------------------------------------------------------------------
+# Snapshot chain: TargetSnapshot -> metadata -> native, writer auxiliary list.
+
+def _snapshot_moment(edge: Edge) -> str:
+    if edge.path[-1] != "metadata_sha256":
+        _fail("not a snapshot metadata edge")
+    if edge.source in ("CleanupObservation", "SupervisorCleanupEvidence"):
+        return "cleanup"
+    return "before" if "before" in edge.path else "after"
+
+
+def validate_qualification_snapshot_chain(
+    snapshot_sources: object, auxiliary_source: object, metadata_hfiles: object,
+    native_hfiles: object, auxiliary_hfiles: object, *, run_id: str, nonce: str,
+    request_sha256: str, invocation_id: str, observer: str, raw_contents: object,
+    expected_contents: object,
+) -> None:
+    """Resolve one writer's snapshot metadata, native and auxiliary edges.
+
+    `snapshot_sources` are parsed (type name, record) pairs whose declared
+    TargetSnapshot metadata edges belong to this writer; `auxiliary_source` is
+    the parsed record holding that writer's snapshot_auxiliary_sha256.
+    """
+    actor = ({"controller": "C", "supervisor": "S"}.get(observer)
+             if type(observer) is str else None)
+    if (actor is None or type(snapshot_sources) is not list or not snapshot_sources or
+            type(auxiliary_source) is not tuple or len(auxiliary_source) != 2 or
+            type(auxiliary_source[0]) is not str or
+            type(metadata_hfiles) is not dict or type(native_hfiles) is not dict or
+            type(auxiliary_hfiles) is not dict):
+        _fail("invalid qualification snapshot chain")
+    _session({"run_id": run_id, "nonce": nonce, "request_sha256": request_sha256}, {})
+    _invocation_id(invocation_id, {})
+    allowed_sources = {
+        "QualificationInvocationRecord": {"FixturesRecord", "ControllerObservation",
+                                           "CleanupObservation"},
+        "SupervisorInvocationEvidence": {"SupervisorInvocationEvidence"},
+        "SupervisorCleanupEvidence": {"SupervisorCleanupEvidence"},
+    }
+    source_types = allowed_sources.get(auxiliary_source[0])
+    if source_types is None:
+        _fail("invalid snapshot auxiliary source")
+    auxiliary_name = f"{auxiliary_source[0]}.snapshot_auxiliary_sha256"
+    auxiliary_edge = _EDGES_BY_NAME.get(auxiliary_name)
+    if auxiliary_edge is None or auxiliary_edge.actor != actor:
+        _fail("snapshot auxiliary source is not this writer's record")
+    auxiliary = _edge_refs(auxiliary_edge, auxiliary_source[1])
+    native_edge = _EDGES_BY_NAME["MetadataRecord.native_metadata_sha256"]
+    slots = []
+    moments = []
+    for item in snapshot_sources:
+        if type(item) is not tuple or len(item) != 2:
+            _fail("invalid qualification snapshot source")
+        source, value = item
+        if type(source) is not str or source not in source_types:
+            _fail("snapshot source does not belong to auxiliary writer")
+        if source == auxiliary_source[0] and value != auxiliary_source[1]:
+            _fail("snapshot source and auxiliary source differ")
+        edges = [edge for edge in _EDGES_BY_SOURCE.get(source, ())
+                 if edge.path[-1] == "metadata_sha256"]
+        if not edges:
+            _fail("snapshot source has no metadata edges")
+        for edge in edges:
+            if edge.actor != actor:
+                _fail("snapshot metadata edge belongs to another writer")
+            _edge_refs(edge, value)
+            moment = _snapshot_moment(edge)
+            if moment not in moments:
+                moments.append(moment)
+            for snapshot in _walk(value, edge.path[:-2], edge)[0]:
+                slots.append((edge, moment, validate_target_snapshot(snapshot)))
+    metadata_slots = []
+    seen = set()
+    used_metadata = set()
+    used_native = set()
+    total = 0
+    for edge, moment, snapshot in slots:
+        if (moment, snapshot["target_id"]) in seen:
+            _fail("duplicate qualification snapshot slot")
+        seen.add((moment, snapshot["target_id"]))
+        digest = snapshot["metadata_sha256"]
+        if digest is None:
+            continue
+        if digest not in metadata_hfiles:
+            _fail("qualification snapshot metadata is missing")
+        raw = metadata_hfiles[digest]
+        name, metadata = decode_record(edge, digest, raw)
+        if name != "MetadataRecord":
+            _fail("qualification snapshot metadata has the wrong type")
+        total += len(raw)
+        parsed = validate_metadata_record(metadata)
+        observed = {node["position"]: _thaw_json(node["observed"])
+                    for node in parsed.nodes}
+        if parsed.target_id != snapshot["target_id"] or any(
+                snapshot[position] != observed.get(position)
+                for position in ("node", "parent", "peer", "peer_parent")):
+            _fail("qualification snapshot metadata does not match its TargetSnapshot")
+        native_refs = _edge_refs(native_edge, metadata)
+        if not set(native_refs) <= native_hfiles.keys():
+            _fail("qualification native metadata is missing")
+        for ref in native_refs:
+            check_binding(native_edge, ref, native_hfiles[ref])
+            total += len(native_hfiles[ref])
+        resolve_native_metadata_records(
+            metadata, {ref: native_hfiles[ref] for ref in native_refs},
+            invocation_id=invocation_id, observer=observer, moment=moment)
+        used_metadata.add(digest)
+        used_native.update(native_refs)
+        metadata_slots.append((moment, metadata))
+    if (used_metadata != set(metadata_hfiles) or used_native != set(native_hfiles) or
+            total + sum(map(len, auxiliary_hfiles.values())) > _MODE_DETAIL_LIMIT):
+        _fail("qualification snapshot chain has orphan or excess records")
+    for digest in auxiliary:
+        if digest not in auxiliary_hfiles:
+            _fail("qualification snapshot auxiliary is missing")
+        decode_record(auxiliary_edge, digest, auxiliary_hfiles[digest])
+    validate_snapshot_auxiliary(
+        list(auxiliary), auxiliary_hfiles, snapshots=metadata_slots, run_id=run_id,
+        nonce=nonce, request_sha256=request_sha256, invocation_id=invocation_id,
+        observer=observer, moments=tuple(moments), raw_contents=raw_contents,
+        expected_contents=expected_contents)
+
+
+# --------------------------------------------------------------------------
+# Pinned phase-2 graph core (A8 §2.2–§4). Pure: no IO, no OS observation and
+# no record writes. Structure is walked over declared registry edges only;
+# recipe-dependent leaf plans (owner items, U1–U7) are not compiled here, so
+# the verifier always ends at an explicit contract_unsupported gate and never
+# returns a closed graph.
+
+_GRAPH_ISSUER = object()
+_GRAPH_SESSION_FIELDS = ("run_id", "nonce", "request_sha256")
+# Joins that a closed phase-2 graph needs and this core does not compile yet.
+_GRAPH_UNCOMPILED = (
+    "recipe_target_plan", "snapshot_leaf_plan", "socket_slot_plan",
+    "observer_sample_plan", "launch_audit_join",
+)
+
+
+def _canonical_record(raw: bytes, limit: int, label: str) -> dict:
+    """Decode one Hfile JSON record: canonical JSON bytes plus exactly one LF."""
+    if type(raw) is not bytes or len(raw) > limit:
+        _fail(f"invalid {label} bytes")
+    try:
+        value = host_protocol.decode_json_document(raw, limit=limit)
+        canonical = canonical_bytes(value) + b"\n"
+    except ProtocolError:
+        _fail(f"invalid {label} encoding")
+    if canonical != raw or type(value) is not dict:
+        _fail(f"{label} is not canonical JSON plus LF")
+    return value
+
+
+def _fixed_catalog(mode: str) -> tuple[CatalogSlot, ...]:
+    return tuple(CatalogSlot(*item) for item in _probe_invocations("qualification", mode))
+
+
+@dataclass(frozen=True, slots=True)
+class GraphExpectation:
+    """Independent phase-2 expectation (A8 §2.2). Never derived from a graph.
+
+    The catalog is always re-derived from the fixed matrix; a caller cannot
+    shorten or reorder it. No trusted issuer registration exists yet, so an
+    expectation carries no qualification or adoption authority.
+    """
+    mode: str
+    catalog: tuple[CatalogSlot, ...]
+    context: str
+    context_raw: bytes
+    issuer: object
+
+    def __post_init__(self):
+        if self.issuer is not _GRAPH_ISSUER:
+            _fail("graph expectation was not issued")
+        if (type(self.mode) is not str or self.mode not in ("provider", "check") or
+                type(self.context_raw) is not bytes or type(self.catalog) is not tuple or
+                self.catalog != _fixed_catalog(self.mode) or
+                hashlib.sha256(self.context_raw).hexdigest() != self.context):
+            _fail("graph expectation is inconsistent")
+        _canonical_record(self.context_raw, 4 << 20, "expected operation context")
+        host_policy.decode_operation_context(self.context_raw)
+
+
+def _issue_graph_expectation(mode: str, context_raw: bytes) -> GraphExpectation:
+    """Issue from the caller's own validated aggregate context bytes."""
+    if type(context_raw) is not bytes or mode not in ("provider", "check"):
+        _fail("invalid graph expectation source")
+    return GraphExpectation(mode, _fixed_catalog(mode),
+                            hashlib.sha256(context_raw).hexdigest(), context_raw,
+                            _GRAPH_ISSUER)
+
+
+class _GraphRefs:
+    """Every declared edge of one record, extracted strictly; each must be taken."""
+    __slots__ = ("_source", "_refs")
+
+    def __init__(self, source: str, value: dict):
+        collected: dict[str, tuple] = {}
+
+        def keep(name):
+            return lambda refs: collected.__setitem__(name, refs)
+
+        consume(source, value, {edge.name: keep(edge.name) for edge in edges_from(source)})
+        self._source = source
+        self._refs = collected
+
+    @property
+    def source(self) -> str:
+        return self._source
+
+    def take(self, field: str) -> tuple:
+        name = f"{self._source}.{field}"
+        if name not in self._refs:
+            _fail(f"evidence edge {name} is undeclared or already consumed")
+        return self._refs.pop(name)
+
+    def one(self, field: str) -> object:
+        refs = self.take(field)
+        if len(refs) != 1:
+            _fail(f"evidence edge {self._source}.{field} needs exactly one target")
+        return refs[0]
+
+    def done(self) -> None:
+        if self._refs:
+            _fail(f"unconsumed evidence edge {min(self._refs)}")
+
+
+class _GraphWalk:
+    """Typed traversal over one frozen store (A8 §4.1 steps 2–3).
+
+    Every incoming edge re-binds bytes, re-decodes and re-validates its
+    target; the only memo is the first type a digest resolved to, so a digest
+    cannot be reinterpreted as another record type. `active` detects cycles.
+    """
+    __slots__ = ("_raw", "_types", "_active", "_reached", "_budget")
+
+    def __init__(self, store: GraphBytes):
+        if type(store) is not GraphBytes:
+            _fail("invalid evidence graph store")
+        self._raw = MappingProxyType({entry.hfile: entry.raw for entry in store.entries})
+        self._types: dict[str, str] = {}
+        self._active: set[str] = set()
+        self._reached: set[str] = set()
+        self._budget = 0
+
+    def _bytes(self, key: str, label: str) -> bytes:
+        raw = self._raw.get(key)
+        if raw is None:
+            _fail(f"evidence graph lacks the target of {label}")
+        self._reached.add(key)
+        return raw
+
+    def _typed(self, key: str, name: str, raw: bytes) -> None:
+        if len(raw) > RECORD_TYPES[name].limit:
+            _fail(f"{name} exceeds its record limit")
+        previous = self._types.get(key)
+        if previous is None:
+            self._types[key] = name
+            if RECORD_TYPES[name].storage == "hfile":
+                self._budget += len(raw)
+                if self._budget > _MODE_DETAIL_LIMIT:
+                    _fail("mode detail evidence exceeds its budget")
+        elif previous != name:
+            _fail("one evidence digest is reinterpreted as two record types")
+
+    def root(self, key: str, name: str, context: Mapping[str, object]) -> dict:
+        """Resolve one typed root Hfile (not an incoming registry edge)."""
+        if not _digest(key):
+            _fail("invalid evidence graph root")
+        raw = self._bytes(key, name)
+        value = _canonical_record(raw, RECORD_TYPES[name].limit, name)
+        if not _matches(RECORD_TYPES[name], value):
+            _fail(f"evidence graph root is not {name}")
+        self._typed(key, name, raw)
+        try:
+            VALIDATORS[name](value, context)
+        except ProtocolError as error:
+            raise HostPolicyError(f"invalid {name}: {error}") from None
+        return value
+
+    def blob(self, edge: Edge, ref: object) -> bytes:
+        if len(edge.targets) != 1 or RECORD_TYPES[edge.targets[0]].storage != "raw":
+            _fail(f"{edge.name} is not a raw evidence edge")
+        key = _ref_key(edge, ref)
+        raw = self._bytes(key, edge.name)
+        check_binding(edge, ref, raw)
+        self._typed(key, edge.targets[0], raw)
+        return raw
+
+    def record(self, edge: Edge, ref: object, context: Mapping[str, object],
+               visit: Callable[[dict], None] | None = None) -> tuple[str, dict]:
+        key = _ref_key(edge, ref)
+        if key in self._active:
+            _fail(f"evidence graph cycle at {edge.name}")
+        raw = self._bytes(key, edge.name)
+        if any(RECORD_TYPES[name].storage == "raw" for name in edge.targets):
+            _fail(f"{edge.name} is not a JSON record edge")
+        name, value = resolve(edge, ref, raw, context)
+        self._typed(key, name, raw)
+        if visit is not None:
+            self._active.add(key)
+            try:
+                visit(value)
+            finally:
+                self._active.discard(key)
+        return name, value
+
+    def defer(self, edge: Edge, ref: object, context: Mapping[str, object]) -> None:
+        """Inventory one uncompiled leaf subtree without accepting its recipe join.
+
+        Binds, types and closed-schema validates each record against the
+        session/invocation `context` before following its declared edges, so
+        the orphan check stays exact. Leaf types whose validator needs a
+        recipe join run their join-free schema; the verifier still ends
+        `contract_unsupported` for the plan that owns this leaf.
+        """
+        key = _ref_key(edge, ref)
+        if key in self._active:
+            _fail(f"evidence graph cycle at {edge.name}")
+        raw = self._bytes(key, edge.name)
+        if len(edge.targets) == 1 and RECORD_TYPES[edge.targets[0]].storage == "raw":
+            check_binding(edge, ref, raw)
+            self._typed(key, edge.targets[0], raw)
+            return
+        name, value = decode_record(edge, ref, raw)
+        validator = _DEFERRED_SCHEMAS.get(name) or VALIDATORS.get(name)
+        if validator is None:
+            _fail(f"no validator is registered for {name}")
+        try:
+            validator(value, context)
+        except ProtocolError as error:
+            raise HostPolicyError(f"invalid {name}: {error}") from None
+        except KeyError:
+            raise HostPolicyError(f"missing validation context for {name}") from None
+        self._typed(key, name, raw)
+        self._active.add(key)
+        try:
+            for child, refs in references(name, value):
+                for item in refs:
+                    self.defer(child, item, context)
+        finally:
+            self._active.discard(key)
+
+    def unreached(self) -> tuple[str, ...]:
+        return tuple(sorted(self._raw.keys() - self._reached))
+
+    def finish(self) -> None:
+        """A8 §4.1 step 5: no orphan or excess store entry."""
+        if self.unreached():
+            _fail("evidence graph has orphan or excess records")
+
+
+def _graph_edge(name: str) -> Edge:
+    return _EDGES_BY_NAME[name]
+
+
+def _verify_invocation_closure(
+    walk: _GraphWalk, slot: CatalogSlot, ref: str, cleanup_ref: str, *,
+    expected: GraphExpectation, aggregate: Mapping[str, object],
+    sessions: tuple[set, set], gated: set,
+) -> ValidatedInvocation:
+    """One catalog slot: Invocation v2 → scenario/session → rendezvous → S evidence."""
+    invocation_tuple = (slot.invocation_id, slot.test_id, slot.variant, slot.repetition)
+    _, invocation = walk.record(
+        _graph_edge("QualificationSuiteCleanup.invocation_evidence_sha256"), ref,
+        {"invocation": invocation_tuple, "qualification_context_sha256": expected.context})
+    if invocation["cleanup_sha256"] != cleanup_ref:
+        _fail("suite-cleanup and invocation cleanup references differ")
+    refs = _GraphRefs("QualificationInvocationRecord", invocation)
+    fixtures_ref = refs.one("fixtures_sha256")
+    scenario_refs = refs.take("scenario_sha256")
+    transcripts = (refs.take("supervisor_session.c_to_s"),
+                   refs.take("supervisor_session.s_to_c"))
+    if slot.test_id in QUALIFICATION_FAULT_TESTS:
+        if len(scenario_refs) != 1:
+            _fail("fault invocation lacks its scenario")
+        _, scenario = walk.record(
+            _graph_edge("QualificationInvocationRecord.scenario_sha256"), scenario_refs[0],
+            {"invocation": invocation_tuple,
+             "qualification_context_sha256": expected.context,
+             "request_sha256": aggregate["request_sha256"]})
+        scenario_edges = _GraphRefs("QualificationScenarioRecord", scenario)
+        if scenario_edges.take("fixture_plan_sha256") != (fixtures_ref,):
+            _fail("scenario fixture plan differs from the invocation fixtures")
+        scenario_edges.done()
+        session_context = scenario["context"]
+        shared = {key: value for key, value in aggregate.items()
+                  if key not in _GRAPH_SESSION_FIELDS}
+        if {key: value for key, value in session_context.items()
+                if key not in _GRAPH_SESSION_FIELDS} != shared:
+            _fail("fault session context differs from the aggregate outside its session")
+        run_ids, nonces = sessions
+        if session_context["run_id"] in run_ids or session_context["nonce"] in nonces:
+            _fail("fault session reuses a run_id or nonce")
+        run_ids.add(session_context["run_id"])
+        nonces.add(session_context["nonce"])
+        session_hfile = hashlib.sha256(canonical_bytes(session_context) + b"\n").hexdigest()
+        for field, items in zip(("c_to_s", "s_to_c"), transcripts):
+            for item in items:
+                walk.blob(_graph_edge(
+                    f"QualificationInvocationRecord.supervisor_session.{field}"), item)
+        gated.add("fault_transcript_replay")
+    else:
+        if scenario_refs or any(transcripts):
+            _fail("ordinary invocation carries fault evidence")
+        session_context = aggregate
+        session_hfile = expected.context
+    session = {key: session_context[key] for key in _GRAPH_SESSION_FIELDS}
+    context = {**session, "invocation": invocation_tuple}
+
+    def leaves(record_refs: _GraphRefs, *fields: str, plan: str) -> None:
+        for field in fields:
+            refs = record_refs.take(field)
+            if refs:
+                gated.add(plan)
+            edge = _graph_edge(f"{record_refs.source}.{field}")
+            for item in refs:
+                walk.defer(edge, item, context)
+
+    _, fixtures = walk.record(
+        _graph_edge("QualificationInvocationRecord.fixtures_sha256"), fixtures_ref, context)
+    payload = fixtures["payload"]
+    if (payload["phase"] != "qualification" or payload["mode"] != expected.mode or
+            (payload["test_id"], payload["variant"], payload["repetition"]) !=
+            invocation_tuple[1:]):
+        _fail("fixtures record does not match its catalog slot")
+    fixture_edges = _GraphRefs("FixturesRecord", fixtures)
+    leaves(fixture_edges, "payload.before.[].metadata_sha256", plan="snapshot_leaf_plan")
+    fixture_edges.done()
+
+    launch_ref = refs.one("launch_sha256")
+    _, launch = walk.record(
+        _graph_edge("QualificationInvocationRecord.launch_sha256"), launch_ref, context)
+    launch_edges = _GraphRefs("LaunchRecord", launch)
+    if launch_edges.take("payload.fixture_plan_sha256") != (fixtures_ref,):
+        _fail("launch record binds another fixture plan")
+    launch_edges.done()
+
+    def after_launch(field: str, source: str) -> tuple[dict, _GraphRefs]:
+        _, value = walk.record(
+            _graph_edge(f"QualificationInvocationRecord.{field}"), refs.one(field), context)
+        edges = _GraphRefs(source, value)
+        if edges.take("payload.launch_sha256") != (launch_ref,):
+            _fail(f"{source} binds another launch")
+        return value, edges
+
+    after_launch("observer_ready_sha256", "ObserverReadyRecord")[1].done()
+    running, running_edges = after_launch("running_sha256", "RunningRecord")
+    running_edges.done()
+    stopped_ref = invocation["stopped_sha256"]
+    stopped, stopped_edges = after_launch("stopped_sha256", "StoppedRecord")
+    _, supervisor = walk.record(
+        _graph_edge("StoppedRecord.payload.evidence_sha256"),
+        stopped_edges.one("payload.evidence_sha256"), context)
+    stopped_edges.done()
+    s_edges = _GraphRefs("SupervisorInvocationEvidence", supervisor)
+    raw_input = s_edges.one("input")
+    raw_stdout = s_edges.one("stdout")
+    raw_stderr = s_edges.one("stderr")
+    walk.blob(_graph_edge("SupervisorInvocationEvidence.input"), raw_input)
+    walk.blob(_graph_edge("SupervisorInvocationEvidence.stdout"), raw_stdout)
+    walk.blob(_graph_edge("SupervisorInvocationEvidence.stderr"), raw_stderr)
+    stopped_payload = stopped["payload"]
+    if (running["payload"]["input_sha256"] != raw_input["sha256"] or
+            stopped_payload["output_sha256"] != raw_stdout["sha256"] or
+            stopped_payload["output_bytes"] != raw_stdout["bytes"] or
+            stopped_payload["stderr_bytes"] != raw_stderr["bytes"] or
+            stopped_payload["stderr_sha256"] not in (None, raw_stderr["sha256"])):
+        _fail("rendezvous raw summaries differ from the supervisor raw evidence")
+    walk.record(
+        _graph_edge("SupervisorInvocationEvidence.stop_snapshot_sha256"),
+        s_edges.one("stop_snapshot_sha256"),
+        {"stop": stopped_payload["stop"],
+         "stop_expected": {**session, "invocation_id": slot.invocation_id,
+                           "observer": "supervisor"}})
+    leaves(s_edges, "before.[].metadata_sha256", "after.[].metadata_sha256",
+           "snapshot_auxiliary_sha256", plan="snapshot_leaf_plan")
+    leaves(s_edges, "socket_records", plan="socket_slot_plan")
+    leaves(s_edges, "group_ready_sha256", plan="group_ready_plan")
+    s_edges.done()
+
+    controller_ref = refs.one("controller_sha256")
+    _, controller = walk.record(
+        _graph_edge("QualificationInvocationRecord.controller_sha256"), controller_ref, context)
+    controller_edges = _GraphRefs("ControllerRecord", controller)
+    if ((controller_edges.take("payload.fixture_plan_sha256"),
+         controller_edges.take("payload.launch_sha256"),
+         controller_edges.take("payload.stopped_sha256")) !=
+            ((fixtures_ref,), (launch_ref,), (stopped_ref,))):
+        _fail("controller record joins another rendezvous chain")
+    _, observation = walk.record(
+        _graph_edge("ControllerRecord.payload.observation_sha256"),
+        controller_edges.one("payload.observation_sha256"), context)
+    controller_edges.done()
+    observation_edges = _GraphRefs("ControllerObservation", observation)
+    leaves(observation_edges, "before.[].metadata_sha256", "after.[].metadata_sha256",
+           plan="snapshot_leaf_plan")
+    observation_edges.done()
+
+    _, cleanup = walk.record(
+        _graph_edge("QualificationInvocationRecord.cleanup_sha256"), refs.one("cleanup_sha256"),
+        context)
+    cleanup_edges = _GraphRefs("CleanupRecord", cleanup)
+    if cleanup_edges.take("payload.controller_sha256") != (controller_ref,):
+        _fail("cleanup record binds another controller")
+    _, cleanup_observation = walk.record(
+        _graph_edge("CleanupRecord.payload.cleanup_observation_sha256"),
+        cleanup_edges.one("payload.cleanup_observation_sha256"), context)
+    cleanup_edges.done()
+    cleanup_observation_edges = _GraphRefs("CleanupObservation", cleanup_observation)
+    leaves(cleanup_observation_edges, "after.[].metadata_sha256", plan="snapshot_leaf_plan")
+    cleanup_observation_edges.done()
+
+    supervisor_cleanup_ref = refs.one("supervisor_cleanup_sha256")
+    _, supervisor_cleanup = walk.record(
+        _graph_edge("QualificationInvocationRecord.supervisor_cleanup_sha256"),
+        supervisor_cleanup_ref, context)
+    s_cleanup_edges = _GraphRefs("SupervisorCleanupEvidence", supervisor_cleanup)
+    if s_cleanup_edges.take("cleanup_sha256") != (cleanup_ref,):
+        _fail("supervisor cleanup binds another cleanup record")
+    leaves(s_cleanup_edges, "after.[].metadata_sha256", "snapshot_auxiliary_sha256",
+           plan="snapshot_leaf_plan")
+    leaves(s_cleanup_edges, "socket_records", plan="socket_slot_plan")
+    s_cleanup_edges.done()
+
+    sample_edge = _graph_edge("QualificationInvocationRecord.observer_samples")
+    for index, sample_ref in enumerate(refs.take("observer_samples")):
+        _, sample = walk.record(sample_edge, sample_ref, context)
+        if sample["sample_index"] != index:
+            _fail("observer samples are not the consecutive sample sequence")
+        sample_edges = _GraphRefs("ObserverSampleEvidence", sample)
+        walk.blob(_graph_edge("ObserverSampleEvidence.stdout"), sample_edges.one("stdout"))
+        walk.blob(_graph_edge("ObserverSampleEvidence.stderr"), sample_edges.one("stderr"))
+        sample_edges.done()
+    leaves(refs, "socket_records", plan="socket_slot_plan")
+    leaves(refs, "snapshot_auxiliary_sha256", plan="snapshot_leaf_plan")
+    refs.done()
+    return ValidatedInvocation(slot, ref, cleanup_ref, supervisor_cleanup_ref, session_hfile)
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedInvocation:
+    """A8 §5.2 closed C collection of one invocation, normal or fault.
+
+    Holds only exact references into `store` (GraphBytes of the invocation
+    closure, without the Invocation record itself and without the session
+    context), the session context bytes, and detached copies of the sealed
+    observer LaunchAudit, the fault SupervisorSessionEvidence and the fault
+    DriverObservation. No payload, callback or pass flag is accepted.
+    """
+    slot: CatalogSlot
+    context: bytes
+    fixtures: str
+    launch: str
+    observer_ready: str
+    running: str
+    stopped: str
+    controller: str
+    cleanup: str
+    supervisor_cleanup: str
+    controller_audit: dict
+    fault_session: dict | None
+    scenario: str | None
+    driver: dict | None
+    socket_refs: tuple[str, ...]
+    sample_refs: tuple[str, ...]
+    snapshot_auxiliary_refs: tuple[str, ...]
+    store: GraphBytes
+
+    def __post_init__(self):
+        if (type(self.slot) is not CatalogSlot or type(self.context) is not bytes or
+                type(self.store) is not GraphBytes or
+                any(not _digest(getattr(self, name)) for name in _COLLECTED_SINGLES) or
+                any(type(getattr(self, name)) is not tuple or
+                    any(not _digest(item) for item in getattr(self, name))
+                    for name in ("socket_refs", "sample_refs", "snapshot_auxiliary_refs"))):
+            _fail("invalid collected invocation")
+        fault = self.slot.test_id in QUALIFICATION_FAULT_TESTS
+        if ((self.fault_session is not None, self.scenario is not None,
+             self.driver is not None) != (fault, fault, fault) or
+                (self.scenario is not None and not _digest(self.scenario))):
+            _fail("collected invocation fault evidence set is inconsistent")
+        for name in ("controller_audit", "fault_session", "driver"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if type(value) is not dict:
+                _fail(f"invalid collected {name}")
+            try:
+                detached = host_protocol.decode_json_document(
+                    canonical_bytes(value), limit=_JSON_LIMIT)
+            except ProtocolError:
+                _fail(f"invalid collected {name}")
+            object.__setattr__(self, name, detached)
+
+
+_COLLECTED_SINGLES = ("fixtures", "launch", "observer_ready", "running", "stopped",
+                      "controller", "cleanup", "supervisor_cleanup")
+
+
+def close_collected_invocation(
+    collected: CollectedInvocation, *, expected: GraphExpectation,
+) -> tuple[bytes, ValidatedInvocation]:
+    """Pure A8 §5.2 check of one collected invocation before its single write.
+
+    Builds the Invocation v2 record from the collected references only, then
+    walks its whole closure over `collected.store` (no orphan entry allowed),
+    joins the session context, sealed observer audit, controller samples to
+    their sample evidence and a fault driver to S's raw and stop. Rejects
+    with HostPolicyError. A consistent invocation still ends
+    `contract_unsupported` while any recipe-dependent leaf plan or join is
+    uncompiled, so no Invocation bytes are returned for writing.
+    """
+    if type(collected) is not CollectedInvocation:
+        _fail("invalid collected invocation")
+    if type(expected) is not GraphExpectation:
+        _fail("invocation finalization requires an issued expectation")
+    slot = collected.slot
+    if slot not in expected.catalog:
+        _fail("collected invocation is outside the fixed catalog")
+    invocation_tuple = (slot.invocation_id, slot.test_id, slot.variant, slot.repetition)
+    session_hfile = hashlib.sha256(collected.context).hexdigest()
+    fault = slot.test_id in QUALIFICATION_FAULT_TESTS
+    if not fault and collected.context != expected.context_raw:
+        _fail("ordinary invocation is not bound to the aggregate context")
+    audit = collected.controller_audit
+    validate_launch_audit(audit, role="observer")
+    if fault:
+        session = collected.fault_session
+        host_policy._validate_aggregate_session(session)
+        if (audit["fault_at_ns"] is None or session["context_sha256"] != session_hfile or
+                audit["sealed_at_ns"] < session["exited_at_ns"]):
+            _fail("fault observer audit is not sealed after its supervisor session")
+    elif audit["fault_at_ns"] is not None:
+        _fail("ordinary observer audit carries a fault latch")
+    raw, digest = build_qualification_invocation_record({
+        "qualification_context_sha256": expected.context,
+        "invocation_id": slot.invocation_id, "test_id": slot.test_id,
+        "variant": slot.variant, "repetition": slot.repetition,
+        "scenario_sha256": collected.scenario, "fixtures_sha256": collected.fixtures,
+        "launch_sha256": collected.launch, "observer_ready_sha256": collected.observer_ready,
+        "running_sha256": collected.running, "stopped_sha256": collected.stopped,
+        "controller_sha256": collected.controller, "cleanup_sha256": collected.cleanup,
+        "supervisor_cleanup_sha256": collected.supervisor_cleanup,
+        "launch_audit": audit, "supervisor_session": collected.fault_session,
+        "driver": collected.driver, "socket_records": list(collected.socket_refs),
+        "observer_samples": list(collected.sample_refs),
+        "snapshot_auxiliary_sha256": list(collected.snapshot_auxiliary_refs),
+    }, {"invocation": invocation_tuple, "qualification_context_sha256": expected.context})
+    entries = {entry.hfile: entry for entry in collected.store.entries}
+    if digest in entries:
+        _fail("collected store already holds an Invocation record")
+    entries[digest] = StoredBytes(digest, raw)
+    walk = _GraphWalk(GraphBytes(tuple(entries[key] for key in sorted(entries))))
+    aggregate = host_policy.decode_operation_context(expected.context_raw)
+    gated = set(_GRAPH_UNCOMPILED)
+    validated = _verify_invocation_closure(
+        walk, slot, digest, collected.cleanup, expected=expected, aggregate=aggregate,
+        sessions=({aggregate["run_id"]}, {aggregate["nonce"]}), gated=gated)
+    if validated.session_context != session_hfile:
+        _fail("collected context is not this invocation's session")
+    walk.finish()
+    stored = walk._raw
+    controller = _canonical_record(stored[collected.controller], _JSON_LIMIT, "controller")
+    payload = controller["payload"]
+    observation = _canonical_record(
+        stored[payload["observation_sha256"]], 4 << 20, "controller observation")
+    samples = [_canonical_record(stored[ref], _JSON_LIMIT, "observer sample")["sample"]
+               for ref in collected.sample_refs]
+    if samples != observation["samples"]:
+        _fail("observer sample evidence does not cover every controller sample")
+    if fault:
+        stopped = _canonical_record(stored[collected.stopped], _JSON_LIMIT, "stopped")["payload"]
+        supervisor = _canonical_record(
+            stored[stopped["evidence_sha256"]], _JSON_LIMIT, "supervisor evidence")
+        driver = collected.driver
+        if ((driver["stdout_sha256"], driver["stdout_bytes"]) !=
+                (supervisor["stdout"]["sha256"], supervisor["stdout"]["bytes"]) or
+                (driver["stderr_sha256"], driver["stderr_bytes"]) !=
+                (supervisor["stderr"]["sha256"], supervisor["stderr"]["bytes"]) or
+                driver["stop"] != stopped["stop"] or
+                driver["pipe_drain_complete"] is not stopped["pipe_drain_complete"] or
+                driver["failure_code"] != payload["failure_code"]):
+            _fail("fault driver differs from the supervisor raw, stop or controller")
+    if gated:
+        error = ProtocolError("invocation recipe plan is unsupported", "contract_unsupported")
+        error.private_reason = "invocation_recipe_plan_unsupported"
+        error.unsupported_evidence = tuple(sorted(gated))
+        raise error
+    return raw, validated
+
+
+def _phase2_closure(
+    walk: _GraphWalk, suite: dict, *, expected: GraphExpectation,
+    aggregate: Mapping[str, object], gated: set,
+) -> tuple[ValidatedInvocation, ...]:
+    """Suite-cleanup v2 → every catalog Invocation closure (shared by phases 2 and 4)."""
+    if (any(suite[key] != aggregate[key] for key in _GRAPH_SESSION_FIELDS) or
+            suite["fixture_cleanup_complete"] is not True or
+            suite["protected_entries_restored"] is not True):
+        _fail("suite-cleanup does not close the aggregate session")
+    suite_edges = _GraphRefs("QualificationSuiteCleanup", suite)
+    invocations = suite_edges.take("invocation_evidence_sha256")
+    cleanups = suite_edges.take("cleanup_sha256")
+    suite_edges.done()
+    if len(invocations) != len(expected.catalog) or len(cleanups) != len(expected.catalog):
+        _fail("suite-cleanup does not cover the fixed catalog")
+    sessions = ({aggregate["run_id"]}, {aggregate["nonce"]})
+    return tuple(
+        _verify_invocation_closure(walk, slot, ref, cleanup_ref, expected=expected,
+                                   aggregate=aggregate, sessions=sessions, gated=gated)
+        for slot, ref, cleanup_ref in zip(expected.catalog, invocations, cleanups))
+
+
+def _graph_context_root(walk: _GraphWalk, context: str, expected: GraphExpectation) -> dict:
+    if context != expected.context:
+        _fail("graph context differs from the independent expectation")
+    if walk._bytes(context, "OperationContext") != expected.context_raw:
+        _fail("graph context bytes differ from the independent expectation")
+    walk._typed(context, "OperationContext", expected.context_raw)
+    return host_policy.decode_operation_context(expected.context_raw)
+
+
+def _graph_unsupported(reason: str, gated: set) -> NoReturn:
+    error = ProtocolError("qualification graph recipe plan is unsupported",
+                          "contract_unsupported")
+    error.private_reason = reason
+    error.unsupported_evidence = tuple(sorted(gated))
+    raise error
+
+
+def verify_phase2_graph(graph: Phase2GraphInput, *, expected: GraphExpectation) -> NoReturn:
+    """Pure phase-2 verifier (A8 §5.2): context + suite-cleanup v2 → every Invocation.
+
+    Rejects incomplete or inconsistent input, including any store entry no
+    declared edge reaches (A8 §4.1 step 5), with HostPolicyError. A
+    structurally consistent graph still ends with `contract_unsupported`,
+    because the recipe-dependent leaf plans and joins are not compiled here.
+    """
+    if type(graph) is not Phase2GraphInput:
+        _fail("invalid phase-2 graph input")
+    if type(expected) is not GraphExpectation:
+        _fail("phase-2 graph verification requires an issued expectation")
+    walk = _GraphWalk(graph.store)
+    aggregate = _graph_context_root(walk, graph.context, expected)
+    suite = walk.root(graph.suite_cleanup, "QualificationSuiteCleanup", {})
+    gated = set(_GRAPH_UNCOMPILED)
+    _phase2_closure(walk, suite, expected=expected, aggregate=aggregate, gated=gated)
+    walk.finish()
+    _graph_unsupported("graph_recipe_plan_unsupported", gated)
+
+
+# Phase-4 joins this core cannot close yet: the receipt/Completion result
+# derivation, the aggregate C↔S transcript replay, the Detail snapshot
+# re-statement (A8 §3.5) and the observer-control helper/tool/runtime/deadline
+# joins, which need the export expectation issuer (A8 §2.2.1).
+_PHASE4_UNCOMPILED = (
+    "aggregate_result_derivation", "aggregate_transcript_replay",
+    "detail_snapshot_alias", "observer_control_closure",
+)
+
+
+def _graph_expected_ids(mode: str) -> tuple[str, ...]:
+    return tuple(item for item in host_policy._QUALIFICATION_IDS
+                 if mode == "check" or item != "check_network")
+
+
+def _phase4_observer_control(walk: _GraphWalk, ref: str, *, expected: GraphExpectation,
+                             session: Mapping[str, object]) -> None:
+    """A8 §3.7: control → 3 trials → raw/socket/sample/stop, each slot exactly once."""
+    _, evidence = walk.record(
+        _graph_edge("QualificationCompletion.observer_control_sha256"), ref, {})
+    if evidence["qualification_context_sha256"] != expected.context:
+        _fail("observer control binds another qualification context")
+    control_edges = _GraphRefs("ObserverControlEvidence", evidence)
+    trial_edge = _graph_edge("ObserverControlEvidence.trials")
+    trials = []
+    for index, trial_ref in enumerate(control_edges.take("trials")):
+        _, trial = walk.record(trial_edge, trial_ref, {})
+        trials.append(trial)
+        edges = _GraphRefs("ObserverControlTrial", trial)
+        for field in ("input", "ready", "stderr"):
+            walk.blob(_graph_edge(f"ObserverControlTrial.{field}"), edges.one(field))
+        for socket_ref in edges.take("socket_records"):
+            _, socket_record = walk.record(
+                _graph_edge("ObserverControlTrial.socket_records"), socket_ref,
+                {**session, "observer_control": True})
+            if socket_record["invocation_id"] != "observer-control":
+                _fail("observer control socket evidence belongs to an invocation")
+        for slot, sample_ref in enumerate(edges.take("samples")):
+            _, sample = walk.record(
+                _graph_edge("ObserverControlTrial.samples"), sample_ref, session)
+            if (sample["invocation_id"] != "observer-control" or
+                    sample["sample_index"] != index * 2 + slot):
+                _fail("observer control sample is outside its control slot")
+            sample_edges = _GraphRefs("ObserverSampleEvidence", sample)
+            walk.blob(_graph_edge("ObserverSampleEvidence.stdout"), sample_edges.one("stdout"))
+            walk.blob(_graph_edge("ObserverSampleEvidence.stderr"), sample_edges.one("stderr"))
+            sample_edges.done()
+        walk.record(
+            _graph_edge("ObserverControlTrial.stop_snapshot_sha256"),
+            edges.one("stop_snapshot_sha256"),
+            {"stop": trial["stop"],
+             "stop_expected": {**session, "invocation_id": "observer-control",
+                               "observer": "controller"}})
+        edges.done()
+    control_edges.done()
+    validate_observer_control_evidence(evidence, trial_records=trials)
+
+
+def _phase4_invocation_joins(walk: _GraphWalk, invocations: tuple[ValidatedInvocation, ...]
+                             ) -> dict[str, tuple]:
+    """Per invocation ID: the three Detail auxiliary targets and the scenario, from bytes."""
+    joins = {}
+    for item in invocations:
+        invocation = _canonical_record(walk._raw[item.invocation], _JSON_LIMIT, "invocation")
+        controller = _canonical_record(
+            walk._raw[invocation["controller_sha256"]], _JSON_LIMIT, "controller")
+        cleanup = _canonical_record(walk._raw[item.cleanup], _JSON_LIMIT, "cleanup")
+        joins[item.slot.invocation_id] = (
+            item.slot,
+            (item.invocation, controller["payload"]["observation_sha256"],
+             cleanup["payload"]["cleanup_observation_sha256"]),
+            invocation["scenario_sha256"])
+    return joins
+
+
+def verify_phase4_graph(graph: Phase4GraphInput, *, expected: GraphExpectation) -> NoReturn:
+    """Pure phase-4 verifier (A8 §§2.3, 3.2, 3.7, 5.2) over the post-shutdown graph.
+
+    Roots: the review row's context, receipt, Completion and per-test bundles.
+    Completion → receipt/container/suite-cleanup/transcripts/observer control,
+    the full phase-2 closure, and bundle → Detail → scenario + exactly
+    Invocation/ControllerObservation/CleanupObservation joined to the same
+    catalog slot. Rejects with HostPolicyError, including orphan entries. A
+    structurally consistent graph still ends with `contract_unsupported`:
+    the recipe plans and phase-4 joins in `_PHASE4_UNCOMPILED` are not
+    compiled, so no checked graph is ever returned.
+    """
+    if type(graph) is not Phase4GraphInput:
+        _fail("invalid phase-4 graph input")
+    if type(expected) is not GraphExpectation:
+        _fail("phase-4 graph verification requires an issued expectation")
+    walk = _GraphWalk(graph.store)
+    aggregate = _graph_context_root(walk, graph.context, expected)
+    request = aggregate["request"]
+    session = {key: aggregate[key] for key in _GRAPH_SESSION_FIELDS}
+    expected_ids = _graph_expected_ids(expected.mode)
+    gated = {*_GRAPH_UNCOMPILED, *_PHASE4_UNCOMPILED}
+
+    receipt = walk.root(graph.receipt, "ProbeReceipt", {"expected_ids": expected_ids})
+    if (receipt["run_id"] != aggregate["run_id"] or
+            receipt["request_sha256"] != aggregate["request_sha256"] or
+            receipt["policy_sha256"] != request["policy_sha256"] or
+            receipt["layout_identity_sha256"] != request["layout_identity_sha256"] or
+            (expected.mode == "check") != (request["operation"] == "check")):
+        _fail("qualification receipt binds another aggregate session")
+    completion = walk.root(graph.completion, "QualificationCompletion", {})
+    if (completion["qualification_context_sha256"] != expected.context or
+            completion["aggregate_session"]["context_sha256"] != expected.context):
+        _fail("qualification completion binds another context")
+    if completion["completed_invocation_ids"] != [
+            slot.invocation_id for slot in expected.catalog]:
+        _fail("qualification completion does not cover the fixed catalog")
+    if completion["passed"] and not receipt["passed"]:
+        _fail("qualification completion passes a failed receipt")
+    completion_edges = _GraphRefs("QualificationCompletion", completion)
+    receipt_ref = completion_edges.one("receipt")
+    if receipt_ref["sha256"] != graph.receipt:
+        _fail("completion receipt differs from the review receipt")
+    walk.record(_graph_edge("QualificationCompletion.receipt"), receipt_ref,
+                {"expected_ids": expected_ids})
+    _, container = walk.record(
+        _graph_edge("QualificationCompletion.observations"),
+        completion_edges.one("observations"), {"expected_ids": expected_ids})
+    if (container["run_id"] != aggregate["run_id"] or
+            container["request_sha256"] != aggregate["request_sha256"]):
+        _fail("qualification observations bind another aggregate session")
+    for field in ("c_to_s", "s_to_c"):
+        walk.blob(_graph_edge(f"QualificationCompletion.aggregate_session.{field}"),
+                  completion_edges.one(f"aggregate_session.{field}"))
+    _phase4_observer_control(walk, completion_edges.one("observer_control_sha256"),
+                             expected=expected, session=session)
+    _, suite = walk.record(_graph_edge("QualificationCompletion.suite_cleanup"),
+                           completion_edges.one("suite_cleanup"), {})
+    completion_edges.done()
+    if suite["final_layout_identity_sha256"] != request["layout_identity_sha256"]:
+        _fail("suite-cleanup final layout differs from the aggregate request")
+    joins = _phase4_invocation_joins(walk, _phase2_closure(
+        walk, suite, expected=expected, aggregate=aggregate, gated=gated))
+
+    if len(graph.review_bundles) != len(expected_ids):
+        _fail("review bundle index does not cover the fixed tests")
+    detail_edge = _graph_edge("ObservationBundle.observations.[].detail_sha256")
+    for bundle_ref, embedded, result in zip(
+            graph.review_bundles, container["bundles"], receipt["results"]):
+        bundle = walk.root(bundle_ref, "ObservationBundle", {})
+        if (canonical_bytes(bundle) != canonical_bytes(embedded) or
+                bundle["test_id"] != result["test_id"] or
+                result["evidence_sha256"] != host_protocol.canonical_sha256(bundle)):
+            _fail("review bundle differs from the container or receipt")
+        bundle_edges = _GraphRefs("ObservationBundle", bundle)
+        detail_refs = bundle_edges.take("observations.[].detail_sha256")
+        bundle_edges.done()
+        for ordinal, detail_ref in enumerate(detail_refs):
+            _, preview = decode_record(detail_edge, detail_ref,
+                                       walk._bytes(detail_ref, detail_edge.name))
+            join = joins.get(preview.get("invocation_id"))
+            if (join is None or join[0].test_id != bundle["test_id"] or
+                    preview.get("ordinal") != ordinal):
+                _fail("detail does not join its test's catalog invocation")
+            slot, auxiliary, scenario = join
+            invocation_tuple = (slot.invocation_id, slot.test_id, slot.variant,
+                                slot.repetition)
+            _, detail = walk.record(detail_edge, detail_ref, {"invocation": invocation_tuple})
+            edges = _GraphRefs("Detail", detail)
+            scenario_refs = edges.take("qualification_scenario_sha256")
+            auxiliary_refs = edges.take("auxiliary_sha256")
+            edges.done()
+            if scenario_refs != ((scenario,) if scenario is not None else ()):
+                _fail("detail scenario differs from its invocation")
+            for scenario_ref in scenario_refs:
+                walk.record(_graph_edge("Detail.qualification_scenario_sha256"),
+                            scenario_ref,
+                            {"invocation": invocation_tuple,
+                             "qualification_context_sha256": expected.context,
+                             "request_sha256": aggregate["request_sha256"]})
+            if auxiliary_refs != auxiliary:
+                _fail("detail auxiliary does not join its invocation records")
+            aux_edge = _graph_edge("Detail.auxiliary_sha256")
+            for target, aux_ref in zip(aux_edge.targets, auxiliary_refs):
+                name, _ = walk.record(aux_edge, aux_ref, {
+                    "invocation": invocation_tuple,
+                    "qualification_context_sha256": expected.context})
+                if name != target:
+                    _fail("detail auxiliary references are not in their fixed order")
+    walk.finish()
+    _graph_unsupported("phase4_graph_recipe_plan_unsupported", gated)

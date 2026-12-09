@@ -14,7 +14,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
-from retryloom.replay import host_boundary, host_policy, host_probe, host_protocol
+from retryloom.replay import host_boundary, host_evidence, host_policy, host_probe, host_protocol
 from retryloom.replay import host_qualification as hq
 from retryloom.replay import host_supervisor
 from retryloom.replay.host_protocol import ProtocolError, canonical_bytes
@@ -336,7 +336,7 @@ def test_scenario_record_is_closed_and_binds_aggregate(candidate):
     registry = _registry(candidate)
     scenario = registry.issue_scenario(_faults(registry)[0][0])
     raw, digest = registry.record_scenario(scenario, "f" * 64)
-    record = hq.validate_qualification_scenario_record(raw)
+    record = host_probe.validate_qualification_scenario_record(raw)
     assert set(record) == {
         "schema_version", "qualification_context_sha256", "qualification_request_sha256",
         "invocation_id", "test_id", "variant", "repetition", "context",
@@ -348,7 +348,7 @@ def test_scenario_record_is_closed_and_binds_aggregate(candidate):
     with pytest.raises(ProtocolError):
         registry.record_scenario(scenario, "f" * 64)
     with pytest.raises(ProtocolError):
-        hq.validate_qualification_scenario_record(
+        host_probe.validate_qualification_scenario_record(
             canonical_bytes({**record, "passed": True}) + b"\n")
 
 
@@ -384,7 +384,7 @@ def test_chain_rejects_foreign_aggregate_and_reused_session(candidate):
         hq.validate_qualification_scenario_chain(
             "qualification", records={**records, first: foreign[first]}, **kwargs)
     assert error.value.code == "request_mismatch"
-    record = hq.validate_qualification_scenario_record(records[first])
+    record = host_probe.validate_qualification_scenario_record(records[first])
     reused = canonical_bytes({
         **record, "context": host_policy.decode_operation_context(registry.context_raw),
     }) + b"\n"
@@ -445,15 +445,15 @@ def test_group_v1_requires_a_three_process_parent_child_grandchild_chain():
         {"pid": 101, "ppid": 100, "pgid": 100, "started_at": [1, 0]},
         {"pid": 102, "ppid": 101, "pgid": 100, "started_at": [1, 0]},
     ]
-    assert hq._has_fixed_group_chain(members, 100)
+    assert host_probe._has_fixed_group_chain(members, 100)
     members[2]["ppid"] = 100
-    assert not hq._has_fixed_group_chain(members, 100)
+    assert not host_probe._has_fixed_group_chain(members, 100)
     members[2]["ppid"] = 101
     members[2]["pid"] = 101
-    assert not hq._has_fixed_group_chain(members, 100)
+    assert not host_probe._has_fixed_group_chain(members, 100)
     members[2]["pid"] = 102
     members.append({"pid": 103, "ppid": 101, "pgid": 100, "started_at": [1, 0]})
-    assert not hq._has_fixed_group_chain(members, 100)
+    assert not host_probe._has_fixed_group_chain(members, 100)
 
 
 def test_stderr_observation_uses_hash_bound_raw_bytes():
@@ -554,7 +554,8 @@ def test_prepare_detail_rejects_qualification_scenario_and_driver():
         "failure_code": "caller_cancelled", "stop": _stop(),
         "pipe_drain_complete": True, "following_dispatches": 0,
     }
-    qualified = _detail(child=None, driver=driver, qualification_scenario_sha256="b" * 64)
+    qualified = _detail(child=None, driver=driver, qualification_scenario_sha256="b" * 64,
+                        auxiliary_sha256=["a" * 64, "c" * 64, "d" * 64])
     assert host_probe.validate_probe_detail(
         qualified, phase="qualification", invocation=fault)
     with pytest.raises(host_policy.HostPolicyError):
@@ -688,16 +689,21 @@ def test_recipeless_qualification_test_fails_before_supervisor_spawn(harness, te
     assert error.value.code == "probe_failed"
     assert error.value.private_reason == "recipe_unversioned"
 
-def test_unavailable_evidence_contract_fails_before_probe_root(candidate, monkeypatch):
+def test_unavailable_evidence_contract_fails_before_probe_root_or_supervisor(
+        candidate, monkeypatch):
     monkeypatch.setattr(hq, "_unsupported_catalog_reason", lambda _catalog: None)
     registry = _registry(candidate)
     assert registry.catalog
-    opened = []
+    opened, launches = [], []
     monkeypatch.setattr(host_boundary, "_controller_open_probe_root",
                         lambda *_args: opened.append(True))
+    monkeypatch.setattr(
+        hq._QualificationSupervisor, "start",
+        classmethod(lambda *_args: launches.append(True)),
+    )
     outcome = hq.run_qualification_suite(registry, control_session="/missing")
     assert (outcome.passed, outcome.failure_code) == (False, "contract_unsupported")
-    assert opened == []
+    assert opened == [] and launches == []
     with pytest.raises(ProtocolError):
         registry.latch.require_open()
 
@@ -752,7 +758,9 @@ def test_supervisor_receive_is_deadline_bounded():
         process.stderr.close()
 
 
-def test_qualification_supervisor_exchanges_real_framed_shutdown(candidate, tmp_path, monkeypatch):
+def test_qualification_supervisor_rejects_missing_graph_before_probe_spawn(
+    candidate, tmp_path, monkeypatch,
+):
     registry = _registry(candidate)
     request = registry._request
     context = registry._context
@@ -761,6 +769,9 @@ def test_qualification_supervisor_exchanges_real_framed_shutdown(candidate, tmp_
     monkeypatch.setattr(host_supervisor, "_verify_layout_identities", lambda _request: True)
     monkeypatch.setattr(host_supervisor, "_open_qualification_probe_directory",
                         lambda: os.open(tmp_path, os.O_RDONLY))
+    popen_calls = []
+    monkeypatch.setattr(host_supervisor.subprocess, "Popen",
+                        lambda *args, **kwargs: popen_calls.append((args, kwargs)))
     c_read, s_write = os.pipe()
     s_read, c_write = os.pipe()
     err_read, err_write = os.pipe()
@@ -769,14 +780,13 @@ def test_qualification_supervisor_exchanges_real_framed_shutdown(candidate, tmp_
                               stderr=os.fdopen(err_read, "rb", buffering=0))
     incoming = os.fdopen(s_read, "rb", buffering=0)
     outgoing = os.fdopen(s_write, "wb", buffering=0)
-    probe = SimpleNamespace(_probe_invocations=lambda *_args: ())
     results = []
 
     def serve():
         try:
             results.append(host_supervisor._serve_qualification_stdio(
                 {"suite_deadline_ns": registry.suite_deadline_ns}, registry.context_raw,
-                registry.context_raw, candidate, host_protocol, host_policy, probe,
+                registry.context_raw, candidate, host_protocol, host_policy, host_probe,
                 incoming, outgoing))
         finally:
             incoming.close()
@@ -791,7 +801,7 @@ def test_qualification_supervisor_exchanges_real_framed_shutdown(candidate, tmp_
     try:
         supervisor.open(request, registry.request_sha256, deadline)
         supervisor.cancel("controller_shutdown", deadline)
-        assert supervisor.blocked_reason(deadline) == "controller_shutdown"
+        assert supervisor.blocked_reason(deadline) == "contract_unsupported"
     finally:
         process.stdin.close()
         thread.join(timeout=1)
@@ -799,11 +809,12 @@ def test_qualification_supervisor_exchanges_real_framed_shutdown(candidate, tmp_
         process.stderr.close()
     assert not thread.is_alive()
     assert results == [0]
+    assert popen_calls == []
 
 
 def _group_ready_evidence():
     return {
-        "schema_version": 1, "contract_id": hq._GROUP_READY_CONTRACT_ID,
+        "schema_version": 1, "contract_id": host_probe._GROUP_READY_CONTRACT_ID,
         "run_id": "a" * 32, "nonce": "b" * 64, "request_sha256": "c" * 64,
         "invocation_id": "00000001", "launch_sha256": "d" * 64,
         "running_sha256": "e" * 64,
@@ -820,7 +831,7 @@ def _group_ready_evidence():
 
 
 def _validate_group_ready_evidence(value):
-    return hq._validate_group_ready(
+    return host_probe._validate_group_ready(
         value, run_id="a" * 32, nonce="b" * 64,
         request_sha256="c" * 64, invocation_id="00000001",
         launch_sha256="d" * 64, running_sha256="e" * 64, pgid=100,
@@ -986,3 +997,455 @@ def test_controller_process_snapshot_can_require_complete_pgid(monkeypatch):
 
     assert [item["pid"] for item in snapshot["members"]] == [100, 101, 103]
     assert members == {100: 100, 101: 100, 103: 100}
+
+
+# --- A8 §5.2 collected invocation and single finalizer --------------------------
+
+def _collected_ordinary():
+    import test_host_probe as graph_fixtures
+
+    context, context_raw = graph_fixtures._graph_context()
+    expected = host_probe._issue_graph_expectation("provider", context_raw)
+    slot = next(item for item in expected.catalog
+                if item.test_id not in host_probe.QUALIFICATION_FAULT_TESTS)
+    closure = graph_fixtures._graph_invocation_closure(context, slot)
+    fields = closure["fields"]
+    leaves = [raw for raw in closure["raws"]
+              if hashlib.sha256(raw).hexdigest() != closure["invocation"]]
+    collected = {
+        "slot": slot, "context": context_raw, "fixtures": fields["fixtures_sha256"],
+        "launch": fields["launch_sha256"], "observer_ready": fields["observer_ready_sha256"],
+        "running": fields["running_sha256"], "stopped": fields["stopped_sha256"],
+        "controller": fields["controller_sha256"], "cleanup": fields["cleanup_sha256"],
+        "supervisor_cleanup": fields["supervisor_cleanup_sha256"],
+        "controller_audit": fields["launch_audit"], "fault_session": None,
+        "scenario": None, "driver": None, "socket_refs": (), "sample_refs": (),
+        "snapshot_auxiliary_refs": (), "store": graph_fixtures._graph_store(*leaves),
+    }
+    return collected, leaves, expected, closure
+
+
+def _probe_scope(tmp_path):
+    root = tmp_path / "probe"
+    root.mkdir(mode=0o700)
+    root.chmod(0o700)
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY), root / "details"
+
+
+def _details(details):
+    return sorted(path.name for path in details.iterdir()) if details.exists() else []
+
+
+def test_finalizer_rejects_consistent_invocation_while_recipe_plans_are_uncompiled(tmp_path):
+    collected, _, expected, _ = _collected_ordinary()
+    scope, details = _probe_scope(tmp_path)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            hq.finalize_invocation_evidence(
+                host_probe.CollectedInvocation(**collected), expected=expected,
+                private_scope=scope)
+    finally:
+        os.close(scope)
+    assert error.value.code == "contract_unsupported"
+    assert error.value.private_reason == "invocation_recipe_plan_unsupported"
+    assert set(error.value.unsupported_evidence) >= {"launch_audit_join",
+                                                      "recipe_target_plan"}
+    assert _details(details) == []
+
+
+
+
+@pytest.mark.parametrize("damage", [
+    "missing_leaf", "orphan_entry", "foreign_context", "ordinary_fault_latch",
+    "mistyped_sample", "outside_catalog",
+])
+def test_finalizer_rejects_incomplete_collection_without_writing(tmp_path, damage):
+    import test_host_probe as graph_fixtures
+
+    collected, leaves, expected, closure = _collected_ordinary()
+    stopped = host_protocol.decode_json_document(
+        dict(zip((hashlib.sha256(raw).hexdigest() for raw in leaves), leaves))[
+            collected["stopped"]], limit=65_536)
+    evidence = stopped["payload"]["evidence_sha256"]
+    if damage == "missing_leaf":
+        collected["store"] = graph_fixtures._graph_store(
+            *(raw for raw in leaves if hashlib.sha256(raw).hexdigest() != evidence))
+    elif damage == "orphan_entry":
+        collected["store"] = graph_fixtures._graph_store(*leaves, b"orphan\n")
+    elif damage == "foreign_context":
+        context, _ = graph_fixtures._graph_context()
+        collected["context"] = canonical_bytes({**context, "case_id": "case-b"}) + b"\n"
+    elif damage == "ordinary_fault_latch":
+        collected["controller_audit"] = {**collected["controller_audit"], "fault_at_ns": 50}
+    elif damage == "mistyped_sample":
+        collected["sample_refs"] = (evidence,)
+    else:
+        collected["slot"] = host_probe.CatalogSlot("000000ff", "root_identity",
+                                                   "standard", 1)
+    scope, details = _probe_scope(tmp_path)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            hq.finalize_invocation_evidence(
+                host_probe.CollectedInvocation(**collected), expected=expected,
+                private_scope=scope)
+    finally:
+        os.close(scope)
+    assert error.value.code == "probe_failed"
+    assert error.value.private_reason
+    assert _details(details) == []
+
+
+def test_collected_invocation_is_closed_and_fault_evidence_is_all_or_none():
+    collected, _, _, _ = _collected_ordinary()
+    with pytest.raises(TypeError):
+        host_probe.CollectedInvocation(**collected, accepted=True)
+    for change in ({"socket_refs": []}, {"fixtures": "x"}, {"context": "text"},
+                   {"scenario": "a" * 64}, {"driver": {}},
+                   {"controller_audit": {"entries": object()}}):
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.CollectedInvocation(**{**collected, **change})
+    fault = next(item for item in host_probe._fixed_catalog("provider")
+                 if item.test_id in host_probe.QUALIFICATION_FAULT_TESTS)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.CollectedInvocation(**{**collected, "slot": fault})
+    audit = dict(collected["controller_audit"])
+    value = host_probe.CollectedInvocation(**{**collected, "controller_audit": audit})
+    audit["sealed_at_ns"] = 0
+    assert value.controller_audit["sealed_at_ns"] == 102
+
+
+def test_store_collector_reads_the_exact_closure_from_the_private_scope(tmp_path):
+    collected, leaves, _, _ = _collected_ordinary()
+    scope, _ = _probe_scope(tmp_path)
+    try:
+        for raw in leaves:
+            host_boundary._publish_probe_raw(scope, raw, 1 << 20)
+            try:
+                value = host_protocol.decode_json_document(raw, limit=4 << 20)
+            except ProtocolError:
+                continue
+            if type(value) is dict and canonical_bytes(value) + b"\n" == raw:
+                host_boundary._publish_probe_detail(scope, value, limit=4 << 20)
+        store = hq._collect_invocation_store(scope, collected, {})
+        assert store == collected["store"]
+        held = {hashlib.sha256(raw).hexdigest(): raw for raw in leaves}
+        held[collected["cleanup"]] = b"changed\n"
+        with pytest.raises(ProtocolError) as error:
+            hq._collect_invocation_store(scope, collected, held)
+        assert error.value.code == "identity_mismatch"
+        # Bytes bound to their reference but of no registered record type are a
+        # closure/schema failure (A8 §6.3), not an identity difference.
+        unknown = canonical_bytes({"schema_version": 99}) + b"\n"
+        retyped = {**collected, "cleanup": hashlib.sha256(unknown).hexdigest()}
+        with pytest.raises(ProtocolError) as error:
+            hq._collect_invocation_store(
+                scope, retyped, {hashlib.sha256(unknown).hexdigest(): unknown})
+        assert error.value.code == "probe_failed"
+        assert error.value.private_reason
+    finally:
+        os.close(scope)
+    (tmp_path / "empty").mkdir()
+    empty, _ = _probe_scope(tmp_path / "empty")
+    try:
+        with pytest.raises(ProtocolError):
+            hq._collect_invocation_store(empty, collected, {})
+    finally:
+        os.close(empty)
+
+
+# --- A8 §5.1/§6.2 suite-cleanup v2 writer and C phase-2 reread (refusals only) ---
+
+def test_suite_cleanup_v2_writer_refuses_without_control_or_full_catalog(tmp_path, candidate):
+    registry = _registry(candidate)
+    scope, _ = _probe_scope(tmp_path)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            hq._publish_qualification_suite_cleanup(scope, registry, (), observer_control=None)
+        assert error.value.code == "contract_unsupported"
+        assert error.value.private_reason == "observer_control_closure_unsupported"
+        with pytest.raises(ProtocolError) as error:
+            hq._publish_qualification_suite_cleanup(scope, registry, (),
+                                                    observer_control="a" * 64)
+        assert error.value.code == "probe_failed"
+    finally:
+        os.close(scope)
+    assert sorted(path.name for path in (tmp_path / "probe").iterdir()) == []
+
+
+def _phase2_area(tmp_path):
+    """A ready probe area holding one structurally closed Invocation (synthetic)."""
+    import test_host_probe as graph_fixtures
+
+    context, context_raw = graph_fixtures._graph_context()
+    expected = host_probe._issue_graph_expectation("provider", context_raw)
+    slot = next(item for item in expected.catalog
+                if item.test_id not in host_probe.QUALIFICATION_FAULT_TESTS)
+    closure = graph_fixtures._graph_invocation_closure(context, slot)
+    scope, _ = _probe_scope(tmp_path)
+    for raw in closure["raws"]:
+        host_boundary._publish_probe_raw(scope, raw, 1 << 20)
+        try:
+            value = host_protocol.decode_json_document(raw, limit=4 << 20)
+        except ProtocolError:
+            continue
+        if type(value) is dict and canonical_bytes(value) + b"\n" == raw:
+            host_boundary._publish_probe_detail(scope, value, limit=4 << 20)
+    launch = host_protocol.decode_json_document(
+        {hashlib.sha256(raw).hexdigest(): raw for raw in closure["raws"]}[
+            closure["fields"]["launch_sha256"]], limit=65_536)
+    host_boundary._publish_probe_record(scope, f"{slot.invocation_id}.launch.json", launch)
+    (tmp_path / "probe" / f"{slot.invocation_id}.output.bin").write_bytes(b"out")
+    (tmp_path / "probe" / f"{slot.invocation_id}.output.bin").chmod(0o600)
+    host_boundary._publish_probe_record(scope, "suite-cleanup.json", {
+        "schema_version": 2, "run_id": context["run_id"], "nonce": context["nonce"],
+        "request_sha256": context["request_sha256"], "cleanup_sha256": [closure["cleanup"]],
+        "invocation_evidence_sha256": [closure["invocation"]],
+        "fixture_cleanup_complete": True, "protected_entries_restored": True,
+        "final_layout_identity_sha256": "3" * 64,
+    })
+    return scope, expected, slot, closure
+
+
+def test_phase2_reader_derives_control_root_from_inventory_and_refuses_without_it(tmp_path):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_evidence.read_phase2_graph(scope, expected)
+        assert error.value.code == "contract_unsupported"
+        assert error.value.private_reason == "observer_control_closure_unsupported"
+        with pytest.raises(TypeError):
+            host_evidence.read_phase2_graph(scope, expected, observer_control="a" * 64)
+    finally:
+        os.close(scope)
+
+
+def test_phase2_reader_rejects_control_with_missing_trial_record(tmp_path):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    control = _phase2_control_closure(scope, expected)
+    probe = tmp_path / "probe"
+    evidence = host_protocol.decode_json_document(
+        (probe / "details" / control).read_bytes(), limit=65_536)
+    (probe / "details" / evidence["trials"][0]).unlink()
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_evidence.read_phase2_graph(scope, expected)
+    finally:
+        os.close(scope)
+    assert error.value.code == "probe_failed"
+
+
+def test_phase2_reader_rejects_control_trials_in_wrong_order(tmp_path):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    control = _phase2_control_closure(scope, expected)
+    probe = tmp_path / "probe"
+    control_path = probe / "details" / control
+    evidence = host_protocol.decode_json_document(control_path.read_bytes(), limit=65_536)
+    evidence["trials"][0], evidence["trials"][1] = (
+        evidence["trials"][1], evidence["trials"][0])
+    control_path.unlink()
+    host_boundary._publish_probe_detail(scope, evidence, limit=65_536)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_evidence.read_phase2_graph(scope, expected)
+    finally:
+        os.close(scope)
+    assert error.value.code == "probe_failed"
+
+
+def test_phase2_reader_rejects_detail_over_per_record_limit(tmp_path):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    raw = b'{"oversized":"' + b"x" * 65_523 + b'"}\n'
+    assert len(raw) > 65_536
+    digest = hashlib.sha256(raw).hexdigest()
+    path = tmp_path / "probe" / "details" / digest
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_evidence.read_phase2_graph(scope, expected)
+    finally:
+        os.close(scope)
+    assert error.value.code == "frame_limit"
+
+
+@pytest.mark.parametrize("damage, code", [
+    ("orphan_detail", "probe_failed"), ("missing_leaf", "probe_failed"),
+    ("unknown_entry", "probe_failed"), ("stray_marker", "probe_failed"),
+    ("foreign_id", "probe_failed"), ("not_ready", "probe_failed"),
+    ("aggregate_first", "probe_failed"), ("fixed_raw_alias", "probe_failed"),
+    ("changes_while_read", "identity_mismatch"),
+])
+def test_phase2_reader_rejects_incomplete_or_unscoped_area(tmp_path, monkeypatch, damage, code):
+    scope, expected, slot, closure = _phase2_area(tmp_path)
+    probe = tmp_path / "probe"
+    stopped = host_protocol.decode_json_document(
+        {hashlib.sha256(raw).hexdigest(): raw for raw in closure["raws"]}[
+            closure["fields"]["stopped_sha256"]], limit=65_536)
+    if damage == "orphan_detail":
+        host_boundary._publish_probe_detail(scope, {"schema_version": 1, "orphan": True})
+    elif damage == "missing_leaf":
+        (probe / "details" / stopped["payload"]["evidence_sha256"]).unlink()
+        (probe / "raw" / stopped["payload"]["evidence_sha256"]).unlink()
+    elif damage == "unknown_entry":
+        (probe / "escrow").mkdir(mode=0o700)
+    elif damage == "stray_marker":
+        (probe / f"{slot.invocation_id}.running.json.ready").touch(mode=0o600)
+    elif damage == "foreign_id":
+        (probe / "ffffffff.output.bin").write_bytes(b"out")
+    elif damage == "not_ready":
+        (probe / "suite-cleanup.json.ready").unlink()
+    elif damage == "aggregate_first":
+        (tmp_path / "probe-receipt.json").write_bytes(b"{}\n")
+    elif damage == "fixed_raw_alias":
+        (probe / f"{slot.invocation_id}.output.bin").chmod(0o700)
+        (probe / f"{slot.invocation_id}.output.bin").write_bytes(b"other")
+        (probe / f"{slot.invocation_id}.output.bin").chmod(0o600)
+    else:
+        read_raw = host_boundary._read_probe_raw
+
+        def grow(probe_fd, digest, limit):
+            if not (probe / "details" / ("0" * 64)).exists():
+                (probe / "details" / ("0" * 64)).write_bytes(b"{}\n")
+                (probe / "details" / ("0" * 64)).chmod(0o600)
+            return read_raw(probe_fd, digest, limit)
+
+        monkeypatch.setattr(host_boundary, "_read_probe_raw", grow)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_evidence.read_phase2_graph(scope, expected)
+    finally:
+        os.close(scope)
+    assert error.value.code == code
+
+
+# --- A8 §2.4/§5.2/§6.2 aggregate S phase-2 read and pinned core (refusals only) ---
+
+def _phase2_control_closure(scope, expected, *, tool="3" * 64):
+    """Publish one synthetic same-context ObserverControlEvidence closure; its root Hfile."""
+    import test_host_probe as graph_fixtures
+
+    case = graph_fixtures._synthetic_observer_control_closure_case()
+    for trial in case["trials"]:
+        trial["qualification_context_sha256"] = expected.context
+    evidence = {**graph_fixtures._synthetic_observer_control_evidence(case["trials"]),
+                "qualification_context_sha256": expected.context, "tool_sha256": tool}
+    for raw in case["raw_blobs"].values():
+        host_boundary._publish_probe_raw(scope, raw, 1 << 20)
+    hfiles = [*case["observer_sample_hfiles"], *case["stop_snapshot_hfiles"],
+              *(raw for trial in case["socket_record_hfiles"] for raw in trial)]
+    for value in (*(host_protocol.decode_json_document(raw, limit=65_536) for raw in hfiles),
+                  *case["trials"], evidence):
+        host_boundary._publish_probe_detail(scope, value, limit=4 << 20)
+    return hashlib.sha256(canonical_bytes(evidence) + b"\n").hexdigest()
+
+def test_phase2_reader_does_not_accept_raw_control_record_as_root(tmp_path):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    control = _phase2_control_closure(scope, expected)
+    detail_path = tmp_path / "probe" / "details" / control
+    raw = detail_path.read_bytes()
+    detail_path.unlink()
+    host_boundary._publish_probe_raw(scope, raw, 65_536)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_evidence.read_phase2_graph(scope, expected)
+    finally:
+        os.close(scope)
+    assert error.value.code == "probe_failed"
+
+
+def test_supervisor_phase2_reader_builds_no_view_without_control_root(tmp_path):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_supervisor._read_phase2_graph(scope, expected, host_probe, host_protocol,
+                                               host_policy)
+    finally:
+        os.close(scope)
+    assert error.value.code == "contract_unsupported"
+    assert error.value.private_reason == "observer_control_closure_unsupported"
+
+def test_supervisor_phase2_reader_rejects_detail_over_per_record_limit(tmp_path):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    raw = b'{"oversized":"' + b"x" * 65_523 + b'"}\n'
+    assert len(raw) > 65_536
+    digest = hashlib.sha256(raw).hexdigest()
+    path = tmp_path / "probe" / "details" / digest
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_supervisor._read_phase2_graph(
+                scope, expected, host_probe, host_protocol, host_policy)
+    finally:
+        os.close(scope)
+    assert error.value.code == "frame_limit"
+
+
+
+def test_aggregate_supervisor_rejects_incomplete_graph_through_pinned_core(
+    tmp_path, monkeypatch,
+):
+    scope, expected, _, closure = _phase2_area(tmp_path)
+    control = _phase2_control_closure(scope, expected)
+    calls = []
+    core = host_probe.verify_phase2_graph
+
+    def spy(graph, *, expected):
+        calls.append(graph)
+        return core(graph, expected=expected)
+
+    monkeypatch.setattr(host_probe, "verify_phase2_graph", spy)
+    try:
+        with pytest.raises(host_policy.HostPolicyError):
+            host_supervisor._verify_qualification_phase2(
+                scope, expected.context_raw, "provider", hq.time.monotonic_ns() + 10**9,
+                None, host_probe, host_protocol, host_policy)
+    finally:
+        os.close(scope)
+    # The one-invocation suite does not cover the fixed catalog; the core rejects.
+    assert len(calls) == 1
+    graph = calls[0]
+    stored = {entry.hfile for entry in graph.store.entries}
+    assert type(graph) is host_probe.Phase2GraphInput
+    assert {expected.context, graph.suite_cleanup, closure["invocation"]} <= stored
+    assert control not in stored
+    assert not (tmp_path / "probe-receipt.json").exists()
+
+
+@pytest.mark.parametrize("damage", [
+    "duplicate_control", "foreign_control", "suite_cleanup_v1", "unknown_entry",
+    "aggregate_first", "orphan_detail",
+])
+def test_supervisor_phase2_reader_rejects_unclosed_or_unscoped_area(tmp_path, damage):
+    scope, expected, _, _ = _phase2_area(tmp_path)
+    probe = tmp_path / "probe"
+    _phase2_control_closure(scope, expected)
+    if damage == "duplicate_control":
+        _phase2_control_closure(scope, expected, tool="4" * 64)
+    elif damage == "foreign_control":
+        evidence = host_protocol.decode_json_document(next(
+            path.read_bytes() for path in (probe / "details").iterdir()
+            if b'"trials"' in path.read_bytes()), limit=65_536)
+        host_boundary._publish_probe_detail(
+            scope, {**evidence, "qualification_context_sha256": "e" * 64})
+    elif damage == "suite_cleanup_v1":
+        old = host_protocol.decode_json_document(
+            (probe / "suite-cleanup.json").read_bytes(), limit=65_536)
+        (probe / "suite-cleanup.json").unlink()
+        (probe / "suite-cleanup.json.ready").unlink()
+        old.pop("invocation_evidence_sha256")
+        host_boundary._publish_probe_record(scope, "suite-cleanup.json",
+                                            {**old, "schema_version": 1})
+    elif damage == "unknown_entry":
+        (probe / "escrow").mkdir(mode=0o700)
+    elif damage == "aggregate_first":
+        (tmp_path / "probe-receipt.json").write_bytes(b"{}\n")
+    else:
+        host_boundary._publish_probe_detail(scope, {"schema_version": 1, "orphan": True})
+    try:
+        with pytest.raises(ProtocolError) as error:
+            host_supervisor._read_phase2_graph(scope, expected, host_probe, host_protocol,
+                                               host_policy)
+    finally:
+        os.close(scope)
+    assert error.value.code == "probe_failed"

@@ -1349,8 +1349,10 @@ def _read_probe_detail(probe_fd: int, digest: str, *, limit: int = 65_536) -> tu
         if canonical_bytes(value) + b"\n" != raw:
             raise ProtocolError("probe detail is noncanonical", "protocol_invalid")
         return value, raw
-    except OSError:
-        raise ProtocolError("probe detail read failed", "probe_failed") from None
+    except OSError as error:
+        failure = ProtocolError("probe detail read failed", "probe_failed")
+        failure.native_errno = error.errno
+        raise failure from None
     finally:
         if fd is not None:
             os.close(fd)
@@ -1363,7 +1365,7 @@ def _publish_controller_record(
     if name not in ("fixtures", "observer-ready", "controller", "cleanup"):
         raise ProtocolError("controller cannot publish this probe record",
                             "protocol_invalid")
-    _validate_probe_payload(name, payload)
+    host_probe._validate_probe_payload(name, payload)
     record = {
         "schema_version": 1, "run_id": run_id, "nonce": nonce,
         "request_sha256": request_sha256, "invocation_id": invocation_id,
@@ -1377,133 +1379,6 @@ def _publish_controller_record(
         raise ProtocolError("controller record hash changed while publishing",
                             "identity_mismatch")
     return record, raw, digest
-
-
-def _probe_record_payload(record, *, run_id, nonce, request_sha256,
-                          invocation_id, schema_version=1):
-    if (type(schema_version) is not int or schema_version not in (1, 2) or
-            type(record) is not dict or set(record) != {
-                "schema_version", "run_id", "nonce", "request_sha256",
-                "invocation_id", "payload",
-            } or type(record["schema_version"]) is not int or
-            record["schema_version"] != schema_version or
-            record["run_id"] != run_id or record["nonce"] != nonce or
-            record["request_sha256"] != request_sha256 or
-            record["invocation_id"] != invocation_id or type(record["payload"]) is not dict):
-        raise ProtocolError("probe record session mismatch", "input_binding_mismatch")
-    return record["payload"]
-
-
-def _validate_probe_payload(name, payload, *, phase="prepare"):
-    if phase not in ("prepare", "qualification"):
-        raise ProtocolError("invalid probe record phase", "probe_failed")
-
-    digest = lambda value: (
-        type(value) is str and len(value) == 64 and
-        all(char in "0123456789abcdef" for char in value)
-    )
-    schemas = {
-        "fixtures": {"phase", "mode", "test_id", "variant", "repetition",
-                     "fixture_id", "targets", "before"},
-        "launch": {"fixture_plan_sha256", "leader", "pgid", "argv_sha256",
-                   "started_at_ns"},
-        "observer-ready": {"launch_sha256", "sample_count", "first_sample_ns"},
-        "running": {"launch_sha256", "input_sha256", "begin_received_at_ns"},
-        "stopped": (
-            {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
-             "output_sha256", "output_bytes", "stderr_bytes", "stderr_diagnostic"}
-            if phase == "prepare" else
-            {"launch_sha256", "child_returncode", "stop", "pipe_drain_complete",
-             "output_sha256", "output_bytes", "stderr_sha256", "stderr_bytes",
-             "stderr_diagnostic", "evidence_sha256"}
-        ),
-        "controller": {"fixture_plan_sha256", "launch_sha256", "stopped_sha256",
-                       "observation_sha256", "accepted", "failure_code"},
-        "cleanup": {"controller_sha256", "cleanup_observation_sha256",
-                    "fixture_cleanup_complete", "escrow_state", "failure_code"},
-    }
-    if type(payload) is not dict or set(payload) != schemas.get(name):
-        raise ProtocolError("probe record payload schema mismatch", "probe_failed")
-    for key in (
-            "fixture_plan_sha256", "launch_sha256", "input_sha256", "output_sha256",
-            "stopped_sha256", "observation_sha256", "controller_sha256",
-            "cleanup_observation_sha256", "argv_sha256", "evidence_sha256"):
-        if key in payload and not digest(payload[key]):
-            raise ProtocolError("probe record digest is invalid", "probe_failed")
-    if ("stderr_sha256" in payload and payload["stderr_sha256"] is not None and
-            not digest(payload["stderr_sha256"])):
-        raise ProtocolError("probe stderr digest is invalid", "probe_failed")
-    if name == "fixtures":
-        if (payload["phase"] not in ("prepare", "qualification") or
-                payload["mode"] not in ("provider", "check") or
-                type(payload["test_id"]) is not str or
-                type(payload["variant"]) is not str or
-                type(payload["repetition"]) is not int or payload["repetition"] < 1 or
-                type(payload["fixture_id"]) is not str or len(payload["fixture_id"]) != 32 or
-                any(char not in "0123456789abcdef" for char in payload["fixture_id"]) or
-                type(payload["targets"]) is not list or len(payload["targets"]) > 128 or
-                type(payload["before"]) is not list or len(payload["before"]) > 128):
-            raise ProtocolError("probe fixture record is invalid", "probe_failed")
-    elif name == "launch":
-        leader = payload["leader"]
-        if (type(leader) is not dict or set(leader) != {
-                "pid", "ppid", "pgid", "started_at",
-            } or type(leader["pid"]) is not int or leader["pid"] < 1 or
-                type(leader["ppid"]) is not int or leader["ppid"] < 1 or
-                type(leader["pgid"]) is not int or leader["pgid"] != leader["pid"] or
-                type(leader["started_at"]) is not list or len(leader["started_at"]) != 2 or
-                any(type(value) is not int or value < 0 for value in leader["started_at"]) or
-                payload["pgid"] != leader["pgid"] or
-                type(payload["started_at_ns"]) is not int or payload["started_at_ns"] < 0):
-            raise ProtocolError("probe launch record is invalid", "probe_failed")
-    elif name == "observer-ready":
-        if (type(payload["sample_count"]) is not int or
-                not 1 <= payload["sample_count"] <= 0xffffffff or
-                type(payload["first_sample_ns"]) is not int or
-                payload["first_sample_ns"] < 0):
-            raise ProtocolError("probe observer record is invalid", "probe_failed")
-    elif name == "running":
-        if type(payload["begin_received_at_ns"]) is not int or payload["begin_received_at_ns"] < 0:
-            raise ProtocolError("probe running record is invalid", "probe_failed")
-    elif name == "stopped":
-        if (payload["child_returncode"] is not None and
-                (type(payload["child_returncode"]) is not int or
-                 not -127 <= payload["child_returncode"] <= 255)):
-            raise ProtocolError("probe child result is invalid", "probe_failed")
-        host_protocol.validate_stop(payload["stop"])
-        if (type(payload["pipe_drain_complete"]) is not bool or
-                type(payload["output_bytes"]) is not int or
-                not 0 <= payload["output_bytes"] <= host_protocol.MAX_OUTPUT or
-                type(payload["stderr_bytes"]) is not int or
-                not 0 <= payload["stderr_bytes"] <= (
-                    host_protocol.MAX_OUTPUT
-                    if payload["stderr_diagnostic"] == "qualification_flood" else 4096) or
-                payload["stderr_diagnostic"] not in (
-                    "empty", "probe_input_invalid", "probe_internal_error",
-                    "invalid", "qualification_flood",
-                )):
-            raise ProtocolError("probe stopped record is invalid", "probe_failed")
-        if phase == "qualification" and (
-                (payload["stderr_diagnostic"] in ("empty", "qualification_flood")) !=
-                (payload["stderr_sha256"] is not None) or
-                (payload["stderr_diagnostic"] == "empty" and payload["stderr_bytes"] != 0) or
-                (payload["stderr_diagnostic"] == "qualification_flood" and
-                 payload["stderr_bytes"] == 0)):
-            raise ProtocolError("stderr raw evidence does not match its diagnostic",
-                                "probe_failed")
-    elif name == "controller":
-        if (type(payload["accepted"]) is not bool or
-                (payload["failure_code"] is not None and
-                 (type(payload["failure_code"]) is not str or
-                  payload["failure_code"] not in host_protocol.FAILURE_CODES))):
-            raise ProtocolError("controller record is invalid", "probe_failed")
-    elif (type(payload["fixture_cleanup_complete"]) is not bool or
-          type(payload["escrow_state"]) is not str or
-          payload["escrow_state"] not in ("not_used", "held", "restored") or
-          (payload["failure_code"] is not None and
-           (type(payload["failure_code"]) is not str or
-            payload["failure_code"] not in host_protocol.FAILURE_CODES))):
-        raise ProtocolError("controller cleanup record is invalid", "probe_failed")
 
 
 def _validate_probe_invocation_records(
@@ -1528,11 +1403,11 @@ def _validate_probe_invocation_records(
     raws = {}
     for name in names:
         record, raw = records[name]
-        payload = _probe_record_payload(
+        payload = host_probe._probe_record_payload(
             record, run_id=run_id, nonce=nonce,
             request_sha256=request_sha256, invocation_id=invocation_id,
         )
-        _validate_probe_payload(name, payload)
+        host_probe._validate_probe_payload(name, payload)
         if (type(raw) is not bytes or not raw.endswith(b"\n") or
                 canonical_bytes(record) + b"\n" != raw):
             raise ProtocolError("probe record is not canonical", "protocol_invalid")
@@ -3120,11 +2995,11 @@ def _controller_read_bound_record(
     probe_fd, name, *, run_id, nonce, request_sha256, invocation_id, deadline_ns,
 ):
     record, raw = _wait_probe_record(probe_fd, name, deadline_ns)
-    payload = _probe_record_payload(
+    payload = host_probe._probe_record_payload(
         record, run_id=run_id, nonce=nonce, request_sha256=request_sha256,
         invocation_id=invocation_id,
     )
-    _validate_probe_payload(name.rsplit(".", 1)[0].rsplit(".", 1)[-1], payload)
+    host_probe._validate_probe_payload(name.rsplit(".", 1)[0].rsplit(".", 1)[-1], payload)
     return record, raw, payload
 
 def _controller_probe_input(
@@ -3473,6 +3348,10 @@ def _controller_run_probe_invocation(
     probe_fd, fixtures, supervisor, prepare_deadline_ns, protected_escrow,
     escrow_holder, phase="prepare", qualification_supervisor=None, observer_audit=None,
 ):
+    # Qualification hands a host_probe.CollectedInvocation (with its sealed
+    # observer audit) to finalize_invocation_evidence. Its first evidence,
+    # the C before snapshots, needs metadata/auxiliary leaves no producer
+    # writes yet, so it refuses before any fixture or spawn.
     if phase == "qualification":
         raise ProtocolError(
             "controller snapshot auxiliary interface is unavailable",
@@ -3591,12 +3470,12 @@ def _controller_run_probe_invocation(
             stopped_record, stopped_raw = _read_probe_record(
                 probe_fd, f"{invocation_id}.stopped.json", None,
             )
-            stopped_payload = _probe_record_payload(
+            stopped_payload = host_probe._probe_record_payload(
                 stopped_record, run_id=context["run_id"], nonce=context["nonce"],
                 request_sha256=context["request_sha256"], invocation_id=invocation_id,
                 schema_version=2 if phase == "qualification" else 1,
             )
-            _validate_probe_payload("stopped", stopped_payload, phase=phase)
+            host_probe._validate_probe_payload("stopped", stopped_payload, phase=phase)
             stopped = stopped_payload
             if len(samples) > observer_payload["sample_count"]:
                 break

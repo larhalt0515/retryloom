@@ -8,7 +8,42 @@ import test_host_protocol as protocol_fixtures
 
 import pytest
 
-from retryloom.replay import host_evidence, host_policy, host_probe
+from retryloom.replay import host_policy, host_probe
+
+def test_a8_graph_input_rejects_mutable_duplicate_and_mismatched_bytes():
+    import hashlib
+
+    raw = b"synthetic"
+    digest = hashlib.sha256(raw).hexdigest()
+    entry = host_probe.StoredBytes(digest, raw)
+    store = host_probe.GraphBytes((entry,))
+    assert host_probe.Phase2GraphInput(digest, digest, store).store is store
+    for entries in ([entry], (entry, entry)):
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.GraphBytes(entries)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.StoredBytes(digest, b"different")
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.GraphBlobRef(digest, True)
+    with pytest.raises(host_policy.HostPolicyError):
+        host_probe.Phase4GraphInput(digest, digest, digest, [digest], store)
+
+
+def test_a8_qualification_detail_requires_exactly_three_distinct_refs():
+    invocation = ("00000001", "internal_rw", "standard", 1)
+    detail = {
+        "schema_version": 1, "invocation_id": invocation[0], "ordinal": 0,
+        "child": dict.fromkeys(host_probe._CHILD_OBSERVATION_FIELDS),
+        "driver": None, "qualification_scenario_sha256": None,
+        "controller_before": None, "controller_after": None,
+        "supervisor_before": None, "supervisor_after": None,
+        "auxiliary_sha256": ["a" * 64, "b" * 64, "c" * 64],
+    }
+    assert host_probe.validate_probe_detail(detail, phase="qualification", invocation=invocation)
+    for refs in ([], ["a" * 64], ["a" * 64] * 3, ["a" * 64, None, "c" * 64]):
+        with pytest.raises(host_policy.HostPolicyError):
+            host_probe.validate_probe_detail(
+                dict(detail, auxiliary_sha256=refs), phase="qualification", invocation=invocation)
 
 
 def _forged_deployment():
@@ -1037,7 +1072,7 @@ def test_qualification_snapshot_chain_resolves_metadata_native_and_auxiliary():
     args = dict(session, invocation_id="00000000", observer="supervisor",
                 raw_contents={hashlib.sha256(content_raw).hexdigest(): content_raw},
                 expected_contents={("fixture", "after", "node"): content_raw})
-    host_evidence.validate_qualification_snapshot_chain(
+    host_probe.validate_qualification_snapshot_chain(
         [source], aux_source, {metadata_digest: metadata_raw}, natives, auxiliary, **args)
 
     missing_native = dict(list(natives.items())[:1])
@@ -1058,7 +1093,7 @@ def test_qualification_snapshot_chain_resolves_metadata_native_and_auxiliary():
          {"expected_contents": {("fixture", "after", "node"): b"wrong"}}),
     ):
         with pytest.raises(host_policy.HostPolicyError):
-            host_evidence.validate_qualification_snapshot_chain(
+            host_probe.validate_qualification_snapshot_chain(
                 sources, aux, metadata_files, native_files, aux_files,
                 **(args | overrides))
 
@@ -2406,15 +2441,59 @@ def _synthetic_observer_control_stop_snapshot_hfiles(trials):
     return hfiles
 
 
+# Independently supplied suite deadline of the synthetic closure: earlier than
+# every trial's 5 s start bound, so each helper deadline is suite-shortened.
+_OBSERVER_CONTROL_SUITE_DEADLINE_NS = 3_000
+
+
+def _observer_control_helper_input(trial, suite_deadline_ns=_OBSERVER_CONTROL_SUITE_DEADLINE_NS):
+    """Fixed ControlHelperInput v1 (A6 §1.2) of one synthetic trial."""
+    return {
+        "schema_version": 1,
+        "contract_id": host_probe.OBSERVER_CONTROL_CONTRACT_ID,
+        "run_id": "a" * 32, "nonce": "b" * 64, "request_sha256": "c" * 64,
+        "fixture_id": trial["fixture_id"], "trial": trial["trial"],
+        "listener_fd": trial["inherited_fds"][0] if trial["inherited_fds"] else None,
+        # A6 §1.3: 5 s from the spawn attempt, shortened by the suite deadline.
+        "deadline_ns": min(trial["launch_attempt_at_ns"] + 5_000_000_000, suite_deadline_ns),
+    }
+
+
+def _store_observer_control_helper_raw(trial, raw_blobs, input_raw, ready_raw=None):
+    import hashlib
+
+    if ready_raw is None:
+        ready_raw = host_probe.host_protocol.canonical_bytes({
+            "schema_version": 1, "input_sha256": hashlib.sha256(input_raw).hexdigest(),
+            "fixture_id": trial["fixture_id"],
+        }) + b"\n"
+    for field, raw in (("input", input_raw), ("ready", ready_raw), ("stderr", b"")):
+        digest = hashlib.sha256(raw).hexdigest()
+        trial[field] = {"sha256": digest, "bytes": len(raw)}
+        raw_blobs[digest] = raw
+
+
+def _rewrite_observer_control_helper_raw(case, index, input_raw, ready_raw=None):
+    trial = case["trials"][index]
+    for field in ("input", "ready"):
+        case["raw_blobs"].pop(trial[field]["sha256"])
+    _store_observer_control_helper_raw(trial, case["raw_blobs"], input_raw, ready_raw)
+    case["evidence"] = _synthetic_observer_control_evidence(case["trials"])
+
+
 def _synthetic_observer_control_closure_case():
     trials = [
         _synthetic_observer_control_trial(trial, index)
         for index, trial in enumerate(("clear", "inet4", "inet6"))
     ]
     socket_hfiles = _synthetic_observer_control_socket_hfiles(trials)
-    sample_hfiles, sample_raw_blobs = (
-        _synthetic_observer_control_sample_hfiles(trials)
-    )
+    sample_hfiles, raw_blobs = _synthetic_observer_control_sample_hfiles(trials)
+    for trial in trials:
+        _store_observer_control_helper_raw(
+            trial, raw_blobs,
+            host_probe.host_protocol.canonical_bytes(
+                _observer_control_helper_input(trial)) + b"\n",
+        )
     stop_snapshot_hfiles = _synthetic_observer_control_stop_snapshot_hfiles(trials)
     evidence = _synthetic_observer_control_evidence(trials)
     return {
@@ -2422,7 +2501,7 @@ def _synthetic_observer_control_closure_case():
         "trials": trials,
         "socket_record_hfiles": socket_hfiles,
         "observer_sample_hfiles": sample_hfiles,
-        "sample_raw_blobs": sample_raw_blobs,
+        "raw_blobs": raw_blobs,
         "stop_snapshot_hfiles": stop_snapshot_hfiles,
         "context": {
             "run_id": "a" * 32,
@@ -2431,6 +2510,7 @@ def _synthetic_observer_control_closure_case():
             "expected_qualification_context_sha256": "1" * 64,
             "expected_runtime_inventory_sha256": "2" * 64,
             "expected_tool_sha256": "3" * 64,
+            "expected_suite_deadline_ns": _OBSERVER_CONTROL_SUITE_DEADLINE_NS,
         },
     }
 
@@ -2438,7 +2518,7 @@ def _synthetic_observer_control_closure_case():
 def _validate_synthetic_observer_control_closure(case):
     return host_probe.validate_observer_control_closure(
         case["evidence"], case["trials"], case["socket_record_hfiles"],
-        case["observer_sample_hfiles"], case["sample_raw_blobs"],
+        case["observer_sample_hfiles"], case["raw_blobs"],
         case["stop_snapshot_hfiles"], **case["context"],
     )
 
@@ -2491,14 +2571,14 @@ def test_observer_control_closure_binds_ordered_socket_sample_stop_and_session()
                 _validate_synthetic_observer_control_closure(malformed)
 
     missing_raw = copy.deepcopy(case)
-    missing_raw["sample_raw_blobs"].pop(next(iter(missing_raw["sample_raw_blobs"])))
+    missing_raw["raw_blobs"].pop(next(iter(missing_raw["raw_blobs"])))
     with pytest.raises(host_policy.HostPolicyError):
         _validate_synthetic_observer_control_closure(missing_raw)
     tampered_raw = copy.deepcopy(case)
     digest = next(
-        key for key, raw in tampered_raw["sample_raw_blobs"].items() if raw
+        key for key, raw in tampered_raw["raw_blobs"].items() if raw
     )
-    tampered_raw["sample_raw_blobs"][digest] += b"x"
+    tampered_raw["raw_blobs"][digest] += b"x"
     with pytest.raises(host_policy.HostPolicyError):
         _validate_synthetic_observer_control_closure(tampered_raw)
 
@@ -2596,6 +2676,133 @@ def test_observer_control_closure_rejects_stop_fault_and_wrong_session():
     )
     with pytest.raises(host_policy.HostPolicyError):
         _validate_synthetic_observer_control_closure(wrong_session)
+
+
+def test_observer_control_closure_consumes_every_trial_helper_raw():
+    import hashlib
+
+    case = _synthetic_observer_control_closure_case()
+    for index in range(3):
+        for field in ("input", "ready", "stderr"):
+            missing = copy.deepcopy(case)
+            missing["raw_blobs"].pop(missing["trials"][index][field]["sha256"])
+            with pytest.raises(host_policy.HostPolicyError):
+                _validate_synthetic_observer_control_closure(missing)
+    excess = copy.deepcopy(case)
+    excess["raw_blobs"][hashlib.sha256(b"orphan").hexdigest()] = b"orphan"
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(excess)
+
+    # With a later suite deadline the 5 s start bound is the exact deadline.
+    later = copy.deepcopy(case)
+    later["context"]["expected_suite_deadline_ns"] = 10 ** 12
+    for index in range(3):
+        helper_input = _observer_control_helper_input(later["trials"][index], 10 ** 12)
+        assert helper_input["deadline_ns"] == (
+            later["trials"][index]["launch_attempt_at_ns"] + 5_000_000_000)
+        _rewrite_observer_control_helper_raw(
+            later, index, host_probe.host_protocol.canonical_bytes(helper_input) + b"\n")
+    assert _validate_synthetic_observer_control_closure(later) is later["evidence"]
+
+
+@pytest.mark.parametrize("suite_deadline_ns", [
+    None, True, -1, 3_001, 2_999, 10 ** 12, 2_070,
+])
+def test_observer_control_closure_requires_the_exact_independent_suite_deadline(
+        suite_deadline_ns):
+    # Missing, malformed or different suite deadlines never widen acceptance:
+    # each helper deadline must equal min(launch + 5 s, suite deadline), and
+    # a suite deadline at or before stop leaves no valid helper deadline.
+    case = _synthetic_observer_control_closure_case()
+    case["context"]["expected_suite_deadline_ns"] = suite_deadline_ns
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(case)
+    if type(suite_deadline_ns) is int and suite_deadline_ns > 2_070:
+        for index in range(3):
+            helper_input = _observer_control_helper_input(
+                case["trials"][index], suite_deadline_ns)
+            _rewrite_observer_control_helper_raw(
+                case, index, host_probe.host_protocol.canonical_bytes(helper_input) + b"\n")
+        assert _validate_synthetic_observer_control_closure(case) is case["evidence"]
+
+
+@pytest.mark.parametrize("index, mutate", [
+    (1, lambda value: value.update(fixture_id=f"{9:032x}")),
+    (1, lambda value: value.update(trial="inet6")),
+    (1, lambda value: value.update(listener_fd=4)),
+    (1, lambda value: value.update(listener_fd=None)),
+    (0, lambda value: value.update(listener_fd=3)),
+    (1, lambda value: value.update(run_id="d" * 32)),
+    (1, lambda value: value.update(request_sha256="d" * 64)),
+    (1, lambda value: value.update(schema_version=True)),
+    (1, lambda value: value.update(extra=None)),
+    (1, lambda value: value.pop("deadline_ns")),
+    (1, lambda value: value.update(deadline_ns=True)),
+    (1, lambda value: value.update(deadline_ns=1070)),
+    # Inside the old (stop, launch + 5 s] range but not the exact deadline.
+    (1, lambda value: value.update(deadline_ns=2_999)),
+    (1, lambda value: value.update(deadline_ns=1010 + 5_000_000_000)),
+    (1, lambda value: value.update(deadline_ns=1010 + 5_000_000_001)),
+])
+def test_observer_control_closure_rejects_helper_input_outside_fixed_recipe(index, mutate):
+    case = _synthetic_observer_control_closure_case()
+    helper_input = _observer_control_helper_input(case["trials"][index])
+    mutate(helper_input)
+    _rewrite_observer_control_helper_raw(
+        case, index, host_probe.host_protocol.canonical_bytes(helper_input) + b"\n")
+    with pytest.raises(host_policy.HostPolicyError):
+        _validate_synthetic_observer_control_closure(case)
+
+
+def test_observer_control_closure_parses_one_input_line_and_binds_ready_to_its_bytes():
+    import hashlib
+    import json
+
+    case = _synthetic_observer_control_closure_case()
+    helper_input = _observer_control_helper_input(case["trials"][1])
+    canonical = host_probe.host_protocol.canonical_bytes(helper_input) + b"\n"
+
+    def ready(input_raw, fixture_id=case["trials"][1]["fixture_id"]):
+        return host_probe.host_protocol.canonical_bytes({
+            "schema_version": 1, "input_sha256": hashlib.sha256(input_raw).hexdigest(),
+            "fixture_id": fixture_id,
+        }) + b"\n"
+
+    # A6 §1.2 asks for one closed JSON line plus EOF, not canonical bytes:
+    # a spaced, reordered single line with the exact schema and values parses,
+    # and ready echoes the hash of those exact input bytes.
+    spaced = json.dumps(dict(reversed(helper_input.items())),
+                        separators=(" , ", " : ")).encode() + b"  \n"
+    assert spaced != canonical and spaced.count(b"\n") == 1
+    accepted = copy.deepcopy(case)
+    _rewrite_observer_control_helper_raw(accepted, 1, spaced)
+    assert _validate_synthetic_observer_control_closure(accepted) is accepted["evidence"]
+
+    float_deadline = canonical.replace(
+        b'"deadline_ns":3000', b'"deadline_ns":3000.0')
+    assert float_deadline != canonical
+    for input_raw, ready_raw in (
+        (json.dumps(helper_input, indent=1).encode() + b"\n", None),  # multiline
+        (canonical[:-1] + b"\r\n", None),
+        (b"\xef\xbb\xbf" + canonical, None),
+        (json.dumps({**helper_input, "extra": None}).encode() + b"\n", None),
+        (canonical[:-2] + b',"trial":"inet4"}\n', None),  # duplicate key
+        (float_deadline, None),
+        (canonical.replace(b'"schema_version":1', b'"schema_version":true'), None),
+        (canonical[:-1], None),
+        (canonical + b"\n", None),
+        (spaced, ready(canonical)),  # ready must hash the bytes actually read
+        (canonical, ready(b"other")),
+        (canonical, ready(canonical, fixture_id=f"{9:032x}")),
+        (canonical, ready(canonical) + b"x"),
+        (canonical, ready(canonical)[:-1]),
+        (canonical, b" " + ready(canonical)[:-1] + b"\n"),  # ready stays canonical
+    ):
+        broken = copy.deepcopy(case)
+        _rewrite_observer_control_helper_raw(broken, 1, input_raw, ready_raw)
+        with pytest.raises(host_policy.HostPolicyError):
+            _validate_synthetic_observer_control_closure(broken)
+
 
 def test_observer_control_evidence_and_trial_closed_schemas_and_cross_bindings():
     trials = [
@@ -2937,3 +3144,333 @@ def test_unix_acceptconn_error_42_is_preserved_and_fails_closed(tmp_path):
         recorder.finish()
     with pytest.raises(host_policy.HostPolicyError):
         recorder.call("handle", "fstat_handle", lambda: socket_stat)
+
+
+# -- A8 pinned phase-2 graph core ---------------------------------------------
+
+def _graph_hfile(value):
+    import hashlib
+
+    raw = host_probe.canonical_bytes(value) + b"\n"
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _graph_context():
+    from retryloom.replay import host_protocol
+
+    request = host_protocol.validate_request(protocol_fixtures._request(
+        operation="run", host_auth_opt_in=True, auth_names=[host_protocol.AUTH_NAME]))
+    run_id, nonce = "e" * 32, "f" * 64
+    context = {
+        "schema_version": 1, "run_id": run_id, "nonce": nonce,
+        "request": host_protocol.request_wire(request),
+        "request_sha256": host_protocol.request_sha256_for(request, run_id, nonce),
+        "case_id": "case-a", "condition": "CONTROL", "run_number": request.seed + 1,
+        "parent_run_request_sha256": None, "other_run_roots": [],
+    }
+    return context, _graph_hfile(context)[0]
+
+
+def _graph_store(*raws):
+    import hashlib
+
+    unique = {hashlib.sha256(raw).hexdigest(): raw for raw in raws}
+    return host_probe.GraphBytes(tuple(
+        host_probe.StoredBytes(digest, unique[digest]) for digest in sorted(unique)))
+
+
+def _graph_invocation_closure(context, slot, fixture_id="1" * 32):
+    """One ordinary invocation closure built with the real record builders."""
+    from retryloom.replay import host_protocol
+
+    session = {name: context[name] for name in ("run_id", "nonce", "request_sha256")}
+    binding = {**session, "invocation_id": slot.invocation_id}
+    raws = []
+
+    def envelope(payload, version=1):
+        raw, digest = _graph_hfile({"schema_version": version, **binding, "payload": payload})
+        raws.append(raw)
+        return digest
+
+    fixtures = envelope({
+        "phase": "qualification", "mode": "provider", "test_id": slot.test_id,
+        "variant": slot.variant, "repetition": slot.repetition,
+        "fixture_id": fixture_id, "targets": [], "before": []})
+    leader = {"pid": 50, "ppid": 1, "pgid": 50, "started_at": [3, 0]}
+    launch = envelope({"fixture_plan_sha256": fixtures, "leader": leader, "pgid": 50,
+                       "argv_sha256": "2" * 64, "started_at_ns": 10})
+    observer_ready = envelope({"launch_sha256": launch, "sample_count": 1,
+                               "first_sample_ns": 11})
+    input_raw, stdout_raw, stderr_raw = b'{"x":1}\n', b"out", b""
+    raws += [input_raw, stdout_raw, stderr_raw]
+    running = envelope({"launch_sha256": launch,
+                        "input_sha256": host_probe.hashlib.sha256(input_raw).hexdigest(),
+                        "begin_received_at_ns": 12})
+    members = [leader]
+    stop = {
+        "pgid": 50, "stopped_pids": [50], "escaped_pids": [], "surviving_group_pids": [],
+        "pgid_stopped": True, "leader_reaped": True, "failure_code": None,
+        "snapshot_sha256": host_protocol.canonical_sha256([members]),
+        "sweep_complete": True, "evidence_complete": True,
+        "termination_scope": "process_group", "all_descendants_termination_verified": False,
+    }
+    stop_raw, stop_snapshot = host_probe.build_stop_snapshot_evidence(
+        binding=binding, stop=stop,
+        members=[host_protocol._decode_process_identity(item) for item in members])
+    audit = {
+        "entries": [{"ordinal": 0, "role": "probe", "attempted_at_ns": 5,
+                     "result": "spawned", "identity": leader, "argv_sha256": "2" * 64}],
+        "fault_at_ns": None, "sealed_at_ns": 102,
+    }
+    supervisor_raw, supervisor = host_probe.build_supervisor_invocation_evidence(
+        binding=binding, input_raw=input_raw, stdout_raw=stdout_raw, stderr_raw=stderr_raw,
+        stderr_limit=4095, before=[], after=[], process_snapshots=[], launch_audit=audit,
+        socket_records=[], cause=None, trigger_at_ns=None, stop_started_at_ns=100,
+        stop_finished_at_ns=101, drain_finished_at_ns=102, snapshot_auxiliary=[],
+        stop_snapshot_sha256=stop_snapshot, group_ready_sha256=None)
+    raws += [stop_raw, supervisor_raw]
+    stopped = envelope({
+        "launch_sha256": launch, "child_returncode": 0, "stop": stop,
+        "pipe_drain_complete": True,
+        "output_sha256": host_probe.hashlib.sha256(stdout_raw).hexdigest(),
+        "output_bytes": len(stdout_raw),
+        "stderr_sha256": host_probe.hashlib.sha256(stderr_raw).hexdigest(),
+        "stderr_bytes": 0, "stderr_diagnostic": "empty", "evidence_sha256": supervisor,
+    }, version=2)
+    observation_raw, observation = _graph_hfile({
+        "schema_version": 1, "invocation_id": slot.invocation_id, "before": [], "after": [],
+        "samples": [], "process_snapshots": []})
+    raws.append(observation_raw)
+    controller = envelope({"fixture_plan_sha256": fixtures, "launch_sha256": launch,
+                           "stopped_sha256": stopped, "observation_sha256": observation,
+                           "accepted": True, "failure_code": None})
+    cleanup_observation_raw, cleanup_observation = _graph_hfile({
+        "schema_version": 1, "invocation_id": slot.invocation_id, "after": [],
+        "layout_identity_sha256": "3" * 64, "escrow_state": "not_used"})
+    raws.append(cleanup_observation_raw)
+    cleanup = envelope({"controller_sha256": controller,
+                        "cleanup_observation_sha256": cleanup_observation,
+                        "fixture_cleanup_complete": True, "escrow_state": "not_used",
+                        "failure_code": None})
+    s_cleanup_raw, s_cleanup = host_probe.build_supervisor_cleanup_evidence(
+        binding=binding, cleanup_sha256=cleanup, observed_at_ns=200, after=[],
+        socket_records=[], process_snapshot={"observed_at_ns": 150, "members": [],
+                                             "complete": True},
+        layout_identity_sha256="3" * 64, snapshot_auxiliary=[])
+    raws.append(s_cleanup_raw)
+    fields = {
+        "qualification_context_sha256": _graph_hfile(context)[1],
+        "invocation_id": slot.invocation_id, "test_id": slot.test_id,
+        "variant": slot.variant, "repetition": slot.repetition, "scenario_sha256": None,
+        "fixtures_sha256": fixtures, "launch_sha256": launch,
+        "observer_ready_sha256": observer_ready, "running_sha256": running,
+        "stopped_sha256": stopped, "controller_sha256": controller,
+        "cleanup_sha256": cleanup, "supervisor_cleanup_sha256": s_cleanup,
+        "launch_audit": {**audit, "entries": [
+            {**audit["entries"][0], "role": "observer"}]},
+        "supervisor_session": None, "driver": None, "socket_records": [],
+        "observer_samples": [], "snapshot_auxiliary_sha256": [],
+    }
+    invocation_raw, invocation = host_probe.build_qualification_invocation_record(fields)
+    raws.append(invocation_raw)
+    return {"raws": raws, "invocation": invocation, "cleanup": cleanup, "fields": fields,
+            "s_cleanup": s_cleanup}
+
+
+def _graph_walk_slot(context, context_raw, closure, slot):
+    expected = host_probe._issue_graph_expectation("provider", context_raw)
+    walk = host_probe._GraphWalk(_graph_store(context_raw, *closure["raws"]))
+    result = host_probe._verify_invocation_closure(
+        walk, slot, closure["invocation"], closure["cleanup"], expected=expected,
+        aggregate=host_policy.decode_operation_context(context_raw),
+        sessions=({context["run_id"]}, {context["nonce"]}), gated=set())
+    return walk, result
+
+
+def test_a8_graph_expectation_is_issued_with_the_fixed_catalog_only():
+    from dataclasses import replace
+
+    _, context_raw = _graph_context()
+    expected = host_probe._issue_graph_expectation("provider", context_raw)
+    assert expected.catalog == tuple(
+        host_probe.CatalogSlot(*item)
+        for item in host_probe._probe_invocations("qualification", "provider"))
+    for change in ({"issuer": object()}, {"catalog": expected.catalog[:-1]},
+                   {"catalog": expected.catalog[::-1]}, {"mode": "check"},
+                   {"context_raw": context_raw[:-1]}):
+        with pytest.raises(host_policy.HostPolicyError):
+            replace(expected, **change)
+    store = _graph_store(context_raw)
+    graph = host_probe.Phase2GraphInput(expected.context, expected.context, store)
+    for forged in ({"context": expected.context}, None, expected.catalog):
+        with pytest.raises(host_policy.HostPolicyError, match="issued expectation"):
+            host_probe.verify_phase2_graph(graph, expected=forged)
+
+
+def test_a8_phase2_roots_bind_context_session_and_full_catalog():
+    import hashlib
+
+    context, context_raw = _graph_context()
+    expected = host_probe._issue_graph_expectation("provider", context_raw)
+
+    def suite(count, **changes):
+        value = {
+            "schema_version": 2, "run_id": context["run_id"], "nonce": context["nonce"],
+            "request_sha256": context["request_sha256"],
+            "cleanup_sha256": [f"{index + 1:064x}" for index in range(count)],
+            "invocation_evidence_sha256": [f"{index + 500:064x}" for index in range(count)],
+            "fixture_cleanup_complete": True, "protected_entries_restored": True,
+            "final_layout_identity_sha256": "9" * 64, **changes,
+        }
+        return _graph_hfile(value)
+
+    def verify(suite_raw, suite_sha, context_sha=expected.context):
+        graph = host_probe.Phase2GraphInput(
+            context_sha, suite_sha, _graph_store(context_raw, suite_raw))
+        host_probe.verify_phase2_graph(graph, expected=expected)
+
+    raw, sha = suite(1)
+    with pytest.raises(host_policy.HostPolicyError, match="fixed catalog"):
+        verify(raw, sha)
+    with pytest.raises(host_policy.HostPolicyError, match="independent expectation"):
+        verify(raw, sha, context_sha=sha)
+    with pytest.raises(host_policy.HostPolicyError, match="aggregate session"):
+        verify(*suite(len(expected.catalog), nonce="0" * 64))
+    with pytest.raises(host_policy.HostPolicyError, match="aggregate session"):
+        verify(*suite(len(expected.catalog), protected_entries_restored=False))
+    # Full-length index whose first Invocation is absent from the store.
+    with pytest.raises(host_policy.HostPolicyError, match="lacks the target"):
+        verify(*suite(len(expected.catalog)))
+    # Hobj bytes (no LF) are not a resolvable Hfile record.
+    hobj = raw[:-1]
+    with pytest.raises(host_policy.HostPolicyError, match="canonical"):
+        verify(hobj, hashlib.sha256(hobj).hexdigest())
+
+
+def test_a8_graph_walk_rejects_orphans_reinterpretation_and_blob_mismatch():
+    import hashlib
+
+    context, context_raw = _graph_context()
+    walk = host_probe._GraphWalk(_graph_store(context_raw, b"out", b"orphan"))
+    stdout = host_probe.EDGES[[edge.name for edge in host_probe.EDGES].index(
+        "SupervisorInvocationEvidence.stdout")]
+    with pytest.raises(host_policy.HostPolicyError, match="byte count"):
+        walk.blob(stdout, {"sha256": hashlib.sha256(b"out").hexdigest(), "bytes": 2})
+    walk.blob(stdout, {"sha256": hashlib.sha256(b"out").hexdigest(), "bytes": 3})
+    context_sha = hashlib.sha256(context_raw).hexdigest()
+    walk.root(context_sha, "OperationContext", {})
+    with pytest.raises(host_policy.HostPolicyError, match="reinterpreted"):
+        walk.blob(stdout, {"sha256": context_sha, "bytes": len(context_raw)})
+    with pytest.raises(host_policy.HostPolicyError, match="orphan"):
+        walk.finish()
+    assert walk.unreached() == (hashlib.sha256(b"orphan").hexdigest(),)
+
+
+def test_a8_invocation_closure_walks_every_edge_and_rejects_broken_joins():
+    context, context_raw = _graph_context()
+    slot = host_probe._issue_graph_expectation("provider", context_raw).catalog[0]
+    closure = _graph_invocation_closure(context, slot)
+    walk, result = _graph_walk_slot(context, context_raw, closure, slot)
+    assert result == host_probe.ValidatedInvocation(
+        slot, closure["invocation"], closure["cleanup"], closure["s_cleanup"],
+        _graph_hfile(context)[1])
+    assert walk.unreached() == (_graph_hfile(context)[1],)  # context is a root, not an edge
+
+    # Stopped from another launch chain; S-cleanup bound to another cleanup record.
+    other = _graph_invocation_closure(context, slot, fixture_id="2" * 32)
+    for field, match in (("stopped_sha256", "another launch"),
+                         ("supervisor_cleanup_sha256", "another cleanup")):
+        broken = dict(closure)
+        raw, digest = host_probe.build_qualification_invocation_record(
+            {**closure["fields"], field: other["fields"][field]})
+        broken.update(raws=[*closure["raws"], *other["raws"], raw], invocation=digest)
+        with pytest.raises(host_policy.HostPolicyError, match=match):
+            _graph_walk_slot(context, context_raw, broken, slot)
+    # Another slot cannot claim this invocation's closure.
+    with pytest.raises(host_policy.HostPolicyError, match="invocation binding mismatch"):
+        _graph_walk_slot(context, context_raw, closure,
+                         host_probe._issue_graph_expectation("provider", context_raw).catalog[1])
+
+
+def _graph_leaf_closure(context, slot, field, leaf_value):
+    closure = _graph_invocation_closure(context, slot)
+    leaf_raw, leaf = _graph_hfile(leaf_value)
+    raw, digest = host_probe.build_qualification_invocation_record(
+        {**closure["fields"], field: [leaf]})
+    return {**closure, "raws": [*closure["raws"][:-1], raw, leaf_raw], "invocation": digest}
+
+
+def test_a8_invocation_closure_inventories_deferred_leaf_records():
+    context, context_raw = _graph_context()
+    catalog = host_probe._issue_graph_expectation("provider", context_raw).catalog
+    slot = catalog[0]
+    session = {name: context[name] for name in ("run_id", "nonce", "request_sha256")}
+    socket_leaf = {**_synthetic_socket_record(invocation_id=slot.invocation_id), **session}
+    leafy = _graph_leaf_closure(context, slot, "socket_records", socket_leaf)
+    walk, _ = _graph_walk_slot(context, context_raw, leafy, slot)
+    # The uncompiled socket leaf is reached for the inventory, not left as an orphan.
+    assert walk.unreached() == (_graph_hfile(context)[1],)
+    with pytest.raises(host_policy.HostPolicyError, match="lacks the target"):
+        _graph_walk_slot(context, context_raw, {**leafy, "raws": leafy["raws"][:-1]}, slot)
+
+    # A deferred leaf still passes its closed-schema validator in the slot's
+    # session before it is inventoried; only its recipe join stays deferred.
+    for change in ({"nonce": "0" * 64}, {"invocation_id": catalog[1].invocation_id},
+                   {"invocation_id": "observer-control"}, {"extra": None},
+                   {"calls": socket_leaf["calls"][:-1]}):
+        broken = _graph_leaf_closure(context, slot, "socket_records", {**socket_leaf, **change})
+        with pytest.raises(host_policy.HostPolicyError):
+            _graph_walk_slot(context, context_raw, broken, slot)
+
+    # Join-requiring leaf types run their join-free closed schema.
+    directory = {
+        "schema_version": 1, "contract_id": "qualification_directory_entries_v1",
+        **session, "invocation_id": slot.invocation_id, "target_id": "workspace",
+        "observer": "controller", "moment": "before", "position": "node",
+        "metadata_sha256": "4" * 64, "entries_b64": ["YQ==", "Yg=="],
+    }
+    walk, _ = _graph_walk_slot(context, context_raw, _graph_leaf_closure(
+        context, slot, "snapshot_auxiliary_sha256", directory), slot)
+    assert walk.unreached() == (_graph_hfile(context)[1],)
+    for change in ({"entries_b64": ["Yg==", "YQ=="]}, {"position": "other"},
+                   {"run_id": "0" * 32}, {"metadata_sha256": None}):
+        broken = _graph_leaf_closure(
+            context, slot, "snapshot_auxiliary_sha256", {**directory, **change})
+        with pytest.raises(host_policy.HostPolicyError):
+            _graph_walk_slot(context, context_raw, broken, slot)
+
+
+def test_a8_phase2_graph_rejects_orphan_store_entries_before_unsupported(monkeypatch):
+    import hashlib
+
+    context, context_raw = _graph_context()
+    expected = host_probe._issue_graph_expectation("provider", context_raw)
+    invocations = [f"invocation {index}".encode() for index in range(len(expected.catalog))]
+    cleanups = [f"cleanup {index}".encode() for index in range(len(expected.catalog))]
+    suite_raw, suite_sha = _graph_hfile({
+        "schema_version": 2, "run_id": context["run_id"], "nonce": context["nonce"],
+        "request_sha256": context["request_sha256"],
+        "cleanup_sha256": [hashlib.sha256(raw).hexdigest() for raw in cleanups],
+        "invocation_evidence_sha256": [
+            hashlib.sha256(raw).hexdigest() for raw in invocations],
+        "fixture_cleanup_complete": True, "protected_entries_restored": True,
+        "final_layout_identity_sha256": "9" * 64,
+    })
+
+    def reach_slot(walk, slot, ref, cleanup_ref, **_):
+        # Stand-in for a per-slot closure that reaches exactly its two records.
+        walk._bytes(ref, "invocation")
+        walk._bytes(cleanup_ref, "cleanup")
+
+    monkeypatch.setattr(host_probe, "_verify_invocation_closure", reach_slot)
+
+    def verify(*extra):
+        graph = host_probe.Phase2GraphInput(expected.context, suite_sha, _graph_store(
+            context_raw, suite_raw, *invocations, *cleanups, *extra))
+        host_probe.verify_phase2_graph(graph, expected=expected)
+
+    with pytest.raises(host_probe.ProtocolError) as unsupported:
+        verify()
+    assert unsupported.value.code == "contract_unsupported"
+    with pytest.raises(host_policy.HostPolicyError, match="orphan"):
+        verify(b"orphan")

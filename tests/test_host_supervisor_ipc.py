@@ -21,12 +21,13 @@ from retryloom.replay import host_boundary, host_policy, host_protocol, host_sup
 def test_group_v1_supervisor_requires_parent_child_grandchild():
     identities = {
         100: host_supervisor.ProcessIdentity(100, 10, 100, (1, 0)),
-        101: host_supervisor.ProcessIdentity(101, 100, 100, (2, 0)),
-        102: host_supervisor.ProcessIdentity(102, 101, 100, (3, 0)),
+        101: host_supervisor.ProcessIdentity(101, 100, 100, (1, 0)),
+        102: host_supervisor.ProcessIdentity(102, 101, 100, (1, 0)),
     }
     assert host_supervisor._has_fixed_group_chain(identities, 100)
     identities[102] = host_supervisor.ProcessIdentity(102, 100, 100, (3, 0))
     assert not host_supervisor._has_fixed_group_chain(identities, 100)
+
 
 @pytest.fixture
 def registry_deployment():
@@ -1072,6 +1073,72 @@ def test_nonzero_registered_check_is_a_completed_check_failure(monkeypatch):
     assert result.status == "completed"
     assert result.reason_code == "check_failed"
     assert result.child_returncode == 3
+
+@pytest.mark.parametrize("invocation", [None, ("00000001", "fault", "variant", 0)])
+def test_qualification_caller_blocks_before_probe_spawn_without_graph(
+        tmp_path, monkeypatch, invocation):
+    run_id, nonce, request_sha = "a" * 32, "b" * 64, "c" * 64
+    request_wire = {"operation": "check"}
+    request = object()
+    context = {"run_id": run_id, "nonce": nonce, "request_sha256": request_sha,
+               "request": request_wire}
+    frames = iter([
+        SimpleNamespace(event="hello", run_id=run_id, nonce=nonce),
+        SimpleNamespace(event="prepare", parsed=request,
+                        payload={"request_sha256": request_sha}),
+    ])
+    sent = []
+
+    class Session:
+        _run_id, _nonce = run_id, nonce
+
+        def __init__(self, _role):
+            pass
+
+        def receive(self, frame):
+            return frame
+
+        def send(self, frame):
+            sent.append(frame)
+            return b"frame\n"
+
+    class Reader:
+        def __init__(self, *_args):
+            pass
+
+        def read(self, *_args):
+            return next(frames)
+
+    def forbidden_spawn(*_args, **_kwargs):
+        pytest.fail("qualification spawned a probe without an evidence graph")
+
+    monkeypatch.setattr(host_protocol, "ProtocolSession", Session)
+    monkeypatch.setattr(host_supervisor, "_DeadlineFrameReader", Reader)
+    monkeypatch.setattr(host_policy, "decode_operation_context",
+                        lambda _raw: {"request": request_wire})
+    monkeypatch.setattr(host_protocol, "request_wire", lambda _request: request_wire)
+    monkeypatch.setattr(host_supervisor, "_qualification_session_invocation",
+                        lambda *_args: (context, request, invocation))
+    monkeypatch.setattr(host_supervisor, "_verify_layout_identities", lambda _request: True)
+    monkeypatch.setattr(host_supervisor, "_open_qualification_probe_directory",
+                        lambda: os.open(tmp_path, os.O_RDONLY))
+    monkeypatch.setattr(host_supervisor, "_run_probe_invocation", forbidden_spawn)
+    monkeypatch.setattr(host_supervisor.subprocess, "Popen", forbidden_spawn)
+    probe = SimpleNamespace(_probe_invocations=lambda *_args: (
+        ("00000002", "external_read", "default", 0),))
+
+    result = host_supervisor._serve_qualification_stdio(
+        {"suite_deadline_ns": time.monotonic_ns() + 1_000_000_000},
+        b"context", b"context", object(), host_protocol, host_policy, probe,
+        io.BytesIO(), io.BytesIO())
+
+    assert result == 0
+    assert [frame["event"] for frame in sent] == ["hello", "blocked"]
+    assert sent[-1]["payload"] == {
+        "request_sha256": request_sha, "phase": "prepare",
+        "reason_code": "contract_unsupported",
+    }
+
 
 def test_execute_command_validation_failure_emits_unlaunched_terminal(monkeypatch):
     run_id, nonce, request_sha = "a" * 32, "b" * 64, "c" * 64

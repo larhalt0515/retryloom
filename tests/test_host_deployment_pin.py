@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+from retryloom.replay import host_policy
 
 from retryloom.replay.host_policy import (
     HostApprovalRecord,
@@ -32,16 +33,22 @@ def test_unadopted_production_locator_fails_before_filesystem_access():
         Path("/missing/work"), False,
     )
     with pytest.raises(HostPolicyError, match="production deployment adoption"):
-        verify_host_deployment(locator)
+        verify_host_deployment(locator, expected_by_mode=None)
 
 
-def test_synthetic_locator_fails_closed_when_artifacts_are_absent(tmp_path):
+def test_synthetic_locator_missing_expectation_fails_before_artifact_reads(
+        tmp_path, monkeypatch):
     locator = HostDeploymentLocator(
         tmp_path / "control/approvals/fixture.json",
         tmp_path / "trust", tmp_path / "work", True,
     )
-    with pytest.raises(HostPolicyError):
-        verify_host_deployment(locator)
+    monkeypatch.setattr(
+        host_policy, "_safe_read_absolute",
+        lambda *_args, **_kwargs: pytest.fail("read before independent expectation"),
+    )
+    with pytest.raises(
+            HostPolicyError, match="qualification independent expectation issuer"):
+        verify_host_deployment(locator, expected_by_mode=None)
 
 
 def test_safe_reader_checks_hash_and_retains_bounded_bytes(tmp_path):

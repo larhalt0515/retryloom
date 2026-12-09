@@ -51,8 +51,10 @@ def _synthetic_detail(invocation, context, context_sha256, evidence):
         "child": None, "driver": None, "qualification_scenario_sha256": None,
         "controller_before": None, "controller_after": None,
         "supervisor_before": None, "supervisor_after": None,
-        "auxiliary_sha256": [hashlib.sha256(
-            f"untraversed-invocation-{invocation_id}".encode()).hexdigest()],
+        "auxiliary_sha256": [
+            hashlib.sha256(f"untraversed-{kind}-{invocation_id}".encode()).hexdigest()
+            for kind in ("invocation", "controller", "cleanup")
+        ],
     }
     if test_id not in host_probe.QUALIFICATION_FAULT_TESTS:
         detail["child"] = {
@@ -554,78 +556,136 @@ def test_completion_and_suite_cleanup_reject_old_or_inconsistent_records():
         policy._validate_qualification_suite_cleanup(cleanup)
 
 
-def _install_synthetic_qualification_reads(monkeypatch, docs):
-    artifacts = {}
+def _export_store(docs):
+    """The synthetic export evidence store: every root and fixture record by Hfile."""
     evidence = {}
     for fixture in docs["qualification_fixtures"].values():
-        row = fixture["review_row"]
-        artifacts[row["context"]["path"]] = fixture["context_raw"]
-        artifacts[row["receipt"]["path"]] = fixture["receipt_raw"]
-        artifacts[row["completion"]["path"]] = fixture["completion_raw"]
-        for ref, raw in zip(row["observations"], fixture["observation_raws"]):
-            artifacts[ref["path"]] = raw
+        for raw in (fixture["context_raw"], fixture["receipt_raw"],
+                    fixture["completion_raw"], *fixture["observation_raws"]):
+            evidence[hashlib.sha256(raw).hexdigest()] = raw
         evidence.update(fixture["evidence"])
-
-    def raw_for(reference, limit):
-        raw = artifacts[reference["path"]]
-        if (len(raw) > limit or len(raw) != reference["bytes"] or
-                hashlib.sha256(raw).hexdigest() != reference["sha256"]):
-            raise HostPolicyError("synthetic artifact reference mismatch")
-        return raw
-
-    monkeypatch.setattr(
-        policy, "_read_ref",
-        lambda reference, _label, limit, **_kwargs: (
-            raw_for(reference, limit), reference["sha256"]))
-    monkeypatch.setattr(
-        policy, "_read_json_ref",
-        lambda reference, _label, limit: (
-            raw_for(reference, limit), policy._decode_json(raw_for(reference, limit), limit)))
-    monkeypatch.setattr(
-        policy, "_read_evidence",
-        lambda _work_root, digest: evidence[digest])
+    return evidence
 
 
-def test_synthetic_completion_closure_keeps_adoption_blocked(monkeypatch, tmp_path):
-    docs = _schemas()
-    _install_synthetic_qualification_reads(monkeypatch, docs)
-    blockers = []
+def _install_export_reads(monkeypatch, docs):
+    """Serve only the export store; any historical artifact path read fails."""
+    evidence = _export_store(docs)
+    reads = []
+
+    def read_evidence(_work_root, digest):
+        reads.append(digest)
+        if digest not in evidence:
+            raise HostPolicyError("evidence unavailable")
+        return evidence[digest]
+
+    def historical_path(*_args, **_kwargs):
+        pytest.fail("export verification opened a historical artifact path")
+
+    monkeypatch.setattr(policy, "_read_evidence", read_evidence)
+    monkeypatch.setattr(policy, "_read_ref", historical_path)
+    monkeypatch.setattr(policy, "_read_json_ref", historical_path)
+    return reads
+
+
+def _issued_expectations(docs):
+    return {mode: host_probe._issue_graph_expectation(mode, fixture["context_raw"])
+            for mode, fixture in docs["qualification_fixtures"].items()}
+
+
+def _verify_export(docs, tmp_path, expected_by_mode):
     policy._verify_qualification(
-        docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path, blockers)
-    assert blockers == [
-        "qualification_context_not_independently_bound",
-        "qualification_evidence_closure_unsupported",
-        "qualification_context_not_independently_bound",
-        "qualification_evidence_closure_unsupported",
-    ]
+        docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path,
+        expected_by_mode=expected_by_mode)
 
 
-@pytest.mark.parametrize("untyped, message", [
-    ("observer_control", "invalid evidence record encoding"),
-    ("detail", "invalid evidence record encoding"),
-    ("ordinal", "detail does not match its test"),
-])
-def test_synthetic_completion_rejects_untyped_evidence_bytes(
-        monkeypatch, tmp_path, untyped, message):
-    docs = _schemas(untyped)
-    _install_synthetic_qualification_reads(monkeypatch, docs)
-    blockers = []
-    with pytest.raises(HostPolicyError, match=message):
-        policy._verify_qualification(
-            docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path, blockers)
-    assert "qualification_evidence_closure_unsupported" not in blockers
-
-
-def test_synthetic_completion_must_bind_review_receipt(monkeypatch, tmp_path):
+def test_a8_v02_export_caller_without_independent_expectation_fails_closed_before_reads(
+        monkeypatch, tmp_path):
     docs = _schemas()
+    reads = _install_export_reads(monkeypatch, docs)
+    with pytest.raises(host_protocol.ProtocolError) as unsupported:
+        _verify_export(docs, tmp_path, None)
+    assert unsupported.value.code == "contract_unsupported"
+    assert unsupported.value.private_reason == (
+        "qualification_export_expectation_issuer_unregistered")
+    # An expectation issued from another context is not this row's expectation.
+    expected = _issued_expectations(docs)
+    swapped = {"provider": host_probe._issue_graph_expectation(
+        "provider", docs["qualification_fixtures"]["check"]["context_raw"]),
+        "check": expected["check"]}
+    with pytest.raises(HostPolicyError, match="differs from the independent expectation"):
+        _verify_export(docs, tmp_path, swapped)
+    assert reads == []
+
+
+def test_a8_v01_export_caller_rejects_incomplete_graph(monkeypatch, tmp_path):
+    docs = _schemas()
+    reads = _install_export_reads(monkeypatch, docs)
+    called = []
+    monkeypatch.setattr(host_probe, "verify_phase4_graph",
+                        lambda *args, **kwargs: called.append(args))
+    # The synthetic Completion closure names trials and invocations that the
+    # export store lacks: the caller rejects instead of verifying a subset.
+    with pytest.raises(HostPolicyError, match="evidence unavailable"):
+        _verify_export(docs, tmp_path, _issued_expectations(docs))
     fixture = docs["qualification_fixtures"]["provider"]
-    completion = copy.deepcopy(fixture["completion"])
-    completion["receipt"]["sha256"] = "0" * 64
-    fixture["completion"] = completion
-    fixture["completion_raw"] = _canonical_json(completion)
-    fixture["review_row"]["completion"] = _artifact(
-        "provider-completion", fixture["completion_raw"])
-    _install_synthetic_qualification_reads(monkeypatch, docs)
-    with pytest.raises(HostPolicyError, match="completion receipt binding mismatch"):
-        policy._verify_qualification(
-            docs["review"], DIGEST, DIGEST, DIGEST, docs["monotonic"], tmp_path, [])
+    assert reads[0] == fixture["review_row"]["context"]["sha256"]
+    assert reads[-1] not in _export_store(docs)
+    assert called == []
+
+
+@pytest.mark.parametrize("untyped", ["observer_control", "detail"])
+def test_a8_export_caller_rejects_untyped_evidence_bytes(monkeypatch, tmp_path, untyped):
+    docs = _schemas(untyped)
+    _install_export_reads(monkeypatch, docs)
+    with pytest.raises(HostPolicyError, match="invalid evidence record encoding"):
+        _verify_export(docs, tmp_path, _issued_expectations(docs))
+
+
+def _phase4_graph(docs, mode="provider", **roots):
+    row = docs["qualification_fixtures"][mode]["review_row"]
+    evidence = _export_store(docs)
+    values = {
+        "context": row["context"]["sha256"], "receipt": row["receipt"]["sha256"],
+        "completion": row["completion"]["sha256"],
+        "review_bundles": tuple(ref["sha256"] for ref in row["observations"]), **roots,
+    }
+    return host_probe.Phase4GraphInput(**values, store=host_probe.GraphBytes(tuple(
+        host_probe.StoredBytes(key, evidence[key]) for key in sorted(evidence))))
+
+
+def test_a8_phase4_verifier_rejects_incomplete_or_rebound_graph():
+    docs = _schemas()
+    expected = _issued_expectations(docs)
+    with pytest.raises(HostPolicyError, match="issued expectation"):
+        host_probe.verify_phase4_graph(_phase4_graph(docs), expected=None)
+    with pytest.raises(HostPolicyError, match="independent expectation"):
+        host_probe.verify_phase4_graph(_phase4_graph(docs), expected=expected["check"])
+    # Roots bind, but the observer-control trials are absent from the store.
+    with pytest.raises(HostPolicyError, match="lacks the target"):
+        host_probe.verify_phase4_graph(_phase4_graph(docs), expected=expected["provider"])
+
+    fixture = docs["qualification_fixtures"]["provider"]
+    for change, match in (
+            ({"receipt": {"sha256": "0" * 64, "bytes": 1}}, "review receipt"),
+            ({"qualification_context_sha256": "0" * 64}, "another context"),
+            ({"completed_invocation_ids": fixture["completion"][
+                "completed_invocation_ids"][:-1]}, "fixed catalog")):
+        completion_raw = _canonical_json({**fixture["completion"], **change})
+        fixture["evidence"][hashlib.sha256(completion_raw).hexdigest()] = completion_raw
+        graph = _phase4_graph(docs, completion=hashlib.sha256(completion_raw).hexdigest())
+        with pytest.raises(HostPolicyError, match=match):
+            host_probe.verify_phase4_graph(graph, expected=expected["provider"])
+
+
+def test_deferred_edges_require_and_call_explicit_handlers():
+    cleanup = {"cleanup_sha256": ["1" * 64],
+               "invocation_evidence_sha256": ["2" * 64]}
+    seen = []
+    handlers = {
+        "QualificationSuiteCleanup.cleanup_sha256": lambda refs: seen.append(refs),
+        "QualificationSuiteCleanup.invocation_evidence_sha256": lambda refs: seen.append(refs),
+    }
+    with pytest.raises(HostPolicyError, match="unconsumed evidence edge"):
+        host_probe.consume("QualificationSuiteCleanup", cleanup, {})
+    host_probe.consume("QualificationSuiteCleanup", cleanup, handlers)
+    assert seen == [("1" * 64,), ("2" * 64,)]

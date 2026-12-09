@@ -249,3 +249,27 @@ def test_caller_paths_and_hashes_cannot_register_a_trusted_launch(
         load_trusted_host_launch_config()
 
 
+def test_qualification_requires_independent_expectations_and_rejects_forgery(
+        monkeypatch, tmp_path):
+    from retryloom.replay import host_protocol
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("qualification verifier read evidence without an expectation")
+
+    monkeypatch.setattr(host_policy, "_read_evidence", forbidden)
+    args = ({"qualification": []}, "0" * 64, "0" * 64, "0" * 64, {}, tmp_path)
+    with pytest.raises(TypeError, match="expected_by_mode"):
+        host_policy._verify_qualification(*args)
+    # Missing independent expectation never silently validates the review rows.
+    with pytest.raises(host_protocol.ProtocolError) as unsupported:
+        host_policy._verify_qualification(*args, expected_by_mode=None)
+    assert unsupported.value.code == "contract_unsupported"
+    for forged in ({"provider": {}, "check": {}}, {}, ["provider", "check"]):
+        with pytest.raises(HostPolicyError, match="invalid qualification expectation"):
+            host_policy._verify_qualification(*args, expected_by_mode=forged)
+
+
+def test_deployment_verifier_requires_explicit_expectation_input():
+    with pytest.raises(TypeError, match="expected_by_mode"):
+        host_policy.verify_host_deployment(None)
+
