@@ -12,20 +12,12 @@ import json
 import os
 import stat
 import struct
-import sys
 import types
 import unicodedata
 
 import pytest
 
 from retryloom.replay import u5_research as u5
-
-
-pytestmark = pytest.mark.skipif(
-    sys.platform != "darwin",
-    reason="u5_research binds Darwin libSystem and reads st_flags",
-)
-
 
 def fake_acl_bytes(entries, flags):
     return struct.pack("<I", flags) + b"".join(
