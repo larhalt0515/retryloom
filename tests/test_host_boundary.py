@@ -986,6 +986,83 @@ def test_probe_detail_store_binds_canonical_hfile_content(tmp_path):
     finally:
         os.close(probe_fd)
 
+def test_probe_detail_read_preserves_native_errno(tmp_path, monkeypatch):
+    import os
+
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir(mode=0o700)
+    probe_dir.chmod(0o700)
+    probe_fd = os.open(probe_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        digest, _ = host_boundary._publish_probe_detail(
+            probe_fd, {"schema_version": 1, "value": "detail"})
+        original_open = os.open
+
+        def protocol_not_available(path, flags, *args, **kwargs):
+            if path == digest:
+                raise OSError(42, "Protocol not available")
+            return original_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(host_boundary.os, "open", protocol_not_available)
+        with pytest.raises(host_protocol.ProtocolError) as error:
+            host_boundary._read_probe_detail(probe_fd, digest)
+        assert error.value.code == "probe_failed"
+        assert error.value.native_errno == 42
+    finally:
+        os.close(probe_fd)
+
+def test_probe_raw_reader_rejects_path_replacement_after_read(tmp_path, monkeypatch):
+    import os
+
+    raw = b"exact raw evidence"
+    digest = hashlib.sha256(raw).hexdigest()
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(mode=0o700)
+    raw_dir.chmod(0o700)
+    path = raw_dir / digest
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    raw_fd = os.open(raw_dir, os.O_RDONLY | os.O_DIRECTORY)
+    original_read = os.read
+    replaced = False
+
+    def replace_path_after_read(fd, size):
+        nonlocal replaced
+        data = original_read(fd, size)
+        if not replaced:
+            replaced = True
+            path.rename(raw_dir / "displaced")
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        return data
+
+    monkeypatch.setattr(host_supervisor.os, "read", replace_path_after_read)
+    try:
+        with pytest.raises(ValueError, match="raw evidence changed"):
+            host_supervisor._read_probe_raw(raw_fd, digest, len(raw))
+    finally:
+        os.close(raw_fd)
+    assert replaced
+
+
+def test_probe_raw_reader_accumulates_short_reads(tmp_path, monkeypatch):
+    import os
+
+    raw = b"raw evidence returned in chunks"
+    digest = hashlib.sha256(raw).hexdigest()
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(mode=0o700)
+    raw_dir.chmod(0o700)
+    (raw_dir / digest).write_bytes(raw)
+    (raw_dir / digest).chmod(0o600)
+    raw_fd = os.open(raw_dir, os.O_RDONLY | os.O_DIRECTORY)
+    original_read = os.read
+    monkeypatch.setattr(host_supervisor.os, "read",
+                        lambda fd, size: original_read(fd, min(size, 3)))
+    try:
+        assert host_supervisor._read_probe_raw(raw_fd, digest, len(raw)) == raw
+    finally:
+        os.close(raw_fd)
 
 def test_controller_record_rejects_non_boolean_acceptance():
     payload = {
@@ -994,7 +1071,7 @@ def test_controller_record_rejects_non_boolean_acceptance():
         "accepted": 1, "failure_code": None,
     }
     with pytest.raises(host_protocol.ProtocolError) as error:
-        host_boundary._validate_probe_payload("controller", payload)
+        host_probe._validate_probe_payload("controller", payload)
     assert error.value.code == "probe_failed"
 
 
@@ -1166,9 +1243,9 @@ def test_controller_prepare_suite_publishes_cleanup_after_snapshot(monkeypatch, 
     monkeypatch.setattr(host_boundary, "_fixed_probe_child_argv",
                         lambda *_args, **_kwargs: ())
     monkeypatch.setattr(host_boundary, "_validate_probe_launch", lambda *_args, **_kw: None)
-    monkeypatch.setattr(host_boundary, "_validate_probe_payload",
+    monkeypatch.setattr(host_probe, "_validate_probe_payload",
                         lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(host_boundary, "_probe_record_payload",
+    monkeypatch.setattr(host_probe, "_probe_record_payload",
                         lambda value, **_kwargs: value["payload"])
     monkeypatch.setattr(host_boundary, "_read_probe_output", lambda *_args: output)
     monkeypatch.setattr(host_boundary, "_controller_verify_probe_after",

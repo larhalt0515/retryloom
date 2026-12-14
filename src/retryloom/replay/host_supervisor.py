@@ -24,6 +24,7 @@ import sys
 import time
 from pathlib import Path
 from types import MappingProxyType, ModuleType
+from typing import NoReturn
 
 
 _PROC_PIDTBSDINFO = 3
@@ -447,13 +448,30 @@ def _read_probe_raw(raw_fd: int, digest: str, limit: int) -> bytes:
     try:
         fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
                      dir_fd=raw_fd)
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
-                info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or
-                info.st_size > limit):
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or
+                before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600 or
+                before.st_size > limit):
             raise ValueError("invalid raw evidence file")
-        raw = os.read(fd, info.st_size + 1)
-        if len(raw) != info.st_size or hashlib.sha256(raw).hexdigest() != digest:
+        chunks = []
+        remaining = before.st_size
+        while remaining:
+            chunk = os.read(fd, min(remaining, 65_536))
+            if not chunk:
+                raise ValueError("raw evidence changed")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(fd)
+        path_info = os.stat(digest, dir_fd=raw_fd, follow_symlinks=False)
+
+        def identity(item):
+            return (item.st_dev, item.st_ino, item.st_size,
+                    item.st_mtime_ns, item.st_ctime_ns)
+
+        if (len(raw) != before.st_size or identity(before) != identity(after) or
+                identity(after) != identity(path_info) or
+                hashlib.sha256(raw).hexdigest() != digest):
             raise ValueError("raw evidence changed")
         return raw
     except OSError:
@@ -1904,10 +1922,8 @@ def _validate_suite_cleanup(value: dict, context: dict, request, cleanup_hashes:
 
 
 
-def _wait_probe_record(
-    probe_fd: int, name: str, expected_sha256: str | None, deadline_ns: int,
-    poll_controller=None,
-):
+def _wait_probe_ready(probe_fd: int, name: str, deadline_ns: int, poll_controller=None) -> None:
+    """Wait for the writer's existing `<name>.ready` marker; reads nothing."""
     if (type(deadline_ns) is not int or deadline_ns <= 0 or
             not _probe_record_name(name)):
         raise ValueError("invalid probe record wait")
@@ -1916,15 +1932,22 @@ def _wait_probe_record(
             poll_controller()
         try:
             os.stat(name + ".ready", dir_fd=probe_fd, follow_symlinks=False)
-            break
+            return
         except FileNotFoundError:
             remaining = deadline_ns - time.monotonic_ns()
             if remaining <= 0:
                 raise TimeoutError("probe record deadline expired") from None
-
-
             time.sleep(min(0.01, remaining / 1_000_000_000))
+
+
+def _wait_probe_record(
+    probe_fd: int, name: str, expected_sha256: str | None, deadline_ns: int,
+    poll_controller=None,
+):
+    _wait_probe_ready(probe_fd, name, deadline_ns, poll_controller)
     return read_probe_record(probe_fd, name, expected_sha256)
+
+
 class _ControllerCancelled(Exception):
     pass
 
@@ -2687,8 +2710,15 @@ def _load_pinned_runtime(trust_root: str, layout_mode: str, manifest_sha256: str
     return sources, replay_root, protocol, policy
 
 
-def _load_standalone_registry(bootstrap):
-    """Load only component bytes pinned by the private approval and manifest."""
+def _load_standalone_registry(bootstrap) -> NoReturn:
+    """Check the private approval binding, then refuse: no S-side deployment issuer.
+
+    A VerifiedDeployment is only issued through the C export verifier, which
+    reads ReviewEvidence and needs the independent phase-4 expectation (A8
+    §2.2.1). S must not call that verifier (A8 §6.1) nor infer expected values
+    from ReviewEvidence, so standalone startup stops here, before any
+    ReviewEvidence read or pinned component execution.
+    """
     approval_path = bootstrap["approval_path"]
     approval_raw = _read_source_file(
         approval_path, bootstrap["approval_sha256"], 65_536,
@@ -2708,28 +2738,9 @@ def _load_standalone_registry(bootstrap):
             type(approval["trust_root"]) is not str or
             approval["layout_mode"] not in ("source", "wheel")):
         raise ValueError("invalid fixed approval paths")
-    sources, replay_root, protocol, policy = _load_pinned_runtime(
-        approval["trust_root"], approval["layout_mode"],
-        approval["supervisor_manifest_sha256"],
-    )
-    approval_record = policy.HostApprovalRecord.parse(approval_raw)
-    locator = policy.HostDeploymentLocator(
-        Path(approval_path), Path(approval_record.trust_root), Path(work_root), True,
-    )
-    deployment = policy.verify_host_deployment(locator)
-    if (deployment.deployment_sha256 != bootstrap["deployment_sha256"] or
-            deployment.approval_sha256 != bootstrap["approval_sha256"] or
-            dict(deployment.component_bytes) != {
-                "supervisor": sources["supervisor"], "policy": sources["policy"],
-                "protocol": sources["protocol"], "probe": sources["probe"],
-                "sandbox_template": sources["sandbox_template"],
-            }):
-        raise ValueError("verified deployment differs from pinned registry")
-    probe = _exec_pinned_module(
-        "retryloom.replay.host_probe", sources["probe"],
-        replay_root + "/host_probe.py",
-    )
-    return deployment, protocol, policy, probe
+    raise ValueError("standalone supervisor has no independent deployment issuer")
+
+
 def _fixed_execution_command(deployment, request, protocol):
     execution = deployment.deployment["execution"]
     state = request.layout.state_root
@@ -3356,7 +3367,7 @@ def _recover_escaped(identities, deadline_ns: int) -> bool:
 def _has_fixed_group_chain(identities: dict[int, ProcessIdentity],
                            pgid: int) -> bool:
     group = [item for item in identities.values() if item.pgid == pgid]
-    if len(group) != 3:
+    if len(group) != 3 or len({item.pid for item in group}) != 3:
         return False
     by_pid = {item.pid: item for item in group}
     leader = by_pid.get(pgid)
@@ -3366,15 +3377,14 @@ def _has_fixed_group_chain(identities: dict[int, ProcessIdentity],
     if len(children) != 1:
         return False
     grandchild = [item for item in group if item.ppid == children[0].pid]
-    return len(grandchild) == 1 and len({
-        item.started_at for item in group
-    }) == 3
+    return len(grandchild) == 1
+
 
 
 def _run_qualification_fault(
     probe_fd: int, context: dict, request, candidate, probe, protocol,
     invocation: tuple, suite_deadline_ns: int, poll_controller, poll_trigger,
-    emit_blocked,
+    emit_blocked, audit_ledger,
 ) -> str:
     """S side of one fault scenario (A2 §6.2) on the shared supervision path.
 
@@ -3383,6 +3393,13 @@ def _run_qualification_fault(
     limiter or an escaped PGID member. The P group is then stopped with
     stop_process_group, drained for at most 2 s, and the cause is reported as
     blocked. C evaluates the DriverObservation from its own observations.
+
+    A6 §4.4 evidence: the one P spawn attempt is audited before Popen, the fault
+    latch is the observed trigger time, the audit is sealed after the drain and
+    before stopped v2, which references SupervisorInvocationEvidence v2 and its
+    StopSnapshotEvidence. After C cleanup, SupervisorCleanupEvidence v2 is
+    published before the cleanup marker is consumed. Stop, reap, escape
+    recovery and drain share one trigger + 2 s budget, never extended.
     """
     invocation_id, test_id, variant, repetition = invocation
     mode = "check" if request.operation == "check" else "provider"
@@ -3408,11 +3425,33 @@ def _run_qualification_fault(
     stderr_limit = channel_limit if variant == "stderr_limit" else 4096
     started_ns = time.monotonic_ns()
     deadline_ns = _probe_deadline_ns("qualification", started_ns, suite_deadline_ns, protocol)
-    process = subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd=request.layout.repository, env=env, shell=False, close_fds=True,
-        pass_fds=(), start_new_session=True, umask=0o077, text=False, bufsize=0,
-    )
+    audit = audit_ledger.open(invocation_id)
+    attempt = audit.attempt(argv_sha256)
+    try:
+        process = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=request.layout.repository, env=env, shell=False, close_fds=True,
+            pass_fds=(), start_new_session=True, umask=0o077, text=False, bufsize=0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        audit.spawn_failed(attempt)
+        raise
+    process_snapshots = []
+    group_ready_sha = None
+    stop_deadline_ns = trigger_at_ns = None
+
+    def wire_snapshot(members, observed_at_ns: int) -> dict:
+        return {"observed_at_ns": observed_at_ns, "members": [{
+            "pid": item.pid, "ppid": item.ppid, "pgid": item.pgid,
+            "started_at": list(item.started_at),
+        } for item in sorted(members, key=lambda item: item.pid)], "complete": True}
+
+    def latch_trigger() -> None:
+        nonlocal stop_deadline_ns, trigger_at_ns
+        trigger_at_ns = time.monotonic_ns()
+        audit.latch_fault(trigger_at_ns)
+        stop_deadline_ns = probe.stop_drain_deadline_ns(trigger_at_ns, suite_deadline_ns)
+
     identities = {}
     group_ready_identities = None
 
@@ -3439,11 +3478,14 @@ def _run_qualification_fault(
         return None
 
     try:
-        for item in snapshot_process_tree(process.pid):
+        launch_members = snapshot_process_tree(process.pid)
+        process_snapshots.append(wire_snapshot(launch_members, time.monotonic_ns()))
+        for item in launch_members:
             identities[item.pid] = item
         leader = identities.get(process.pid)
         if leader is None or leader.pgid != process.pid:
             raise ValueError("probe process identity unavailable")
+        audit.spawned(attempt, leader)
         launch_sha = _write_probe_record(probe_fd, f"{invocation_id}.launch.json", {
             "schema_version": 1, **binding, "payload": {
                 "fixture_plan_sha256": hashlib.sha256(fixture_raw).hexdigest(),
@@ -3475,6 +3517,9 @@ def _run_qualification_fault(
             "state_root": request.layout.state_root, "targets": [],
         }) + b"\n"
         input_sha256 = hashlib.sha256(input_raw).hexdigest()
+        _write_probe_blob(probe_fd, f"{invocation_id}.input.bin", input_raw,
+                          probe.QUALIFICATION_INPUT_LIMIT)
+        _write_probe_raw(probe_fd, input_raw, probe.QUALIFICATION_INPUT_LIMIT)
         os.set_blocking(process.stdin.fileno(), False)
         pending = memoryview(input_raw)
         while pending:
@@ -3489,11 +3534,10 @@ def _run_qualification_fault(
         os.set_blocking(process.stdout.fileno(), False)
         os.set_blocking(process.stderr.fileno(), False)
         running_at = fixture_deadline = cause = None
-        stop_deadline_ns = None
+        current_snapshot = poll_observed_at_ns = None
         while cause is None:
             if time.monotonic_ns() >= deadline_ns:
                 cause = "probe_failed"
-                stop_deadline_ns = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
                 break
             cause = read_pipes(True)
             if running_at is None and b"\n" in stdout_data:
@@ -3521,7 +3565,9 @@ def _run_qualification_fault(
                     group_map = {item.pid: item for item in group_snapshot}
                     identities.update(group_map)
                     group_ready_identities = group_snapshot
-                    _write_probe_record(probe_fd, f"{invocation_id}.group-ready.json", {
+                    process_snapshots.append(wire_snapshot(group_snapshot, observed_at_ns))
+                    group_ready_sha = _write_probe_record(
+                        probe_fd, f"{invocation_id}.group-ready.json", {
                         "schema_version": 1,
                         "contract_id": "candidate_c_pgid_group_v1",
                         **binding,
@@ -3542,20 +3588,34 @@ def _run_qualification_fault(
                     fixture_deadline = min(
                         deadline_ns, running_at + _QUALIFICATION_DEADLINE_FIXTURE_NS)
             if cause is not None:
-                stop_deadline_ns = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
                 break
             if running_at is None:
                 poll_controller()
             else:
-                for item in snapshot_process_tree(process.pid):
-                    identities[item.pid] = item
+                current_snapshot = (
+                    snapshot_process_group(process.pid)
+                    if variant == "group" else snapshot_process_tree(process.pid)
+                )
+                poll_observed_at_ns = time.monotonic_ns()
+                for item in current_snapshot:
+                    previous = identities.get(item.pid)
+                    if previous is not None and previous.started_at != item.started_at:
+                        cause = cause or "probe_failed"
+                    else:
+                        identities[item.pid] = item
                     if item.pgid != process.pid:
-                        cause = "escaped_process_observed"
+                        cause = cause or "escaped_process_observed"
                 if cause is None:
                     trigger = poll_trigger()
-                    if (variant == "group" and trigger == "caller_cancelled" and
-                            not _has_fixed_group_chain(identities, process.pid)):
-                        cause = "probe_failed"
+                    if variant == "group" and trigger == "caller_cancelled":
+                        current_map = {item.pid: item for item in current_snapshot}
+                        if (process.poll() is not None or
+                                group_ready_identities is None or
+                                current_snapshot != group_ready_identities or
+                                not _has_fixed_group_chain(current_map, process.pid)):
+                            cause = cause or "probe_failed"
+                        else:
+                            cause = trigger
                     else:
                         cause = trigger
                 if (cause is None and fixture_deadline is not None and
@@ -3565,10 +3625,16 @@ def _run_qualification_fault(
                 cause = "probe_failed"
             if cause is None:
                 time.sleep(0.001)
-            else:
-                stop_deadline_ns = time.monotonic_ns() + _QUALIFICATION_DRAIN_NS
-        remaining_s = max(0.001, (stop_deadline_ns - time.monotonic_ns()) / 1_000_000_000)
-        stop = stop_process_group(process, known(), wait_seconds=remaining_s)
+        latch_trigger()
+        if current_snapshot is not None:
+            process_snapshots.append(wire_snapshot(current_snapshot, poll_observed_at_ns))
+        remaining_s = min(2.0, (stop_deadline_ns - time.monotonic_ns()) / 1_000_000_000)
+        if remaining_s <= 0:
+            raise TimeoutError("probe stop deadline expired")
+        stop_members = known()
+        stop_started_at_ns = time.monotonic_ns()
+        stop = stop_process_group(process, stop_members, wait_seconds=remaining_s)
+        stop_finished_at_ns = time.monotonic_ns()
     except BaseException:
         # The failure is this invocation's stop latch: one budget from the first
         # latch (or from now when none was taken), never a fresh one afterwards.
@@ -3594,6 +3660,7 @@ def _run_qualification_fault(
         read_pipes(False)
         time.sleep(0.001)
     pipe_drain_complete = not open_pipes
+    drain_finished_at_ns = time.monotonic_ns()
     for pipe in (process.stdin, process.stdout, process.stderr):
         if pipe is not None and not pipe.closed:
             pipe.close()
@@ -3606,21 +3673,46 @@ def _run_qualification_fault(
         diagnostic = ("probe_internal_error" if stderr_raw == b"probe_internal_error\n"
                       else "invalid")
         stderr_raw = stderr_raw[:4096]
-    stderr_sha = None
-    if diagnostic in ("empty", "qualification_flood"):
-        stderr_sha = _write_probe_blob(
-            probe_fd, f"{invocation_id}.stderr.bin", stderr_raw, channel_limit)
+    if diagnostic not in ("empty", "qualification_flood"):
+        # A5 §1.2: unknown stderr is not stored, so the required raw evidence
+        # cannot exist; no stopped v2 / success-shaped evidence is produced.
+        raise ValueError("unclassified probe stderr has no raw evidence")
     if not stdout_data:
         raise ValueError("fault scenario produced no begin event")
+    stdout_raw = bytes(stdout_data)
+    stderr_sha = _write_probe_blob(
+        probe_fd, f"{invocation_id}.stderr.bin", stderr_raw, channel_limit)
     output_sha = _write_probe_blob(
-        probe_fd, f"{invocation_id}.output.bin", bytes(stdout_data), channel_limit)
+        probe_fd, f"{invocation_id}.output.bin", stdout_raw, channel_limit)
+    _write_probe_raw(probe_fd, stderr_raw, channel_limit)
+    _write_probe_raw(probe_fd, stdout_raw, channel_limit)
+    launch_audit = audit.seal()
+    stop_wire = _stop_wire(stop)
+    details_fd = _probe_details_dir(probe_fd)
+    try:
+        stop_raw, stop_snapshot_sha = probe.build_stop_snapshot_evidence(
+            binding=binding, stop=stop_wire, members=stop_members)
+        _write_probe_blob(details_fd, stop_snapshot_sha, stop_raw, 65_536)
+        evidence_raw, evidence_sha = probe.build_supervisor_invocation_evidence(
+            binding=binding, input_raw=input_raw, stdout_raw=stdout_raw,
+            stderr_raw=stderr_raw,
+            stderr_limit=channel_limit if variant == "stderr_limit" else 4095,
+            before=[], after=[], process_snapshots=process_snapshots,
+            launch_audit=launch_audit, socket_records=[], cause=cause,
+            trigger_at_ns=trigger_at_ns, stop_started_at_ns=stop_started_at_ns,
+            stop_finished_at_ns=stop_finished_at_ns,
+            drain_finished_at_ns=drain_finished_at_ns, snapshot_auxiliary=[],
+            stop_snapshot_sha256=stop_snapshot_sha, group_ready_sha256=group_ready_sha)
+        _write_probe_blob(details_fd, evidence_sha, evidence_raw, 65_536)
+    finally:
+        os.close(details_fd)
     stopped_sha = _write_probe_record(probe_fd, f"{invocation_id}.stopped.json", {
         "schema_version": 2, **binding, "payload": {
             "launch_sha256": launch_sha, "child_returncode": process.returncode,
-            "stop": _stop_wire(stop), "pipe_drain_complete": pipe_drain_complete,
-            "output_sha256": output_sha, "output_bytes": len(stdout_data),
+            "stop": stop_wire, "pipe_drain_complete": pipe_drain_complete,
+            "output_sha256": output_sha, "output_bytes": len(stdout_raw),
             "stderr_sha256": stderr_sha, "stderr_bytes": len(stderr_raw),
-            "stderr_diagnostic": diagnostic,
+            "stderr_diagnostic": diagnostic, "evidence_sha256": evidence_sha,
         },
     })
     emit_blocked(cause)
@@ -3659,7 +3751,7 @@ def _run_qualification_fault(
             raise ValueError("controller fault observation is incomplete")
     finally:
         os.close(details_fd)
-    cleanup_value, _ = _wait_probe_record(
+    cleanup_value, cleanup_raw = _wait_probe_record(
         probe_fd, f"{invocation_id}.cleanup.json", None, suite_deadline_ns)
     cleanup = _validate_probe_record_envelope(
         cleanup_value, **binding, payload_fields=frozenset({
@@ -3682,8 +3774,319 @@ def _run_qualification_fault(
             "escrow_state": "not_used"} or
             not _verify_layout_identities(request)):
         raise ValueError("fault scenario cleanup observation mismatch")
+    # A5 §1.2 / A6 §4.1: S's own cleanup observation is persisted (exclusive,
+    # ready-marked) before the existing cleanup marker is consumed.
+    _publish_supervisor_cleanup(probe_fd, binding, cleanup_raw, process.pid,
+                                request.layout_identity_sha256, probe)
     _consume_probe_cleanup_marker(probe_fd, invocation_id, protocol)
     return cause
+
+
+def _publish_supervisor_cleanup(probe_fd: int, binding: dict, cleanup_raw: bytes,
+                                pgid: int, layout_identity_sha256: str, probe) -> str:
+    """SupervisorCleanupEvidence v2 from S's own post-cleanup process observation."""
+    members = snapshot_process_group(pgid)
+    observed_at_ns = time.monotonic_ns()
+    if members:
+        raise ValueError("probe group survives the supervisor cleanup check")
+    raw, _ = probe.build_supervisor_cleanup_evidence(
+        binding=binding, cleanup_sha256=hashlib.sha256(cleanup_raw).hexdigest(),
+        observed_at_ns=time.monotonic_ns(), after=[], socket_records=[],
+        process_snapshot={"observed_at_ns": observed_at_ns, "members": [], "complete": True},
+        layout_identity_sha256=layout_identity_sha256, snapshot_auxiliary=[])
+    return _write_probe_record_raw(
+        probe_fd, f"{binding['invocation_id']}.supervisor-cleanup.json", raw)
+
+
+# --- A8 §2.4/§5.2 S phase-2 graph read (aggregate S, pinned probe only) ---------
+
+_PHASE2_SUITE_CLEANUP = "suite-cleanup.json"
+_PHASE2_FIXED_RAW = {".input.bin": 65_536, ".output.bin": 1_048_576,
+                     ".stderr.bin": 1_048_576}
+# CS-level aggregate/terminal records (A8 §2.4); none may precede phase 2.
+_PHASE2_AGGREGATE_DOCUMENTS = ("probe-observations.json", "probe-receipt.json",
+                               "controller-result.json")
+_PHASE2_DIRECTORY_ENTRIES = 65_536
+_PHASE2_RAW_BUDGET = 512 * 1024 * 1024
+
+
+def _phase2_entry_identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _phase2_directory_snapshot(directory_fd: int) -> dict[str, tuple]:
+    names = os.listdir(directory_fd)
+    if len(names) > _PHASE2_DIRECTORY_ENTRIES:
+        raise ValueError("probe evidence directory exceeds its bound")
+    return {name: _phase2_entry_identity(os.stat(name, dir_fd=directory_fd,
+                                                 follow_symlinks=False))
+            for name in names}
+
+
+def _phase2_root_kind(name: str, ids: frozenset) -> str | None:
+    """A8 §2.4 closed root scope: fixed records, their existing markers, fixed raw, stores."""
+    if name in ("details", "raw"):
+        return "store"
+    if name.endswith(".ready"):
+        return "marker" if _phase2_root_kind(name[:-6], ids) == "record" else None
+    if _probe_record_name(name):
+        return "record" if name == _PHASE2_SUITE_CLEANUP or name[:8] in ids else None
+    return "raw" if name[:8] in ids and name[8:] in _PHASE2_FIXED_RAW else None
+
+
+def _read_phase2_fixed(probe_fd: int, name: str, limit: int, *, nonempty: bool) -> bytes:
+    """Exact bytes of one fixed-name probe entry with identity before/after."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                 dir_fd=probe_fd)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or
+                before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600 or
+                before.st_size > limit or (nonempty and before.st_size == 0)):
+            raise ValueError("invalid fixed probe evidence file")
+        chunks, remaining = [], before.st_size
+        while remaining:
+            chunk = os.read(fd, min(65_536, remaining))
+            if not chunk:
+                raise ValueError("short fixed probe evidence")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if (_phase2_entry_identity(before) != _phase2_entry_identity(os.fstat(fd)) or
+                _phase2_entry_identity(before) != _phase2_entry_identity(
+                    os.stat(name, dir_fd=probe_fd, follow_symlinks=False))):
+            raise ValueError("fixed probe evidence changed while reading")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _freeze_phase2_inventory(probe_fd: int, expected, probe, protocol):
+    """A8 §2.4: enumerate and read the whole held probe area before any traversal.
+
+    Returns (Hfile → bytes, detail Hfiles, suite-cleanup Hfile). Unknown
+    basenames, markers without their record, fixed raw without its raw-store
+    entry, an aggregate record, or any change during the read are rejected.
+    """
+    ids = frozenset(slot.invocation_id for slot in expected.catalog)
+    control_fd = details_fd = raw_fd = None
+
+    def aggregate_absent():
+        for name in _PHASE2_AGGREGATE_DOCUMENTS:
+            try:
+                os.stat(name, dir_fd=control_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise protocol.ProtocolError("an aggregate record precedes the phase-2 graph",
+                                         "probe_failed")
+
+    def open_store(name):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                     getattr(os, "O_CLOEXEC", 0), dir_fd=probe_fd)
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or
+                stat.S_IMODE(info.st_mode) != 0o700 or
+                (info.st_dev, info.st_ino) != root[name][:2]):
+            os.close(fd)
+            raise protocol.ProtocolError("probe evidence store changed", "identity_mismatch")
+        return fd
+
+    try:
+        held = os.fstat(probe_fd)
+        if (not stat.S_ISDIR(held.st_mode) or held.st_uid != os.geteuid() or
+                stat.S_IMODE(held.st_mode) != 0o700):
+            raise ValueError("invalid probe evidence directory")
+        control_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY |
+                             getattr(os, "O_CLOEXEC", 0), dir_fd=probe_fd)
+        named = os.stat("probe", dir_fd=control_fd, follow_symlinks=False)
+        if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
+            raise protocol.ProtocolError(
+                "probe scope is not its control session's probe root", "identity_mismatch")
+        aggregate_absent()
+        root = _phase2_directory_snapshot(probe_fd)
+        if any(_phase2_root_kind(name, ids) is None for name in root):
+            raise protocol.ProtocolError("unknown entry in the probe evidence area",
+                                         "probe_failed")
+        if _PHASE2_SUITE_CLEANUP + ".ready" not in root:
+            raise protocol.ProtocolError("suite cleanup is not ready", "probe_failed")
+        stores = {"details": {}, "raw": {}}
+        if "details" in root:
+            details_fd = open_store("details")
+            stores["details"] = _phase2_directory_snapshot(details_fd)
+        if "raw" in root:
+            raw_fd = open_store("raw")
+            stores["raw"] = _phase2_directory_snapshot(raw_fd)
+        if any(not probe._digest(name) for store in stores.values() for name in store):
+            raise protocol.ProtocolError("unknown entry in the probe evidence store",
+                                         "probe_failed")
+        inventory: dict[str, bytes] = {}
+
+        def keep(raw: bytes) -> str:
+            key = hashlib.sha256(raw).hexdigest()
+            if inventory.setdefault(key, raw) != raw:
+                raise protocol.ProtocolError("probe evidence digest collision",
+                                             "identity_mismatch")
+            return key
+
+        total = 0
+        for name in sorted(stores["details"]):
+            if stores["details"][name][5] > 65_536:
+                raise protocol.ProtocolError(
+                    "individual detail evidence exceeds its bound", "frame_limit")
+            raw = _read_probe_detail(details_fd, name, limit=65_536)[1]
+            total += len(raw)
+            if total > probe._MODE_DETAIL_LIMIT:
+                raise protocol.ProtocolError("mode detail evidence exceeds its budget",
+                                             "frame_limit")
+            keep(raw)
+        details = frozenset(stores["details"])
+        total = 0
+        for name in sorted(stores["raw"]):
+            raw = _read_probe_raw(raw_fd, name, 1 << 20)
+            total += len(raw)
+            if total > _PHASE2_RAW_BUDGET:
+                raise protocol.ProtocolError("raw evidence exceeds its budget", "frame_limit")
+            keep(raw)
+        suite = None
+        for name in sorted(root):
+            kind = _phase2_root_kind(name, ids)
+            identity = root[name]
+            if kind == "marker":
+                if (not stat.S_ISREG(identity[2]) or stat.S_IMODE(identity[2]) != 0o600 or
+                        identity[3] != os.geteuid() or identity[4:6] != (1, 0) or
+                        name[:-6] not in root):
+                    raise protocol.ProtocolError("invalid probe ready marker", "probe_failed")
+            elif kind == "raw":
+                raw = _read_phase2_fixed(probe_fd, name, _PHASE2_FIXED_RAW[name[8:]],
+                                         nonempty=False)
+                if hashlib.sha256(raw).hexdigest() not in stores["raw"]:
+                    raise protocol.ProtocolError(
+                        "fixed raw evidence has no raw-store entry", "probe_failed")
+            elif kind == "record":
+                key = keep(_read_phase2_fixed(probe_fd, name, 65_536, nonempty=True))
+                if name == _PHASE2_SUITE_CLEANUP:
+                    suite = key
+        if suite is None:
+            raise protocol.ProtocolError("suite cleanup is not ready", "probe_failed")
+        if (_phase2_directory_snapshot(probe_fd) != root or
+                (details_fd is not None and
+                 _phase2_directory_snapshot(details_fd) != stores["details"]) or
+                (raw_fd is not None and _phase2_directory_snapshot(raw_fd) != stores["raw"])):
+            raise protocol.ProtocolError("probe evidence area changed while reading",
+                                         "identity_mismatch")
+        aggregate_absent()
+        return inventory, details, suite
+    except OSError as error:
+        failure = protocol.ProtocolError("probe evidence inventory failed", "probe_failed")
+        failure.native_errno = error.errno
+        raise failure from None
+    finally:
+        for fd in (control_fd, details_fd, raw_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def _phase2_reference_closure(pending: list, inventory: dict, entries: dict,
+                              probe, protocol) -> None:
+    """Follow pinned registry edges from `pending`, binding each target to its bytes."""
+    while pending:
+        edge, ref = pending.pop()
+        key = probe._ref_key(edge, ref)
+        if key in entries:
+            continue
+        raw = inventory.get(key)
+        if raw is None:
+            raise protocol.ProtocolError("phase-2 graph lacks a referenced record",
+                                         "probe_failed")
+        if edge.kind != "hfile" and ref["bytes"] != len(raw):
+            raise protocol.ProtocolError("evidence bytes differ from their reference",
+                                         "identity_mismatch")
+        if len(edge.targets) == 1 and probe.RECORD_TYPES[edge.targets[0]].storage == "raw":
+            probe.check_binding(edge, ref, raw)
+        else:
+            name, value = probe.decode_record(edge, ref, raw)
+            pending.extend((child, item) for child, refs in probe.references(name, value)
+                           for item in refs)
+        entries[key] = raw
+
+
+def _read_phase2_graph(probe_fd: int, expected, probe, protocol, policy):
+    """A8 §5.2 S IO adapter: the ready phase-2 closure as the pinned Phase2GraphInput.
+
+    Freezes the whole held probe area, then splits it into the phase-2
+    closure of suite-cleanup v2, exactly one same-context
+    ObserverControlEvidence closure found in details, and the fixed transport
+    (markers, fixed raw already bound to raw entries). Anything else is
+    rejected, never dropped. Without a control root no view is built
+    (contract_unsupported). Uses only the pinned probe registry.
+    """
+    if (type(probe_fd) is not int or probe_fd < 3 or
+            type(expected) is not probe.GraphExpectation):
+        raise protocol.ProtocolError("invalid phase-2 graph scope", "probe_failed")
+    inventory, details, suite = _freeze_phase2_inventory(probe_fd, expected, probe, protocol)
+    control_type = probe.RECORD_TYPES["ObserverControlEvidence"]
+
+    def root(key: str, name: str):
+        record_type = probe.RECORD_TYPES[name]
+        value = probe._canonical_record(inventory[key], record_type.limit, name)
+        if not probe._matches(record_type, value):
+            raise policy.HostPolicyError(f"evidence graph root is not {name}")
+        return value, [(edge, ref) for edge, refs in probe.references(name, value)
+                       for ref in refs]
+
+    try:
+        _, pending = root(suite, "QualificationSuiteCleanup")
+        phase2 = {expected.context: expected.context_raw, suite: inventory[suite]}
+        _phase2_reference_closure(pending, inventory, phase2, probe, protocol)
+        roots = []
+        for key in sorted(details):
+            if len(inventory[key]) > control_type.limit:
+                continue
+            value = protocol.decode_json_document(inventory[key], limit=control_type.limit)
+            if (type(value) is dict and probe._matches(control_type, value) and
+                    value.get("qualification_context_sha256") == expected.context):
+                roots.append(key)
+        if len(roots) > 1:
+            raise protocol.ProtocolError("phase-2 evidence area has duplicate control roots",
+                                         "probe_failed")
+        control: dict[str, bytes] = {}
+        if roots:
+            evidence, pending = root(roots[0], "ObserverControlEvidence")
+            control[roots[0]] = inventory[roots[0]]
+            _phase2_reference_closure(pending, inventory, control, probe, protocol)
+            probe.validate_observer_control_evidence(evidence, trial_records=[
+                probe._canonical_record(control[ref], 65_536, "observer control trial")
+                for ref in evidence["trials"]])
+        if inventory.keys() - phase2.keys() - control.keys():
+            raise protocol.ProtocolError("phase-2 evidence area has orphan or excess records",
+                                         "probe_failed")
+        if not roots:
+            error = protocol.ProtocolError("phase-2 graph has no observer-control closure",
+                                           "contract_unsupported")
+            error.private_reason = "observer_control_closure_unsupported"
+            raise error
+        return probe.Phase2GraphInput(expected.context, suite, probe.GraphBytes(
+            tuple(probe.StoredBytes(key, phase2[key]) for key in sorted(phase2))))
+    except policy.HostPolicyError as error:
+        failure = protocol.ProtocolError("phase-2 evidence closure is inconsistent",
+                                         "probe_failed")
+        failure.private_reason = str(error)
+        raise failure from None
+
+
+def _verify_qualification_phase2(probe_fd: int, aggregate_raw: bytes, mode: str,
+                                 deadline_ns: int, poll_controller, probe, protocol, policy):
+    """A8 §6.2 aggregate S: existing suite-cleanup ready → pinned verify_phase2_graph.
+
+    The pinned core ends in rejection or contract_unsupported; no result is
+    derived and nothing is published from here (A8 §6.4).
+    """
+    expected = probe._issue_graph_expectation(mode, aggregate_raw)
+    _wait_probe_ready(probe_fd, _PHASE2_SUITE_CLEANUP, deadline_ns, poll_controller)
+    graph = _read_phase2_graph(probe_fd, expected, probe, protocol, policy)
+    probe.verify_phase2_graph(graph, expected=expected)
+    raise protocol.ProtocolError("qualification aggregate result derivation is unsupported",
+                                 "contract_unsupported")
 
 
 def _serve_qualification_stdio(bootstrap, aggregate_raw, session_raw, candidate,
@@ -3768,20 +4171,17 @@ def _serve_qualification_stdio(bootstrap, aggregate_raw, session_raw, candidate,
                     raise protocol.ProtocolError(
                         "qualification fault evidence closure is unsupported",
                         "contract_unsupported")
-                seen_fixture_ids = set()
-                for item in catalog:
-                    if item[1] not in _QUALIFICATION_FAULT_TESTS:
-                        _run_probe_invocation(
-                            probe_fd, bootstrap, context, request, session, candidate,
-                            probe, protocol, item, suite_deadline_ns, poll_controller,
-                            seen_fixture_ids, phase="qualification",
-                        )
-                # A2 defines no S→C qualification completion event or receipt:
-                # the aggregate session ends only by C's shutdown request.
-                frame = session.receive(reader.read(suite_deadline_ns))
-                if frame.event != "cancel":
-                    return 1
-                return blocked("prepare", frame.payload["reason_code"])
+                # A8 §6.2: S's ordinary evidence, then the existing suite-cleanup
+                # ready boundary, then the pinned phase-2 core. S has no ordinary
+                # qualification producer (A6 §4.2–4.4), so no fixture is read, no
+                # P is spawned and no v2 suite-cleanup can close: refuse first.
+                if any(item[1] not in _QUALIFICATION_FAULT_TESTS for item in catalog):
+                    raise protocol.ProtocolError(
+                        "supervisor ordinary qualification evidence is unsupported",
+                        "contract_unsupported")
+                _verify_qualification_phase2(
+                    probe_fd, aggregate_raw, mode, suite_deadline_ns, poll_controller,
+                    probe, protocol, policy)
             finally:
                 os.close(probe_fd)
         except _ControllerCancelled as cancelled:
@@ -3791,8 +4191,8 @@ def _serve_qualification_stdio(bootstrap, aggregate_raw, session_raw, candidate,
                     else "probe_failed")
         except protocol.ProtocolError as error:
             code = (error.code if error.code in (
-                "controller_eof", "contract_unsupported", "cleanup_unverified")
-                else "probe_failed")
+                "controller_eof", "contract_unsupported", "cleanup_unverified",
+                "identity_mismatch", "frame_limit") else "probe_failed")
         except (OSError, ValueError, TypeError, KeyError, RuntimeError,
                 subprocess.SubprocessError, policy.HostPolicyError):
             code = "probe_failed"

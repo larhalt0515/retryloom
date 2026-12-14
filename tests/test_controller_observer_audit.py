@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from retryloom.replay import host_boundary, host_evidence, host_policy, host_probe, host_protocol, host_supervisor
+from retryloom.replay import host_boundary, host_policy, host_probe, host_protocol, host_supervisor
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def test_observer_spawn_failure_is_recorded_before_retry_is_refused(monkeypatch,
     result = audit.seal()
     assert result["entries"][0]["result"] == "spawn_failed"
     assert result["entries"][0]["identity"] is None
-    host_evidence.validate_launch_audit(result, role="observer")
+    host_probe.validate_launch_audit(result, role="observer")
     with pytest.raises(host_policy.HostPolicyError):
         ledger.open("00000001")
 
@@ -74,7 +74,7 @@ def test_observer_raw_drain_and_reap_precede_seal(monkeypatch, deployment):
         sealed = audit.seal()
         assert sealed["entries"][0]["result"] == "spawned"
         assert sealed["sealed_at_ns"] >= sample["finished_at_ns"]
-        host_evidence.validate_launch_audit(sealed, role="observer")
+        host_probe.validate_launch_audit(sealed, role="observer")
     finally:
         process.stdout.close()
         process.stderr.close()

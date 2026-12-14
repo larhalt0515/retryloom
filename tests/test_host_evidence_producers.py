@@ -14,7 +14,7 @@ import time
 import pytest
 
 import test_host_evidence as evidence_fixtures
-from retryloom.replay import (host_boundary, host_evidence, host_policy, host_probe,
+from retryloom.replay import (host_boundary, host_policy, host_probe,
                               host_protocol, host_qualification, host_supervisor)
 from retryloom.replay.host_protocol import ProtocolError
 
@@ -109,7 +109,7 @@ def test_launch_audit_records_every_attempt_and_validates_after_seal():
     recorder.spawn_failed(second)
     audit = recorder.seal()
     assert [entry["result"] for entry in audit["entries"]] == ["spawned", "spawn_failed"]
-    assert host_evidence.validate_launch_audit(audit, role="observer") == audit
+    assert host_probe.validate_launch_audit(audit, role="observer") == audit
     audit["entries"][0]["identity"]["pid"] = 99
     assert recorder.audit()["entries"][0]["identity"]["pid"] == 41
     with pytest.raises(HostPolicyError):
@@ -193,7 +193,7 @@ def test_native_snapshot_produces_metadata_native_and_leaf_chain(tmp_path):
     evidence = _observe(target, FakeNativeAPI(),
                         expected_contents={"node": b"non-secret fixture\n"})
     snapshot = dict(evidence.target_snapshot)
-    host_evidence.validate_target_snapshot(snapshot)
+    host_probe.validate_target_snapshot(snapshot)
     assert snapshot["node"]["kind"] == "file" and snapshot["parent"]["kind"] == "directory"
     assert len(evidence.native) == 2 and len(evidence.auxiliary) == 2
     assert list(evidence.raw_contents.values()) == [b"non-secret fixture\n"]
@@ -206,9 +206,9 @@ def test_native_snapshot_produces_metadata_native_and_leaf_chain(tmp_path):
         stop_snapshot_sha256="4" * 64, group_ready_sha256=None)
     record = host_protocol.decode_json_document(raw, limit=65_536)
     invocation = ("0000000a", "external_read", "standard", 1)
-    host_evidence.validate_supervisor_invocation_evidence(
+    host_probe.validate_supervisor_invocation_evidence(
         record, {**BINDING, "invocation": invocation})
-    host_evidence.validate_qualification_snapshot_chain(
+    host_probe.validate_qualification_snapshot_chain(
         [("SupervisorInvocationEvidence", record)], ("SupervisorInvocationEvidence", record),
         dict(evidence.metadata), dict(evidence.native), dict(evidence.auxiliary),
         run_id=BINDING["run_id"], nonce=BINDING["nonce"],
@@ -260,7 +260,7 @@ def _replace_auxiliary(chain, contract, change):
 def test_snapshot_chain_accepts_shared_raw_blob_for_distinct_slots(tmp_path):
     chain = _snapshot_chain_fixture(tmp_path)
     assert len(chain["raw_contents"]) == 1
-    host_evidence.validate_qualification_snapshot_chain(**chain)
+    host_probe.validate_qualification_snapshot_chain(**chain)
 
 
 @pytest.mark.parametrize("case", [
@@ -312,7 +312,7 @@ def test_snapshot_chain_rejects_invalid_auxiliary_closure(tmp_path, case):
     else:
         chain["nonce"] = None
     with pytest.raises(HostPolicyError):
-        host_evidence.validate_qualification_snapshot_chain(**chain)
+        host_probe.validate_qualification_snapshot_chain(**chain)
 
 
 def test_native_snapshot_records_absent_node_without_native_or_leaf(tmp_path):
@@ -410,7 +410,7 @@ def test_supervisor_invocation_v2_binds_actual_raw_bytes():
     assert digest == hashlib.sha256(raw).hexdigest()
     assert record["input"] == host_probe.blob_ref(b'{"x":1}\n', 65_536)
     assert record["stderr"] == {"sha256": hashlib.sha256(b"").hexdigest(), "bytes": 0}
-    host_evidence.validate_supervisor_invocation_evidence(
+    host_probe.validate_supervisor_invocation_evidence(
         record, {**BINDING, "invocation": ("0000000a", "pgid_stop", "group", 1)})
 
 
@@ -436,7 +436,7 @@ def test_supervisor_cleanup_v2_is_validated_by_the_c_reader():
         layout_identity_sha256="9" * 64, snapshot_auxiliary=["b" * 64, "a" * 64])
     record = host_protocol.decode_json_document(raw, limit=65_536)
     assert record["snapshot_auxiliary_sha256"] == ["a" * 64, "b" * 64]
-    host_evidence.validate_supervisor_cleanup_evidence(record, BINDING)
+    host_probe.validate_supervisor_cleanup_evidence(record, BINDING)
     with pytest.raises(HostPolicyError):
         host_probe.build_supervisor_cleanup_evidence(
             binding=BINDING, cleanup_sha256="7" * 64, observed_at_ns=9, after=[],
@@ -448,17 +448,17 @@ def test_qualification_invocation_v2_builder_sorts_auxiliary_and_revalidates():
     fields = evidence_fixtures._invocation()
     del fields["schema_version"]
     fields["snapshot_auxiliary_sha256"] = [evidence_fixtures._d(13), evidence_fixtures._d(12)]
-    raw, digest = host_evidence.build_qualification_invocation_record(fields)
+    raw, digest = host_probe.build_qualification_invocation_record(fields)
     record = host_protocol.decode_json_document(raw, limit=65_536)
     assert digest == hashlib.sha256(raw).hexdigest() and record["schema_version"] == 2
     assert record["snapshot_auxiliary_sha256"] == sorted(fields["snapshot_auxiliary_sha256"])
     with pytest.raises(HostPolicyError):
-        host_evidence.build_qualification_invocation_record(
+        host_probe.build_qualification_invocation_record(
             {**fields, "snapshot_auxiliary_sha256": [evidence_fixtures._d(12)] * 2})
     with pytest.raises(HostPolicyError):
-        host_evidence.build_qualification_invocation_record({**fields, "schema_version": 2})
+        host_probe.build_qualification_invocation_record({**fields, "schema_version": 2})
     with pytest.raises(HostPolicyError):
-        host_evidence.build_qualification_invocation_record(
+        host_probe.build_qualification_invocation_record(
             {**fields, "stopped_sha256": fields["running_sha256"]})
 
 
