@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 
-SCRIPT = Path("/System/Volumes/Data/Users/hiroeharuto/試作品/reflex-candidate/candidate-20261209/research-tools/design2_collect.py")
+SCRIPT = Path(__file__).resolve().parent.parent / "research-tools" / "design2_collect.py"
 SPEC = importlib.util.spec_from_file_location("design2_collect", SCRIPT)
 collector = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
