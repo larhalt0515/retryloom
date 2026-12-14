@@ -932,6 +932,25 @@ def virtual(base, path):
     return path[len(base):] if path.startswith(base + "/") else path
 
 
+class DarwinStat:
+    """``os.stat_result`` with the BSD ``st_flags`` field supplied elsewhere.
+
+    The reader records the BSD file flags as part of node identity, so ``st_flags``
+    is required on every stat result.  Linux has no such field.  These fixtures
+    create fresh entries and never run ``chflags``, so the Darwin value is 0;
+    supplying 0 keeps the identity comparison identical on both hosts.
+    """
+
+    __slots__ = ("_value", "st_flags")
+
+    def __init__(self, value):
+        self._value = value
+        self.st_flags = getattr(value, "st_flags", 0)
+
+    def __getattr__(self, name):
+        return getattr(self._value, name)
+
+
 class TmpRootOps(u5.PosixWalkOps):
     """PosixWalkOps whose "/" is the synthetic base; every other step is openat."""
 
@@ -947,7 +966,13 @@ class TmpRootOps(u5.PosixWalkOps):
         return super().open_at(dir_fd, name, flags)
 
     def lstat_fs_root(self):
-        return os.lstat(self.base)
+        return DarwinStat(os.lstat(self.base))
+
+    def lstat_at(self, dir_fd, name):
+        return DarwinStat(super().lstat_at(dir_fd, name))
+
+    def fstat(self, fd):
+        return DarwinStat(super().fstat(fd))
 
 
 def configure(lib, root, registered):
